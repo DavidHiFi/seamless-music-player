@@ -148,6 +148,9 @@ fn worker(w: Worker) {
         })
     };
     let _ = smtc.ButtonPressed(&handler);
+    // Controls taken for a window start switched off: without this Windows
+    // never lists the player, so media keys and the flyout ignore it.
+    let _ = smtc.SetIsEnabled(true);
     let _ = smtc.SetIsPlayEnabled(true);
     let _ = smtc.SetIsPauseEnabled(true);
     let _ = smtc.SetIsNextEnabled(true);

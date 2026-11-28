@@ -75,11 +75,19 @@ pub enum UserEvent {
 
 pub struct Events {
     proxy: Mutex<Option<tao::event_loop::EventLoopProxy<UserEvent>>>,
+    player_state_sink: Mutex<Option<Arc<dyn Fn(&str, &Value) + Send + Sync>>>,
 }
 
 impl Events {
     pub fn new() -> Arc<Events> {
-        Arc::new(Events { proxy: Mutex::new(None) })
+        Arc::new(Events {
+            proxy: Mutex::new(None),
+            player_state_sink: Mutex::new(None),
+        })
+    }
+
+    pub fn set_player_state_sink(&self, sink: Arc<dyn Fn(&str, &Value) + Send + Sync>) {
+        *self.player_state_sink.lock().unwrap() = Some(sink);
     }
 
     pub fn attach(&self, proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
@@ -100,6 +108,12 @@ impl Events {
 
     /// Push one event to the page: window.__smp.event(name, payload).
     pub fn emit(&self, name: &str, payload: Value) {
+        if matches!(name, "player.state" | "player.position") {
+            let sink = self.player_state_sink.lock().ok().and_then(|s| s.clone());
+            if let Some(sink) = sink {
+                sink(name, &payload);
+            }
+        }
         let n = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
         let p = payload.to_string();
         self.eval(format!("try{{window.__smp.event({n},{p})}}catch(e){{}}"));
@@ -111,8 +125,8 @@ pub struct App {
     pub events: Arc<Events>,
     pub lib: Arc<Library>,
     pub player: Arc<Player>,
-    pub smtc: Mutex<Smtc>,
-    pub discord: Mutex<discord::Discord>,
+    pub smtc: Arc<Mutex<Smtc>>,
+    pub discord: Arc<Mutex<discord::Discord>>,
     pub scrobbler: Scrobbler,
     pub online: Arc<Online>,
     pub watcher: std::sync::mpsc::Sender<library::WatcherCmd>,
@@ -859,16 +873,34 @@ fn main() {
     };
     let player = Player::new(Arc::clone(&events), Arc::clone(&lib), Arc::clone(&settings));
     online::register_player(&player);
-    let smtc = Smtc::new();
+    smtc::register_player(&player);
+    let smtc = Arc::new(Mutex::new(Smtc::new()));
     let discord_on = settings.settings.lock().unwrap().discord_enabled;
+    let discord = Arc::new(Mutex::new(discord::Discord::new(discord_on)));
+    {
+        let smtc = Arc::clone(&smtc);
+        let discord = Arc::clone(&discord);
+        let latest = Arc::new(Mutex::new(Value::Null));
+        events.set_player_state_sink(Arc::new(move |name, payload| {
+            let mut state = latest.lock().unwrap();
+            if name == "player.state" {
+                *state = payload.clone();
+            } else {
+                state["position"] = payload["position"].clone();
+                state["duration"] = payload["duration"].clone();
+            }
+            smtc.lock().unwrap().update(&state);
+            discord.lock().unwrap().update(&state);
+        }));
+    }
     let watcher = library::Library::start_watcher(Arc::clone(&lib));
     let app = Arc::new(App {
         settings: Arc::clone(&settings),
         events: Arc::clone(&events),
         lib: Arc::clone(&lib),
         player: Arc::clone(&player),
-        smtc: Mutex::new(smtc),
-        discord: Mutex::new(discord::Discord::new(discord_on)),
+        smtc,
+        discord,
         scrobbler: Scrobbler::new(Arc::clone(&settings)),
         online: Arc::new(Online::new(Arc::clone(&events), Arc::clone(&settings))),
         watcher,
@@ -953,7 +985,7 @@ fn main() {
     // The warm pop-up window: hidden, owned by the main window, no taskbar
     // entry, real acrylic. It shares the main webview's browser process.
     let popup_window = WindowBuilder::new()
-        .with_title("Seamless Music Player")
+        .with_title("Seamless Music Player Popup")
         .with_decorations(false)
         .with_transparent(true)
         .with_visible(false)
@@ -987,7 +1019,7 @@ fn main() {
     // The toast window: same glass, never takes focus, sits above the
     // playback bar in the middle of the main window.
     let toast_window = WindowBuilder::new()
-        .with_title("Seamless Music Player")
+        .with_title("Seamless Music Player Toast")
         .with_decorations(false)
         .with_transparent(true)
         .with_visible(false)
@@ -1307,6 +1339,10 @@ fn main() {
                     size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
                 });
                 let _ = size;
+            }
+            Event::LoopDestroyed => {
+                app.smtc.lock().unwrap().shutdown();
+                app.discord.lock().unwrap().shutdown();
             }
             Event::MainEventsCleared => {}
             _ => {}
