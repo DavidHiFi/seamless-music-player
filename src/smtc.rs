@@ -2,33 +2,21 @@
 //! Windows flyout show title, artist, album and artwork, and their play,
 //! pause, next and previous buttons drive the player. The worker thread
 //! owns the WinRT objects; Smtc itself only carries the latest state, so
-//! it stays safe inside main.rs's Mutex. The player registers itself, so
-//! main.rs needs no wiring beyond Smtc::new().
+//! it stays safe inside main.rs's Mutex. main.rs registers the player before
+//! creating the SMTC worker.
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows::core::{factory, interface, GUID, HRESULT, HSTRING, IUnknown, Interface};
-use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
+use std::time::Duration;
+use windows::core::HSTRING;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
     SystemMediaTransportControlsButtonPressedEventArgs,
     SystemMediaTransportControlsTimelineProperties,
 };
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-
-/// The interop entry: SMTC for our window, so the flyout binds to us.
-#[interface("ddb0472d-c911-4a1f-86d9-9c771bb1c8c9")]
-unsafe trait ISystemMediaTransportControlsInterop: windows::core::IUnknown {
-    fn GetForWindow(
-        &self,
-        appwindow: HWND,
-        riid: *const GUID,
-        ppv: *mut *mut std::ffi::c_void,
-    ) -> HRESULT;
-}
+use windows::Storage::StorageFile;
 
 /// The player hands itself over here; smtc.rs owns this registry so the
 /// button handler can reach the player without touching main.rs.
@@ -36,6 +24,22 @@ static PLAYER: OnceLock<Weak<crate::player::Player>> = OnceLock::new();
 
 pub fn register_player(p: &Arc<crate::player::Player>) {
     let _ = PLAYER.set(Arc::downgrade(p));
+}
+
+/// main.rs hands the live Smtc over here, so the player can feed state
+/// without knowing about main.rs's App (nothing else called update, which
+/// left the flyout blank and media keys dead, 2026-11-25).
+static WORKER: OnceLock<Weak<Mutex<Smtc>>> = OnceLock::new();
+
+pub fn register_worker(s: &Arc<Mutex<Smtc>>) {
+    let _ = WORKER.set(Arc::downgrade(s));
+}
+
+/// The player calls this with every state push.
+pub fn feed(state: &Value) {
+    if let Some(s) = WORKER.get().and_then(|w| w.upgrade()) {
+        s.lock().unwrap().update(state);
+    }
 }
 
 /// Latest state from the player plus the stop flag.
@@ -79,13 +83,6 @@ struct Worker {
     stop: Arc<AtomicBool>,
 }
 
-fn now_100ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64 / 100 + 11_644_473_600_000_000)
-        .unwrap_or(0)
-}
-
 fn worker(w: Worker) {
     // Everything WinRT happens on this one thread, in the MTA.
     unsafe {
@@ -94,23 +91,8 @@ fn worker(w: Worker) {
             windows::Win32::System::Com::COINIT_MULTITHREADED,
         );
     }
-    // Find the main window; it may not exist yet at startup.
-    let mut hwnd = HWND::default();
-    for _ in 0..40 {
-        if w.stop.load(Ordering::Relaxed) {
-            return;
-        }
-        unsafe {
-            hwnd = FindWindowW(None, windows::core::w!("Seamless Music Player")).unwrap_or_default();
-        }
-        if !hwnd.is_invalid() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
 
-    let smtc = attach(hwnd);
-    let Some(smtc) = smtc else { return };
+    let Some((smtc, _player)) = attach() else { return };
 
     // Media keys and flyout buttons drive the player through the registry.
     let handler = {
@@ -168,7 +150,14 @@ fn worker(w: Worker) {
         let Some(state) = state else { continue };
         let playing = state["playing"].as_bool().unwrap_or(false);
         let title = state["track"]["title"].as_str().unwrap_or("");
-        let artist = state["track"]["artist"].as_str().unwrap_or("");
+        // The track JSON carries `artists` as an array; older code read a
+        // singular `artist` that never exists, so the flyout showed no artist.
+        let artist = state["track"]["artists"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+            .filter(|s| !s.is_empty())
+            .or_else(|| state["track"]["artist"].as_str().map(String::from))
+            .unwrap_or_default();
         let album = state["track"]["album"].as_str().unwrap_or("");
         let art = state["track"]["artworkId"].as_str().unwrap_or("");
         let pos = state["position"].as_f64().unwrap_or(0.0);
@@ -177,7 +166,7 @@ fn worker(w: Worker) {
         let key = format!("{title}|{artist}|{album}|{art}|{playing}");
         if key != last_key {
             last_key = key.clone();
-            if push_metadata(&smtc, title, artist, album, art, playing).is_err() {
+            if push_metadata(&smtc, title, &artist, album, art, playing).is_err() {
                 break; // the control is gone (window closed); stop pushing
             }
             last_push = std::time::Instant::now() - Duration::from_secs(2);
@@ -192,29 +181,21 @@ fn worker(w: Worker) {
 
 /// The SMTC control for the main window, or from a hidden media player
 /// when the window was not found.
-fn attach(hwnd: HWND) -> Option<SystemMediaTransportControls> {
-    unsafe {
-        if !hwnd.is_invalid() {
-            if let Ok(interop) =
-                factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()
-            {
-                let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
-                let hr = interop.GetForWindow(hwnd, &SystemMediaTransportControls::IID, &mut out);
-                if hr.is_ok() && !out.is_null() {
-                    return Some(windows_core::Type::from_abi(out as _).ok()?);
-                }
-            }
+/// The control surface: a hidden media player whose SMTC is ours. This
+/// Windows build refuses the direct GetForWindow route for our window
+/// (0x80004002, 2026-11-25), so the flyout binds to the hidden player
+/// instead: it carries our metadata and its buttons drive our player.
+fn attach() -> Option<(SystemMediaTransportControls, windows::Media::Playback::MediaPlayer)> {
+    // The player object must outlive the session: the worker keeps it.
+    if let Ok(player) = windows::Media::Playback::MediaPlayer::new() {
+        if let Ok(cm) = player.CommandManager() {
+            let _ = cm.SetIsEnabled(false);
         }
-        // Hidden player fallback: its own SMTC, its own buttons off so the
-        // two do not fight over the flyout.
-        if let Ok(player) = windows::Media::Playback::MediaPlayer::new() {
-            if let Ok(cm) = player.CommandManager() {
-                let _ = cm.SetIsEnabled(false);
-            }
-            return player.SystemMediaTransportControls().ok();
+        if let Ok(smtc) = player.SystemMediaTransportControls() {
+            return Some((smtc, player));
         }
-        None
     }
+    None
 }
 
 fn push_metadata(
@@ -238,8 +219,11 @@ fn push_metadata(
     music.SetAlbumArtist(&HSTRING::from(artist))?;
     music.SetAlbumTitle(&HSTRING::from(album))?;
     if !art_id.is_empty() {
-        if let Ok(uri) = Uri::CreateUri(&HSTRING::from(format!("smp://art/{art_id}.jpg"))) {
-            if let Ok(stream) = windows::Storage::Streams::RandomAccessStreamReference::CreateFromUri(&uri) {
+        let path = crate::library::artwork_path(art_id);
+        if let Ok(file) = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.to_string_lossy().as_ref()))
+            .and_then(|operation| operation.get())
+        {
+            if let Ok(stream) = windows::Storage::Streams::RandomAccessStreamReference::CreateFromFile(&file) {
                 let _ = updater.SetThumbnail(&stream);
             }
         }

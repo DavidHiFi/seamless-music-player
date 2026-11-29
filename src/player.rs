@@ -9,7 +9,7 @@ use crate::audio::engine::Engine;
 use crate::audio::output;
 use crate::audio::resample::Resampler;
 use crate::library::Library;
-use crate::settings::SettingsFile;
+use crate::settings::{SettingsFile, MAX_VOLUME};
 use crate::Events;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -93,7 +93,7 @@ impl Player {
         let mut state = PlayerState::default();
         {
             let s = settings.settings.lock().unwrap();
-            state.volume = s.volume.clamp(0.0, 1.0);
+            state.volume = s.volume.clamp(0.0, MAX_VOLUME);
             state.shuffle = s.shuffle;
             state.loop_mode = s.loop_mode.clone();
             state.sleep_timer = s.sleep_timer_minutes;
@@ -154,7 +154,9 @@ impl Player {
 
     pub fn push_state(&self) {
         let s = self.state.lock().unwrap().clone();
-        self.events.emit("player.state", s.to_json());
+        let json = s.to_json();
+        crate::smtc::feed(&json); // the Windows flyout and media keys
+        self.events.emit("player.state", json);
     }
 
     pub fn state_json(&self) -> Value {
@@ -395,7 +397,7 @@ impl Player {
     }
 
     pub fn set_volume(&self, v: f64) -> Result<Value, String> {
-        let v = v.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, MAX_VOLUME);
         self.settings.update(|s| s.volume = v);
         self.engine.set_volume(v as f32);
         {

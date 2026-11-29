@@ -8,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub const MAX_VOLUME: f64 = 10.0;
+
 /// The app data folder. The SMP_DATA_DIR env var overrides it, which the
 /// --selftest flag and cargo tests use to keep the owner's data untouched.
 pub fn app_dir() -> PathBuf {
@@ -50,9 +52,9 @@ pub struct Settings {
     pub device_name: Option<String>,
     pub gapless: bool,
     pub crossfade_seconds: f64,
+    pub playback_fades: bool,
     pub replaygain: String,
     pub preamp_db: f64,
-    pub playback_fades: bool,
     pub eq_enabled: bool,
     pub eq_preset: String,
     pub eq_gains: Vec<f64>,
@@ -105,9 +107,9 @@ impl Default for Settings {
             device_name: None,
             gapless: true,
             crossfade_seconds: 0.0,
+            playback_fades: false,
             replaygain: "off".into(),
             preamp_db: 0.0,
-            playback_fades: false,
             eq_enabled: false,
             eq_preset: "Flat".into(),
             eq_gains: vec![0.0; 10],
@@ -166,6 +168,17 @@ impl Settings {
             self.scrobble_listenbrainz = on;
             return true;
         }
+        match key {
+            "behaviour.scrobbleLastfm" => {
+                self.scrobble_lastfm = value.as_bool().unwrap_or(false);
+                return true;
+            }
+            "behaviour.scrobbleListenbrainz" => {
+                self.scrobble_listenbrainz = value.as_bool().unwrap_or(false);
+                return true;
+            }
+            _ => {}
+        }
         if let Some(field) = page_alias(key) {
             return self.set_key(field, value);
         }
@@ -184,11 +197,12 @@ impl Settings {
         }
         match key {
             "volume" => {
-                if let Some(v) = value.as_f64() { self.volume = v.clamp(0.0, 1.0) }
+                if let Some(v) = value.as_f64() { self.volume = v.clamp(0.0, MAX_VOLUME) }
             }
             "device_id" => self.device_id = value.as_str().map(String::from),
             "device_name" => self.device_name = value.as_str().map(String::from),
             "gapless" => self.gapless = value.as_bool().unwrap_or(true),
+            "playback_fades" => self.playback_fades = value.as_bool().unwrap_or(false),
             "crossfade_seconds" => {
                 if let Some(v) = value.as_f64() { self.crossfade_seconds = v.clamp(0.0, 12.0) }
             }
@@ -202,7 +216,6 @@ impl Settings {
             "eq_preset" => {
                 if let Some(v) = value.as_str() { self.eq_preset = v.to_string() }
             }
-            "playback_fades" => self.playback_fades = value.as_bool().unwrap_or(false),
             "eq_gains" => {
                 if let Value::Array(a) = value {
                     let g: Vec<f64> = a.iter().filter_map(|v| v.as_f64()).collect();
@@ -290,7 +303,10 @@ impl Settings {
         let mut behaviour = group("behaviour");
         behaviour.insert("gapless".into(), self.gapless.into());
         behaviour.insert("crossfade".into(), self.crossfade_seconds.into());
+        behaviour.insert("playbackFades".into(), self.playback_fades.into());
         behaviour.insert("scrobble".into(), (self.scrobble_lastfm || self.scrobble_listenbrainz).into());
+        behaviour.insert("scrobbleLastfm".into(), self.scrobble_lastfm.into());
+        behaviour.insert("scrobbleListenbrainz".into(), self.scrobble_listenbrainz.into());
         let mut eq = group("eq");
         eq.insert("enabled".into(), self.eq_enabled.into());
         eq.insert("preset".into(), self.eq_preset.clone().into());
@@ -303,7 +319,6 @@ impl Settings {
         let mut advanced = group("advanced");
         if let Some(d) = &self.device_id {
             advanced.insert("outputDevice".into(), d.clone().into());
-        behaviour.insert("playbackFades".into(), self.playback_fades.into());
         }
         o.insert("appearance".into(), Value::Object(appearance));
         o.insert("behaviour".into(), Value::Object(behaviour));
@@ -355,6 +370,7 @@ fn page_alias(key: &str) -> Option<&'static str> {
     Some(match key {
         "behaviour.gapless" => "gapless",
         "behaviour.crossfade" => "crossfade_seconds",
+        "behaviour.playbackFades" => "playback_fades",
         "appearance.fontFamily" => "font_family",
         "appearance.fontWeight" => "font_weight",
         "appearance.blur" => "blur_amount",
@@ -370,7 +386,6 @@ fn page_alias(key: &str) -> Option<&'static str> {
 
 /// "127.0.0.1:5030" to the slskd API base the backend calls.
 fn slskd_url_from_address(addr: &str) -> String {
-        "behaviour.playbackFades" => "playback_fades",
     let a = addr.trim().trim_end_matches('/');
     if a.starts_with("http://") || a.starts_with("https://") {
         if a.ends_with("/api/v0") {
@@ -399,10 +414,24 @@ pub struct SettingsFile {
 
 impl SettingsFile {
     pub fn load(path: PathBuf) -> Self {
-        let mut settings: Settings = fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        let bytes = fs::read(&path).ok();
+        let raw = bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        let mut settings: Settings = bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice(b).ok())
             .unwrap_or_default();
+        if let Some(raw) = raw.as_ref() {
+            if let Some(legacy) = raw.pointer("/behaviour/scrobble").and_then(Value::as_bool) {
+                if raw.get("scrobble_lastfm").is_none() {
+                    settings.scrobble_lastfm = legacy;
+                }
+                if raw.get("scrobble_listenbrainz").is_none() {
+                    settings.scrobble_listenbrainz = legacy;
+                }
+            }
+        }
         settings.migrate_flat_keys();
         SettingsFile { path, settings: Mutex::new(settings) }
     }
@@ -454,6 +483,43 @@ mod tests {
         assert_eq!(v["behaviour"]["crossfade"], json!(5.0));
         assert_eq!(v["online"]["slskdAddress"], json!("127.0.0.1:5031"));
         assert_eq!(v["appearance"]["fontWeight"], json!(600.0));
+    }
+
+    #[test]
+    fn scrobble_services_can_be_toggled_independently() {
+        let mut s = Settings::default();
+        assert!(s.set_key("behaviour.scrobbleLastfm", json!(true)));
+        assert!(s.set_key("behaviour.scrobbleListenbrainz", json!(false)));
+        let v = s.to_json();
+        assert_eq!(v["behaviour"]["scrobbleLastfm"], json!(true));
+        assert_eq!(v["behaviour"]["scrobbleListenbrainz"], json!(false));
+        assert_eq!(v["behaviour"]["scrobble"], json!(true));
+    }
+
+    #[test]
+    fn legacy_combined_scrobble_setting_is_migrated() {
+        let path = std::env::temp_dir().join(format!("smp-settings-scrobble-{}.json", std::process::id()));
+        fs::write(&path, r#"{"behaviour":{"scrobble":true}}"#).unwrap();
+        let settings = SettingsFile::load(path.clone());
+        let settings = settings.settings.lock().unwrap();
+        assert!(settings.scrobble_lastfm && settings.scrobble_listenbrainz);
+        drop(settings);
+
+        fs::write(&path, r#"{"behaviour":{"scrobble":true},"scrobble_lastfm":false}"#).unwrap();
+        let settings = SettingsFile::load(path.clone());
+        let settings = settings.settings.lock().unwrap();
+        assert!(!settings.scrobble_lastfm && settings.scrobble_listenbrainz);
+        drop(settings);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn volume_is_limited_to_ten_times() {
+        let mut s = Settings::default();
+        assert!(s.set_key("volume", json!(12.0)));
+        assert_eq!(s.volume, MAX_VOLUME);
+        assert!(s.set_key("volume", json!(-1.0)));
+        assert_eq!(s.volume, 0.0);
     }
 
     #[test]

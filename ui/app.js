@@ -1653,7 +1653,9 @@ async function screenSettings(root, token) {
   be.appendChild(srow("Crossfade", "Blend the end of one song into the next", mkSlider(0, 12, 1, () => b.crossfade || 0, (v) => setSetting("behaviour.crossfade", v), " s")));
   be.appendChild(srow("Show artwork", "Cover art in lists and rows", mkToggle(() => b.showArtwork !== false, (v) => setSetting("behaviour.showArtwork", v))));
   be.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
-  be.appendChild(srow("Send listens to Last.fm and ListenBrainz", "Uses the sessions saved on this computer", mkToggle(() => b.scrobble, (v) => setSetting("behaviour.scrobble", v))));
+  be.appendChild(srow("Send listens to Last.fm", "Uses the saved Last.fm session", mkToggle(() => b.scrobbleLastfm ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleLastfm", v))));
+  be.appendChild(srow("Send listens to ListenBrainz", "Uses the saved ListenBrainz token", mkToggle(() => b.scrobbleListenbrainz ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleListenbrainz", v))));
+  be.appendChild(srow("Show listening activity on Discord", "Shows the song on your profile", mkToggle(() => st.discord_enabled, (v) => setSetting("discord_enabled", v))));
 
   /* online */
   const on = sec("Online", "Search further than your library and bring songs in.");
@@ -1722,35 +1724,50 @@ async function screenSettings(root, token) {
 }
 
 /* ---------- playbar ---------- */
+/* Rewrite a node only when its content really changed: the player state
+   arrives four times a second, and unguarded writes rebuild icons and text
+   nodes on every push, which reads as UI flicker (owner bug, 2026-11-25). */
+function setIf(node, html) { if (node && node._h !== html) { node._h = html; node.innerHTML = html; } }
+function txtIf(node, s) { if (node && node._t !== s) { node._t = s; node.textContent = s; } }
+
 function updatePlaybar() {
   const p = S.player;
   const t = p.track;
-  $("#npTitle").textContent = t ? t.title : "Nothing playing";
-  $("#npArtist").textContent = t ? (t.artists || []).join(", ") : "Pick a song and press play";
+  // State pushes arrive four times a second: only touch the DOM when a value
+  // really changed, or the bar flickers (owner bug, 2026-11-25).
+  txtIf($("#npTitle"), t ? t.title : "Nothing playing");
+  txtIf($("#npArtist"), t ? (t.artists || []).join(", ") : "Pick a song and press play");
   $("#npTitle").classList.toggle("clickable", !!t);
   $("#npArtist").classList.toggle("clickable", !!t);
   $(".np").classList.toggle("idle", !t);
   const artBox = $("#npArt");
-  if (t && t.artworkId) {
-    if (artBox.dataset.id !== String(t.artworkId)) {
-      artBox.dataset.id = String(t.artworkId);
-      artBox.innerHTML = "";
+  // Same rule as the mini player: rebuild only when what it shows changes.
+  const wantArt = t && t.artworkId ? String(t.artworkId) : "icon";
+  if (artBox.dataset.id !== wantArt) {
+    artBox.dataset.id = wantArt;
+    artBox.innerHTML = "";
+    if (wantArt === "icon") { artBox.innerHTML = icon("songs"); }
+    else {
       const im = el("img");
       im.alt = ""; im.loading = "lazy"; im.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:inherit";
       im.src = artSrc(t.artworkId);
       artBox.appendChild(im);
     }
-  } else { artBox.dataset.id = ""; artBox.innerHTML = icon("songs"); }
+  }
   $("#loveBtn").classList.toggle("love-on", !!(t && t.love));
-  $("#rating").innerHTML = t ? ratingStars(t.rating || 0, true) : "";
-  $("#playBtn").innerHTML = icon(p.playing ? "pause" : "play");
+  setIf($("#rating"), t ? ratingStars(t.rating || 0, true) : "");
+  setIf($("#playBtn"), icon(p.playing ? "pause" : "play"));
   $("#shuffleBtn").classList.toggle("on", !!p.shuffle);
-  $("#loopBtn").innerHTML = icon(p.loop === "one" ? "repeat-one" : "repeat");
+  setIf($("#loopBtn"), icon(p.loop === "one" ? "repeat-one" : "repeat"));
   $("#loopBtn").classList.toggle("on", p.loop !== "off");
-  $("#volBtn").innerHTML = icon(p.volume === 0 ? "mute" : "volume");
-  if (document.activeElement !== $("#volSlider")) $("#volSlider").value = Math.round((p.volume || 0) * 100);
-  $("#posCur").textContent = fmtTime(p.position);
-  $("#posTotal").textContent = fmtTime(p.duration);
+  setIf($("#volBtn"), icon(p.volume === 0 ? "mute" : "volume"));
+  const volumePercent = Math.round((p.volume || 0) * 100);
+  if (document.activeElement !== $("#volSlider")) $("#volSlider").value = volumePercent;
+  txtIf($("#volValue"), volumePercent + "%");
+  $("#volSlider").setAttribute("aria-valuetext", volumePercent + "%");
+  $("#volSlider").title = "Volume, " + volumePercent + "%";
+  txtIf($("#posCur"), fmtTime(p.position));
+  txtIf($("#posTotal"), fmtTime(p.duration));
   const sb = $("#sleepBtn");
   const st = p.sleepTimer;
   const badge = sb.querySelector(".sleep-badge") || (() => { const b = el("span", "sleep-badge"); sb.appendChild(b); return b; })();
@@ -1758,7 +1775,7 @@ function updatePlaybar() {
   else if (st && st.endOfSong) { badge.textContent = "1"; badge.style.display = ""; }
   else badge.style.display = "none";
   const sp = $("#speedBtn");
-  sp.innerHTML = icon("speed");
+  setIf(sp, icon("speed"));
   sp.classList.toggle("on", (p.speed || 1) !== 1);
   updateWave();
   if (S.mini) updateMini();
@@ -1993,14 +2010,27 @@ function toggleMini(force) {
 }
 function updateMini() {
   const t = S.player.track;
-  $("#miniTitle").textContent = t ? t.title : "Nothing playing";
-  $("#miniArtist").textContent = t ? (t.artists || []).join(", ") : "";
+  txtIf($("#miniTitle"), t ? t.title : "Nothing playing");
+  txtIf($("#miniArtist"), t ? (t.artists || []).join(", ") : "");
   const a = $("#miniArt");
-  if (t && t.artworkId) {
-    if (a.dataset.id !== String(t.artworkId)) { a.dataset.id = String(t.artworkId); a.innerHTML = ""; const im = el("img"); im.alt = ""; im.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:inherit"; im.src = artSrc(t.artworkId); a.appendChild(im); }
-  } else { a.dataset.id = ""; a.innerHTML = icon("songs"); }
-  $("#miniPlay").innerHTML = icon(S.player.playing ? "pause" : "play");
-  $("#miniFill").style.width = (S.player.duration ? (S.player.position / S.player.duration) * 100 : 0) + "%";
+  // Rebuild the art box only when what it shows really changes: the icon
+  // fallback used to be rewritten on every state push.
+  const want = t && t.artworkId ? String(t.artworkId) : "icon";
+  if (a.dataset.id !== want) {
+    a.dataset.id = want;
+    a.innerHTML = "";
+    if (want === "icon") { a.innerHTML = icon("songs"); }
+    else {
+      const im = el("img"); im.alt = "";
+      im.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:inherit";
+      im.src = artSrc(t.artworkId); a.appendChild(im);
+    }
+  }
+  setIf($("#miniPlay"), icon(S.player.playing ? "pause" : "play"));
+  const pct = S.player.duration ? (S.player.position / S.player.duration) * 100 : 0;
+  const w = pct.toFixed(3) + "%";
+  const f = $("#miniFill");
+  if (f._w !== w) { f._w = w; f.style.width = w; }
 }
 
 /* ---------- events and boot ---------- */
@@ -2027,16 +2057,20 @@ function markPlaying() {
 function wireEvents() {
   IPC.on("player.state", onPlayerState);
   // The clock and progress line move four times a second while a song plays.
+  // Everything here writes only what really changed: the smooth rAF loop
+  // paints the fills, so these pushes only keep the anchor honest.
   IPC.on("player.position", (p) => {
     if (!p) return;
     S.player.position = p.position || 0;
-    if (p.duration) S.player.duration = p.duration;
-    if (!$("#wave").classList.contains("dragging")) {
-      $("#posCur").textContent = fmtTime(S.player.position);
-      $("#posTotal").textContent = fmtTime(S.player.duration);
-      updateWave();
+    if (p.duration && p.duration !== S.player.duration) {
+      S.player.duration = p.duration;
+      txtIf($("#posTotal"), fmtTime(S.player.duration));
     }
-    $("#miniFill").style.width = (S.player.duration ? (S.player.position / S.player.duration) * 100 : 0) + "%";
+    if (!$("#wave").classList.contains("dragging")) {
+      posAnchor = { pos: S.player.position || 0, at: performance.now() };
+      renderProgress(S.player.position || 0);
+      ensurePosLoop();
+    }
     updateLyrics();
   });
   IPC.on("popup.picked", (p) => {
@@ -2141,7 +2175,13 @@ function wireControls() {
   });
   $("#volSlider").addEventListener("input", (e) => {
     S.lastVol = S.lastVol == null ? S.player.volume : S.lastVol;
-    IPC.call("player.volume", { value: e.target.value / 100 });
+    const percent = Number(e.target.value);
+    S.player.volume = percent / 100;
+    $("#volValue").textContent = percent + "%";
+    e.target.setAttribute("aria-valuetext", percent + "%");
+    e.target.title = "Volume, " + percent + "%";
+    $("#volBtn").innerHTML = icon(percent === 0 ? "mute" : "volume");
+    IPC.call("player.volume", { value: percent / 100 });
   });
   $("#volBtn").addEventListener("click", () => {
     if (S.player.volume === 0) IPC.call("player.volume", { value: S.lastVol == null ? 0.64 : S.lastVol });
@@ -2179,6 +2219,12 @@ function wireControls() {
   $("#miniClose").addEventListener("click", () => { toggleMini(false); IPC.call("window.close", {}); });
 
   document.addEventListener("keydown", (e) => {
+    // The pop-up window never takes focus, so it plays every key we forward.
+    if (popupTokenNow != null && !e.ctrlKey) {
+      e.preventDefault();
+      IPC.call("popup.key", { key: e.key });
+      return;
+    }
     if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); $("#searchInput").focus(); }
     else if (e.key === "Escape") {
       if (S.mini) toggleMini(false);
@@ -2189,6 +2235,7 @@ function wireControls() {
     }
   });
   document.addEventListener("mousedown", (e) => {
+    if (popupTokenNow != null) popupClose();
     if (S.online.open && !e.target.closest("#onlinePanel") && !e.target.closest("#searchBox")) { S.online.open = false; closePop($("#onlinePanel"), "right"); const u = document.querySelector(".online-underlay"); if (u) closePop(u, "right", true); }
     if (S.queueOpen && !e.target.closest("#queueDrawer") && !e.target.closest("#queueBtn")) toggleQueue(false);
   }, true);
@@ -2208,6 +2255,8 @@ const CHECK_HTML = `<span class="ic chk"><svg viewBox="0 0 24 24" fill="none" st
    at once (the main window moved). Up to three stack, newest at the bottom. */
 function bootToast() {
   document.body.classList.add("popup", "toastpage");
+  /* Match the toast ring to the window's own 8 physical px corner radius. */
+  document.documentElement.style.setProperty("--pop-r", (8 / (window.devicePixelRatio || 1)).toFixed(2) + "px");
   ["#app", "#npPage", "#onlinePanel", "#queueDrawer", "#miniPlayer", "#popupLayer"].forEach((sel) => {
     const n = document.querySelector(sel);
     if (n) n.remove();
@@ -2394,11 +2443,15 @@ function bootPopup() {
       r.dataset.speed = m.speed && m.speed !== "normal" ? m.speed : "";
       r.dataset.still = m.still || "";
     }
+    /* The native window rounds at 8 physical px (DWM small radius). Keep the
+       surface's radius matched to it in CSS px or the corner cuts the ring. */
+    document.documentElement.style.setProperty("--pop-r", (8 / (window.devicePixelRatio || 1)).toFixed(2) + "px");
     P.token = payload.token || "";
     P.kind = payload.kind || "menu";
     P.place = payload.placement || "point";
     P.shown = false;
     P.rows = []; P.kbd = -1; P.buf = ""; P.subs = [];
+    clearTimeout(P.hideT); // a replaced pop-up's close timer must not wipe this one
     layer.innerHTML = "";
     let s;
     if (P.kind === "dialog") s = buildDialog(payload);
@@ -2430,20 +2483,21 @@ function bootPopup() {
 
   function hide() {
     clearTimeout(P.fallback);
-    if (!P.surface) { post("popup.hidden"); return; }
+    const tok = P.token;
+    if (!P.surface) { post("popup.hidden", { token: tok }); return; }
     const s = P.surface;
-    if (!motionOn()) {
+    const finish = () => {
+      // A newer render may have replaced this surface: only clean up our own.
+      if (P.surface !== s) return;
       layer.innerHTML = ""; P.surface = null; P.subs = [];
-      post("popup.hidden");
-      return;
-    }
+      post("popup.hidden", { token: tok });
+    };
+    if (!motionOn()) { finish(); return; }
     const dir = slideDir();
     s.classList.remove("anim-in-down", "anim-in-up", "anim-in-side");
     s.classList.add("closing", "anim-out-" + dir);
-    setTimeout(() => {
-      layer.innerHTML = ""; P.surface = null; P.subs = [];
-      post("popup.hidden");
-    }, readDur("--dur-close") + 20);
+    clearTimeout(P.hideT);
+    P.hideT = setTimeout(finish, readDur("--dur-close") + 20);
   }
 
   /* nested sub-menu: another glass panel beside this one, inside the same window */
@@ -2515,7 +2569,7 @@ function bootPopup() {
     if (btn) pick(btn.dataset.id);
   });
 
-  document.addEventListener("keydown", (e) => {
+  function handleKey(e) {
     if (!P.surface) return;
     if (e.key === "Escape") { e.preventDefault(); post("popup.close", { token: P.token }); return; }
     if (P.kind === "dialog" || P.kind === "popover") {
@@ -2531,9 +2585,15 @@ function bootPopup() {
     else if (e.key === "ArrowRight") { e.preventDefault(); const r = P.rows[P.kbd]; if (r && r._kids) openSubmenu(r); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); if (P.subs.length) closeSubmenus(P.subs.length - 1); }
     else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) typeFind(e.key);
-  });
+  }
+  document.addEventListener("keydown", handleKey);
 
-  window.__smpPopup = { render, shown, hide };
+  window.__smpPopup = {
+    render, shown, hide,
+    key(p) {
+      handleKey({ key: p.key, ctrlKey: false, altKey: false, metaKey: false, target: { tagName: "" }, preventDefault() {} });
+    },
+  };
 }
 
 async function boot() {

@@ -875,6 +875,7 @@ fn main() {
     online::register_player(&player);
     smtc::register_player(&player);
     let smtc = Arc::new(Mutex::new(Smtc::new()));
+    smtc::register_worker(&smtc);
     let discord_on = settings.settings.lock().unwrap().discord_enabled;
     let discord = Arc::new(Mutex::new(discord::Discord::new(discord_on)));
     {
@@ -997,6 +998,10 @@ fn main() {
         .build(&event_loop)
         .expect("popup window");
     popup::apply_acrylic(popup_window.hwnd(), popup::TINT);
+    // Menus must never activate: taking focus flips Win32 focus into the
+    // WebView2 child, which fires Focused(false) on this window and closed
+    // every menu the instant it opened (owner bug, 2026-11-25).
+    popup::make_no_activate(popup_window.hwnd());
     let popup_ipc = event_loop.create_proxy();
     let popup_view = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url("smp://app/index.html?popup=1")
@@ -1209,6 +1214,15 @@ fn main() {
                         let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
                         reply(&events, id, true, json!({ "ok": true }));
                     }
+                    "popup.key" => {
+                        // The pop-up never takes focus, so the main page forwards keys.
+                        let key = serde_json::to_string(&v["args"]["key"])
+                            .unwrap_or_else(|_| "\"\"".to_string());
+                        let _ = popup_view.evaluate_script(&format!(
+                            "window.__smpPopup&&window.__smpPopup.key({key})"
+                        ));
+                        reply(&events, id, true, json!({ "ok": true }));
+                    }
                     "toast.show" => {
                         // No toast over a hidden or minimised window.
                         if window.is_visible() && !window.is_minimized() {
@@ -1244,9 +1258,13 @@ fn main() {
                             position: wry::dpi::PhysicalPosition::new(0, 0).into(),
                             size: wry::dpi::PhysicalSize::new(w as u32, h as u32).into(),
                         });
-                        popup_window.set_visible(true);
-                        popup_window.set_focus();
-                        let _ = popup_view.focus();
+                        if popup_kind == "dialog" {
+                            popup_window.set_visible(true);
+                            popup_window.set_focus();
+                            let _ = popup_view.focus();
+                        } else {
+                            popup::show_at_no_activate(popup_window.hwnd(), x, y, w, h);
+                        }
                         let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.shown()");
                     }
                     "popup.pick" => {
@@ -1260,10 +1278,15 @@ fn main() {
                     }
                     // The close animation finished.
                     "popup.hidden" => {
-                        popup_window.set_visible(false);
-                        if pending.open {
-                            pending.open = false;
-                            events.emit("popup.closed", json!({ "token": token }));
+                        // A replaced pop-up's stale close still arrives: only hide the
+                        // window when the token still names the pop-up that is open.
+                        let tok = args["token"].as_str().unwrap_or("");
+                        if !pending.open || tok == pending.token {
+                            popup_window.set_visible(false);
+                            if pending.open {
+                                pending.open = false;
+                                events.emit("popup.closed", json!({ "token": token }));
+                            }
                         }
                     }
                     "window.startDrag" => {
@@ -1310,6 +1333,14 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Emit(script)) => {
                 let _ = webview.evaluate_script(&script);
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. }
+                if window_id == window.id() =>
+            {
+                // Clicking into another app closes menus; dialogs stay.
+                if pending.open && popup_kind != "dialog" {
+                    let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. }
                 if window_id == popup_window.id() =>
