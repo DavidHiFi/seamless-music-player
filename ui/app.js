@@ -2013,18 +2013,10 @@ function updateMini() {
   txtIf($("#miniTitle"), t ? t.title : "Nothing playing");
   txtIf($("#miniArtist"), t ? (t.artists || []).join(", ") : "");
   const a = $("#miniArt");
-  // Rebuild the art box only when what it shows really changes: the icon
-  // fallback used to be rewritten on every state push.
-  const want = t && t.artworkId ? String(t.artworkId) : "icon";
-  if (a.dataset.id !== want) {
-    a.dataset.id = want;
-    a.innerHTML = "";
-    if (want === "icon") { a.innerHTML = icon("songs"); }
-    else {
-      const im = el("img"); im.alt = "";
-      im.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:inherit";
-      im.src = artSrc(t.artworkId); a.appendChild(im);
-    }
+  const src = t ? artSrc(t.artworkId) : "";
+  if (a.dataset.src !== src) {
+    a.dataset.src = src;
+    a.replaceChildren(artImg(src, "mini-cover", "songs"));
   }
   setIf($("#miniPlay"), icon(S.player.playing ? "pause" : "play"));
   const pct = S.player.duration ? (S.player.position / S.player.duration) * 100 : 0;
