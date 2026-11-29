@@ -20,9 +20,7 @@ Your local library, synced lyrics and a visualiser, in a dark frosted-glass look
 <img src="https://img.shields.io/github/v/release/DavidHiFi/seamless-music-player?style=flat-square&label=version&color=8957E5&labelColor=161B22" alt="Latest version">
 <img src="https://img.shields.io/github/downloads/DavidHiFi/seamless-music-player/total?style=flat-square&label=downloads&color=1F6FEB&labelColor=161B22" alt="Total downloads">
 <img src="https://img.shields.io/badge/platform-Windows-DB6D28?style=flat-square&labelColor=161B22" alt="Platform: Windows">
-<a href="https://github.com/DavidHiFi/seamless-music-player/releases/latest">
-<img src="https://img.shields.io/badge/scanned%20VirusTotal%20%2B%20SHA--256-2EA043?style=flat-square&labelColor=161B22" alt="Every release is scanned on VirusTotal and lists SHA-256 checksums">
-</a>
+<a href="https://github.com/DavidHiFi/seamless-music-player/releases/latest"><img src="https://img.shields.io/badge/scanned-VirusTotal%20%2B%20SHA--256-394EFF?style=flat-square&logo=virustotal&logoColor=white&labelColor=161B22" alt="Every release file is scanned on VirusTotal and listed with its SHA-256 checksum"></a>
 
 </div>
 
