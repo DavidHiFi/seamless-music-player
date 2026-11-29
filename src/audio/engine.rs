@@ -156,7 +156,7 @@ impl Worker {
                 let _ = self.ev.send(EngineEv::Device { name: o.device_name.clone(), rate: o.rate, ok: true });
                 // A track that was already loaded carries on at the new rate.
                 if self.playing && self.dec.is_some() {
-                    o.shared.fade_target.store(1.0f32.to_bits(), Ordering::Relaxed);
+                    o.shared.set_playback(true, self.settings.settings.lock().unwrap().playback_fades);
                 }
                 Some(o)
             }
@@ -508,19 +508,17 @@ fn handle(w: &mut Worker, cmd: Cmd, out: &mut Option<output::Output>) -> bool {
         Cmd::Play { path, seek } => {
             w.playing = true;
             w.load(&path, seek);
-            // Fade in from silence.
             w.shared.fade_cur.store(0.0f32.to_bits(), Ordering::Relaxed);
-            w.shared.fade_target.store(1.0f32.to_bits(), Ordering::Relaxed);
+            w.shared.set_playback(true, w.settings.settings.lock().unwrap().playback_fades);
         }
         Cmd::SetNext { path } => w.preload(path),
         Cmd::Pause => {
             w.playing = false;
-            // Fade the buffered tail out under the pause.
-            w.shared.fade_target.store(0.0f32.to_bits(), Ordering::Relaxed);
+            w.shared.set_playback(false, w.settings.settings.lock().unwrap().playback_fades);
         }
         Cmd::Resume => {
             w.playing = true;
-            w.shared.fade_target.store(1.0f32.to_bits(), Ordering::Relaxed);
+            w.shared.set_playback(true, w.settings.settings.lock().unwrap().playback_fades);
         }
         Cmd::Seek { seconds } => {
             if let Some(d) = w.dec.as_mut() {

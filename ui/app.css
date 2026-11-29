@@ -878,6 +878,9 @@ img { -webkit-user-drag: none; user-select: none; }
 .online-note.error { color: var(--red); }
 
 .online-row { min-height: 48px; padding: 5px 6px; }
+.online-h2 { display: flex; align-items: center; gap: 10px; }
+.online-page .online-section { padding-left: 8px; }
+.search-lib:empty { display: none; }
 
 /* ---------- queue drawer ---------- */
 .drawer {

@@ -1238,15 +1238,26 @@ async function screenFolders(root, token) {
 /* ---------- search screen and online panel ---------- */
 async function screenSearch(root, token) {
   const q = S.params.q || "";
-  root.appendChild(pageHead(q ? `Results for "${q}"` : "Search", q ? "From your library" : "Type in the search box above"));
+  root.appendChild(pageHead(q ? `Results for "${q}"` : "Search", q ? "Your library and online" : "Type in the search box above, then press Enter"));
   if (!q) return;
+  const lib = el("div", "search-lib");
+  const onlineBlk = el("div", "block");
+  const onlineHead = el("div", "h2 online-h2", "Online");
+  const spin = el("span", "spin small" + (S.online.busy ? "" : " hidden"));
+  spin.id = "searchOnlineSpin";
+  onlineHead.appendChild(spin);
+  const box = el("div", "online-page");
+  box.id = "searchOnline";
+  onlineBlk.append(onlineHead, box);
+  root.append(lib, onlineBlk);
+  renderOnlineInto(box);
   const res = await IPC.call("library.search", { q });
   if (token !== S.renderToken) return;
   if (!res || (!res.tracks.length && !res.albums.length && !res.artists.length)) {
-    root.appendChild(stateBox("info", "search", "Nothing in your library",
-      "No song, album or artist matches. The Online panel on the right looks further.", "Clear search", () => clearSearch()));
+    lib.appendChild(el("div", "online-note", "Nothing in your library matches. Online results are below."));
     return;
   }
+  root = lib;
   if (res.tracks.length) {
     const blk = el("div", "block");
     blk.appendChild(el("div", "h2", "Songs"));
@@ -1283,13 +1294,30 @@ function onSearchInput() {
   $("#searchBox").classList.toggle("has-text", !!q);
   if (!q) { clearSearchResults(); return; }
   clearTimeout(onlineTimer);
-  onlineTimer = setTimeout(() => runOnlineSearch(q), 350);
-  if (S.page !== "search") nav("search", { q }, true);
-  else { S.params.q = q; }
+  onlineTimer = setTimeout(() => {
+    runOnlineSearch(q);
+    // On the results page, typing updates the page instead of opening the panel.
+    if (S.page === "search") nav("search", { q }, true);
+  }, 350);
+}
+// Enter opens the full results page: library and online, like Dopamine's.
+function openSearchPage() {
+  const q = $("#searchInput").value.trim();
+  if (!q) return;
+  clearTimeout(onlineTimer);
+  closeOnline();
+  if (S.page === "search") {
+    if (S.params.q !== q) nav("search", { q }, true);
+  } else {
+    nav("search", { q });
+  }
+  if (S.online.q !== q) runOnlineSearch(q);
 }
 function clearSearchResults() {
-  S.online.soulseek = []; S.online.youtube = [];
-  if (S.page === "search") { S.params.q = ""; renderPage(); }
+  clearTimeout(onlineTimer);
+  S.online.q = "";
+  S.online.soulseek = []; S.online.albums = []; S.online.youtube = [];
+  if (S.page === "search") nav("search", { q: "" }, true);
   closeOnline();
 }
 function clearSearch() {
@@ -1303,18 +1331,23 @@ async function runOnlineSearch(q) {
   S.online.q = q;
   S.online.busy = true;
   S.online.peersProblem = "";
-  $("#onlineSpin").classList.remove("hidden");
-  openOnline();
-  $("#onlineBody").innerHTML = "";
-  $("#onlineBody").appendChild(el("div", "online-note", "Looking online…"));
+  S.online.failed = false;
+  S.online.soulseek = []; S.online.albums = []; S.online.youtube = [];
+  setOnlineSpin();
+  if (S.page !== "search") openOnline();
+  renderOnline();
   const res = await IPC.call("online.search", { q });
-  if (res === null) {
+  if (res === null && S.online.q === q) {
     S.online.busy = false;
-    $("#onlineSpin").classList.add("hidden");
-    $("#onlineBody").innerHTML = "";
-    $("#onlineBody").appendChild(stateBox("error", "warning", "Could not reach the online sources",
-      "slskd or the video search did not answer. Check they are running, then search again.", "Try again", () => runOnlineSearch(q)));
+    S.online.failed = true;
+    setOnlineSpin();
+    renderOnline();
   }
+}
+function setOnlineSpin() {
+  $("#onlineSpin").classList.toggle("hidden", !S.online.busy);
+  const s = document.getElementById("searchOnlineSpin");
+  if (s) s.classList.toggle("hidden", !S.online.busy);
 }
 function openOnline() {
   S.online.open = true;
@@ -1336,41 +1369,71 @@ function ensureUnderlay(panelSel, cls) {
   document.body.appendChild(u);
   u.getBoundingClientRect(); pr();
 }
+// Rows are kept and updated in place, keyed by resultId. Rebuilding them on
+// every results or progress push restarted their fade and made hover pulse.
 function renderOnline() {
-  const body = $("#onlineBody");
-  if (!S.online.open) return;
-  body.innerHTML = "";
+  if (S.online.open) renderOnlineInto($("#onlineBody"));
+  const page = document.getElementById("searchOnline");
+  if (page) renderOnlineInto(page);
+}
+function keepNode(body, key, make) {
+  if (!body._nodes) body._nodes = new Map();
+  let n = body._nodes.get(key);
+  if (!n) { n = make(); body._nodes.set(key, n); }
+  return n;
+}
+function syncChildren(parent, want) {
+  want.forEach((n, i) => { if (parent.children[i] !== n) parent.insertBefore(n, parent.children[i] || null); });
+  while (parent.children.length > want.length) parent.lastChild.remove();
+}
+function renderOnlineInto(body) {
+  const old = body._rows || new Map();
+  const next = new Map();
+  const want = [];
   const groups = [["Soulseek", S.online.soulseek], ["Albums", S.online.albums], ["YouTube", S.online.youtube]];
-  let any = false;
   groups.forEach(([label, items]) => {
     if (!items || !items.length) return;
-    any = true;
-    body.appendChild(el("div", "online-section", label));
-    const rows = el("div", "rows");
-    items.forEach((it) => rows.appendChild(onlineRow(it)));
-    body.appendChild(rows);
+    want.push(keepNode(body, "sec:" + label, () => el("div", "online-section", label)));
+    const rows = keepNode(body, "rows:" + label, () => el("div", "rows"));
+    syncChildren(rows, items.map((it) => {
+      let r = old.get(it.resultId);
+      if (r) updateOnlineRow(r, it); else r = onlineRow(it);
+      next.set(it.resultId, r);
+      return r;
+    }));
+    want.push(rows);
   });
+  body._rows = next;
   if (S.online.peersProblem) {
-    body.appendChild(el("div", "online-note", S.online.peersProblem));
+    const t = S.online.peersProblem;
+    want.push(keepNode(body, "note:" + t, () => el("div", "online-note", esc(t))));
   }
-  if (!any) {
-    if (S.online.busy) {
-      body.appendChild(el("div", "online-note", "Looking online…"));
+  if (!next.size) {
+    if (S.online.failed) {
+      want.push(keepNode(body, "failed", () => stateBox("error", "warning", "Could not reach the online sources",
+        "slskd or the video search did not answer. Check they are running, then search again.", "Try again", () => runOnlineSearch(S.online.q))));
+    } else if (S.online.busy || !S.online.q) {
+      want.push(keepNode(body, "busy", () => el("div", "online-note", "Looking online…")));
     } else {
-      body.appendChild(stateBox("info", "stream", "Nothing found",
-        "No online results for this search. Try different words."));
+      want.push(keepNode(body, "none", () => stateBox("info", "stream", "Nothing found",
+        "No online results for this search. Try different words.")));
     }
   }
+  syncChildren(body, want);
+}
+function onlineSub(it) {
+  return [it.artist, it.album, it.user, it.duration ? fmtTime(it.duration) : ""].filter(Boolean).map(esc).join('<span class="sep">·</span>');
 }
 function onlineRow(it) {
   const r = el("div", "row online-row");
+  r._it = it;
   const art = artImg(artSrc(it.artworkId), "r-art", it.kind === "album" ? "albums" : "songs");
   const titles = el("div", "r-titles");
   titles.appendChild(el("div", "r-name", esc(it.title || it.name || "?")));
   const sub = el("div", "r-sub");
-  sub.innerHTML = [it.artist, it.album, it.user, it.duration ? fmtTime(it.duration) : ""].filter(Boolean).map(esc).join('<span class="sep">·</span>');
+  sub.innerHTML = onlineSub(it);
+  r._sub = sub;
   titles.appendChild(sub);
-  const dl = S.downloads.get(it.resultId);
   if (it.bitrate || it.lossless) {
     const chip = el("span", "qchip" + (it.lossless ? " lossless" : ""), esc(it.lossless ? "lossless" : it.bitrate + " kbps"));
     r.append(art, titles, chip);
@@ -1378,30 +1441,51 @@ function onlineRow(it) {
   const icons = el("div", "r-icons");
   const play = el("button", "iconbtn", icon("stream"));
   play.title = "Stream now";
-  play.addEventListener("click", () => IPC.call("online.stream", { resultId: it.resultId }));
-  const get = el("button", "iconbtn", icon("download"));
-  get.title = "Download";
-  if (dl) {
-    if (dl.pct != null && dl.pct >= 0) {
-      get.innerHTML = `<span class="percent">${dl.pct}%</span>`;
-      get.classList.add("on");
-    } else {
-      get.innerHTML = icon("check");
-      get.classList.add("on");
-    }
-  }
+  play.addEventListener("click", () => IPC.call("online.stream", { resultId: r._it.resultId }));
+  const get = el("button", "iconbtn");
+  r._get = get;
+  paintDownload(r);
   get.addEventListener("click", async () => {
-    if (S.downloads.get(it.resultId)) return;
-    get.innerHTML = "";
-    get.appendChild(el("span", "spin small"));
-    const res = await IPC.call("online.download", { resultId: it.resultId });
-    if (res && res.jobId) S.downloads.set(it.resultId, { jobId: res.jobId, pct: -1 });
-    else if (res === null) toast("error", "Download did not start", "The source did not answer.");
+    const rid = r._it.resultId;
+    if (S.downloads.get(rid)) return;
+    S.downloads.set(rid, { jobId: null, pct: -1, state: "starting" });
+    renderOnline();
+    const res = await IPC.call("online.download", { resultId: rid });
+    if (res && res.jobId) {
+      const d = S.downloads.get(rid);
+      if (d && d.state === "starting") { d.jobId = res.jobId; d.state = "running"; }
+    } else {
+      S.downloads.delete(rid);
+      toast("error", "Download did not start", (res && res.error) || "The source did not answer.");
+    }
+    renderOnline();
   });
   icons.append(play, get);
   r.appendChild(icons);
-  r.addEventListener("dblclick", () => IPC.call("online.stream", { resultId: it.resultId }));
+  r.addEventListener("dblclick", () => IPC.call("online.stream", { resultId: r._it.resultId }));
   return r;
+}
+function updateOnlineRow(r, it) {
+  r._it = it;
+  const sub = onlineSub(it);
+  if (r._sub.innerHTML !== sub) r._sub.innerHTML = sub;
+  paintDownload(r);
+}
+// Only touches the button when its look really changes, so a spinner never restarts.
+function paintDownload(r) {
+  const get = r._get;
+  const d = S.downloads.get(r._it.resultId);
+  let look = "idle";
+  if (d && d.state === "done") look = "done";
+  else if (d && d.pct > 0) look = "pct:" + d.pct;
+  else if (d) look = "wait";
+  if (get._look === look) return;
+  get._look = look;
+  get.classList.toggle("on", look !== "idle");
+  if (look === "idle") { get.innerHTML = icon("download"); get.title = "Download"; }
+  else if (look === "done") { get.innerHTML = icon("check"); get.title = "Downloaded"; }
+  else if (look === "wait") { get.innerHTML = ""; get.appendChild(el("span", "spin small")); get.title = (d && d.label) || "Asking for it"; }
+  else { get.innerHTML = `<span class="percent">${d.pct}%</span>`; get.title = (d && d.label) || "Downloading"; }
 }
 
 /* ---------- queue drawer ---------- */
@@ -1565,6 +1649,7 @@ async function screenSettings(root, token) {
   const b = st.behaviour || {};
   be.appendChild(srow("Enqueue by default", "Double click adds to the queue instead of playing now", mkToggle(() => b.enqueueByDefault, (v) => setSetting("behaviour.enqueueByDefault", v))));
   be.appendChild(srow("Gapless", "No silence between songs in an album", mkToggle(() => b.gapless !== false, (v) => setSetting("behaviour.gapless", v))));
+  be.appendChild(srow("Fade when playing or pausing", "Ease the volume in and out when you start or pause", mkToggle(() => !!b.playbackFades, (v) => setSetting("behaviour.playbackFades", v))));
   be.appendChild(srow("Crossfade", "Blend the end of one song into the next", mkSlider(0, 12, 1, () => b.crossfade || 0, (v) => setSetting("behaviour.crossfade", v), " s")));
   be.appendChild(srow("Show artwork", "Cover art in lists and rows", mkToggle(() => b.showArtwork !== false, (v) => setSetting("behaviour.showArtwork", v))));
   be.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
@@ -1984,13 +2069,14 @@ function wireEvents() {
     if (p.done >= p.total && p.total > 0) S.scan = null;
   });
   IPC.on("online.results", (p) => {
-    if (!p) return;
+    if (!p || p.query !== S.online.q) return;
     S.online.soulseek = p.soulseek || [];
     S.online.albums = p.albums || [];
     S.online.youtube = p.youtube || [];
     S.online.peersProblem = p.peersProblem || "";
     S.online.busy = !!(p.searchingPeers || p.searchingYouTube);
-    $("#onlineSpin").classList.toggle("hidden", !S.online.busy);
+    S.online.failed = false;
+    setOnlineSpin();
     renderOnline();
   });
   IPC.on("track.updated", (t) => {
@@ -2010,11 +2096,14 @@ function wireEvents() {
   IPC.on("download.progress", (p) => {
     if (!p) return;
     for (const [rid, d] of S.downloads) {
-      if (d.jobId === p.jobId) {
+      if (d.jobId === p.jobId || (!d.jobId && rid === p.jobId)) {
+        if (d.state === "done") break;
+        d.jobId = p.jobId;
         d.pct = p.pct;
+        d.label = p.label || "";
         d.state = p.state;
-        if (p.state === "done") { toast("ok", "Download finished", "It is in your Downloads folder."); S.downloads.delete(rid); }
-        else if (p.state === "error") { toast("error", "Download failed", "The source stopped answering."); S.downloads.delete(rid); }
+        if (p.state === "done") toast("ok", "Download finished", "It is in your Downloads folder.");
+        else if (p.state === "error") { toast("error", "Download failed", p.label || "The source stopped answering."); S.downloads.delete(rid); }
         break;
       }
     }
@@ -2077,7 +2166,7 @@ function wireControls() {
 
   const inp = $("#searchInput");
   inp.addEventListener("input", onSearchInput);
-  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { if (S.page !== "search") nav("search", { q: inp.value.trim() }, true); } });
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); openSearchPage(); } });
   $("#searchClear").addEventListener("click", clearSearch);
   $("#onlineClose").addEventListener("click", () => { clearSearchResults(); closeOnline(); });
   $("#queueClose").addEventListener("click", () => toggleQueue(false));

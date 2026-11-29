@@ -24,18 +24,28 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(rate: u32, channels: u32, ring_frames: usize) -> Arc<Shared> {
-        let fade_step = (0.004 / (rate as f32 * 0.005)).max(0.0002);
         Arc::new(Shared {
             ring: RwLock::new(Arc::new(Ring::new(ring_frames, channels as usize))),
             volume: AtomicU32::new(1.0f32.to_bits()),
             fade_target: AtomicU32::new(0.0f32.to_bits()),
             fade_cur: AtomicU32::new(0.0f32.to_bits()),
-            fade_step: AtomicU32::new(fade_step.to_bits()),
+            fade_step: AtomicU32::new(1.0f32.to_bits()),
             consumed: AtomicU64::new(0),
             rate: AtomicU32::new(rate),
             channels: AtomicU32::new(channels),
             alive: AtomicBool::new(true),
         })
+    }
+
+    pub fn set_playback(&self, playing: bool, fade: bool) {
+        let target: f32 = if playing { 1.0 } else { 0.0 };
+        let step = if fade {
+            1.0 / (0.05 * self.rate.load(Ordering::Relaxed).max(1) as f32)
+        } else {
+            1.0
+        };
+        self.fade_step.store(step.to_bits(), Ordering::Relaxed);
+        self.fade_target.store(target.to_bits(), Ordering::Release);
     }
 
     /// Swap in a fresh ring and reset the consumed counter as one step, so
@@ -148,24 +158,40 @@ fn fill(shared: &Shared, data: &mut [f32], _scratch: &mut Vec<f32>) {
         return;
     }
     let ch = shared.channels.load(Ordering::Relaxed).max(1) as usize;
-    let ring = shared.ring.read().unwrap().clone();
-    let n = ring.read(data);
-    for s in data[n * ch..].iter_mut() {
-        *s = 0.0;
-    }
-    // Gain: fade ramps toward its target, volume is direct. Both multiply.
+    let target = f32::from_bits(shared.fade_target.load(Ordering::Acquire));
     let step = Shared::f32a(&shared.fade_step);
-    let target = Shared::f32a(&shared.fade_target);
-    let mut cur = Shared::f32a(&shared.fade_cur);
-    cur += (target - cur).clamp(-step, step);
-    shared.fade_cur.store(cur.to_bits(), Ordering::Relaxed);
+    let mut cur = if step >= 1.0 { target } else { Shared::f32a(&shared.fade_cur) };
+    let frames = if target == 0.0 {
+        if cur == 0.0 { 0 } else { (data.len() / ch).min((cur / step).ceil() as usize) }
+    } else {
+        data.len() / ch
+    };
+    let n = if frames == 0 {
+        0
+    } else {
+        shared.ring.read().unwrap().read(&mut data[..frames * ch])
+    };
+    data[n * ch..].fill(0.0);
     let vol = Shared::f32a(&shared.volume);
-    let g = cur * vol;
-    if g < 0.999 {
-        for s in data[..n * ch].iter_mut() {
-            *s *= g;
+    if cur == target {
+        if vol != 1.0 {
+            for sample in &mut data[..n * ch] {
+                *sample *= vol;
+            }
+        }
+    } else {
+        for frame in data[..n * ch].chunks_exact_mut(ch) {
+            cur += (target - cur).clamp(-step, step);
+            for sample in frame {
+                *sample *= cur * vol;
+            }
+        }
+        // A pause still reaches silence if the buffered tail runs out.
+        if target == 0.0 && n < frames {
+            cur = 0.0;
         }
     }
+    shared.fade_cur.store(cur.to_bits(), Ordering::Relaxed);
     shared.consumed.fetch_add(n as u64, Ordering::Relaxed);
 }
 
@@ -180,3 +206,26 @@ pub type SharedRef = Arc<Shared>;
 // The engine keeps one shared state per Output; when the device changes the
 // new Output brings its own. This mutex guards the rebuild.
 pub type RebuildGuard = Mutex<()>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_without_fade_preserves_the_buffer() {
+        let shared = Shared::new(48_000, 1, 16);
+        shared.ring.read().unwrap().write(&[0.5, 0.75]);
+        let mut sample = [0.0];
+        let mut scratch = Vec::new();
+        shared.set_playback(true, false);
+        fill(&shared, &mut sample, &mut scratch);
+        assert_eq!(sample, [0.5]);
+        shared.set_playback(false, false);
+        fill(&shared, &mut sample, &mut scratch);
+        assert_eq!(sample, [0.0]);
+        assert_eq!(shared.consumed.load(Ordering::Relaxed), 1);
+        shared.set_playback(true, false);
+        fill(&shared, &mut sample, &mut scratch);
+        assert_eq!(sample, [0.75]);
+    }
+}

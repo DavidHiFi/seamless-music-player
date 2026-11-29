@@ -52,6 +52,7 @@ pub struct Settings {
     pub crossfade_seconds: f64,
     pub replaygain: String,
     pub preamp_db: f64,
+    pub playback_fades: bool,
     pub eq_enabled: bool,
     pub eq_preset: String,
     pub eq_gains: Vec<f64>,
@@ -106,6 +107,7 @@ impl Default for Settings {
             crossfade_seconds: 0.0,
             replaygain: "off".into(),
             preamp_db: 0.0,
+            playback_fades: false,
             eq_enabled: false,
             eq_preset: "Flat".into(),
             eq_gains: vec![0.0; 10],
@@ -200,6 +202,7 @@ impl Settings {
             "eq_preset" => {
                 if let Some(v) = value.as_str() { self.eq_preset = v.to_string() }
             }
+            "playback_fades" => self.playback_fades = value.as_bool().unwrap_or(false),
             "eq_gains" => {
                 if let Value::Array(a) = value {
                     let g: Vec<f64> = a.iter().filter_map(|v| v.as_f64()).collect();
@@ -300,6 +303,7 @@ impl Settings {
         let mut advanced = group("advanced");
         if let Some(d) = &self.device_id {
             advanced.insert("outputDevice".into(), d.clone().into());
+        behaviour.insert("playbackFades".into(), self.playback_fades.into());
         }
         o.insert("appearance".into(), Value::Object(appearance));
         o.insert("behaviour".into(), Value::Object(behaviour));
@@ -366,6 +370,7 @@ fn page_alias(key: &str) -> Option<&'static str> {
 
 /// "127.0.0.1:5030" to the slskd API base the backend calls.
 fn slskd_url_from_address(addr: &str) -> String {
+        "behaviour.playbackFades" => "playback_fades",
     let a = addr.trim().trim_end_matches('/');
     if a.starts_with("http://") || a.starts_with("https://") {
         if a.ends_with("/api/v0") {

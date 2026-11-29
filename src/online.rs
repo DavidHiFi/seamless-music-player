@@ -34,18 +34,11 @@ fn now_ms() -> u128 {
 
 struct Attempt {
     source: Value,
-    id: Option<i64>,
+    id: Option<String>,
     last_bytes: u64,
     last_move_at: u128,
     requested_at: u128,
     percent: i64,
-}
-
-impl Attempt {
-    /// True while the source still gets a fair chance to move bytes.
-    fn active_attempt(&self, now: u128) -> bool {
-        now.saturating_sub(self.last_move_at) <= STALL_MS && self.percent < 100
-    }
 }
 
 struct Job {
@@ -74,6 +67,7 @@ struct Job {
     last_move_at: u128,
     child: Option<Arc<Mutex<std::process::Child>>>,
     lines: Arc<Mutex<Vec<String>>>,
+    youtube_reader: Option<std::thread::JoinHandle<()>>,
     youtube_path: Option<String>,
     target: Option<PathBuf>,
 }
@@ -157,6 +151,8 @@ impl Online {
         {
             let mut g = self.inner.lock().unwrap();
             if query == g.results.query && !query.is_empty() {
+                drop(g);
+                self.emit_results();
                 return;
             }
             g.results = Results {
@@ -302,7 +298,7 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
                 continue;
             }
             let folder = filename.rsplit_once('\\').map(|(f, _)| f.to_string()).unwrap_or_default();
-            let size = raw["size"].as_f64().unwrap_or(0.0);
+            let size = raw["size"].as_u64().unwrap_or(0);
             let lossless = net::is_lossless(&filename);
             let quality = net::quality_text(&ext, raw);
             let source = json!({
@@ -632,7 +628,8 @@ impl Online {
 
     fn start_job(&self, rid: &str, res: &Value, mode: &str) -> Result<String, String> {
         let title = res["title"].as_str().unwrap_or("Online song").to_string();
-        let query = self.inner.lock().unwrap().results.query.clone();
+        let query = [res["artist"].as_str().unwrap_or(""), title.as_str()]
+            .join(" ").trim().to_string();
         let (sources, youtube_url): (Vec<Value>, Option<String>) = if let Some(u) = res["youtubeUrl"].as_str() {
             (Vec::new(), Some(u.to_string()))
         } else if let Some(files) = res["files"].as_array() {
@@ -650,6 +647,7 @@ impl Online {
         if let Some(t) = &target {
             let _ = std::fs::create_dir_all(t);
         }
+        let files = res["files"].as_array().cloned().unwrap_or_default();
         let job = Job {
             key: rid.to_string(),
             title,
@@ -669,18 +667,25 @@ impl Online {
             youtube_percent: 0,
             started_at: now_ms(),
             tags: None,
-            files: Vec::new(),
+            files,
             file_done: Vec::new(),
             next_to_hand: 0,
             requested_at: 0,
             last_move_at: 0,
             child: None,
             lines: Arc::new(Mutex::new(Vec::new())),
+            youtube_reader: None,
             youtube_path: None,
             target,
         };
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.jobs.contains_key(rid) {
+                return Err("This result is already being fetched".into());
+            }
+            inner.jobs.insert(rid.to_string(), job);
+        }
         self.ensure_poller();
-        self.inner.lock().unwrap().jobs.insert(rid.to_string(), job);
         Ok(rid.to_string())
     }
 
@@ -700,22 +705,19 @@ impl Online {
         if !self.poller.swap(true, Ordering::SeqCst) {
             let inner = Arc::clone(&self.inner);
             let events = Arc::clone(&self.events);
-            let settings = Arc::clone(&self.settings);
             let slskd = net::Slskd::new();
             let poller = Arc::clone(&self.poller);
             std::thread::Builder::new().name("online-jobs".into()).spawn(move || {
-                job_loop(inner, events, settings, slskd, poller);
+                job_loop(inner, events, slskd, poller);
             }).ok();
         }
     }
 }
 
-/// One tick of the job engine every POLL_MS. Everything here is non-blocking
-/// API calls and file moves; the thread exits when nothing is left.
+/// Poll downloads on a worker until the queue empties.
 fn job_loop(
     inner: Arc<Mutex<Inner>>,
     events: Arc<Events>,
-    settings: Arc<SettingsFile>,
     slskd: net::Slskd,
     poller: Arc<AtomicBool>,
 ) {
@@ -725,7 +727,6 @@ fn job_loop(
         {
             let mut g = inner.lock().unwrap();
             let now = now_ms();
-            let query = g.results.query.clone();
             let keys: Vec<String> = g.jobs.keys().cloned().collect();
             let mut done_keys: Vec<String> = Vec::new();
             for key in &keys {
@@ -737,9 +738,9 @@ fn job_loop(
                     tick_youtube(j, now);
                 } else if j.sources.is_empty() && j.files.is_empty() {
                     // No peer sources at all: YouTube it is.
-                    start_youtube(j, &query);
+                    start_youtube(j);
                 } else {
-                    tick_slskd(j, &slskd, now, &query);
+                    tick_slskd(j, &slskd, now);
                 }
                 if !j.active {
                     done_keys.push(key.clone());
@@ -747,34 +748,28 @@ fn job_loop(
                 progress.push(j.to_json());
             }
             for key in &done_keys {
-                let job = g.jobs.remove(key);
-                if let Some(j) = job {
-                    if j.failed {
-                        // Nothing more to do; the UI shows the failure.
-                    } else if let Some(t) = &j.target {
-                        let _ = t;
-                    }
-                }
+                g.jobs.remove(key);
             }
-            drop(g);
         }
         for p in progress {
             events.emit("download.progress", p);
         }
         let idle = {
             let g = inner.lock().unwrap();
-            g.jobs.values().all(|j| !j.active) && g.jobs.values().all(|j| j.child.is_none())
+            let idle = g.jobs.is_empty();
+            if idle {
+                poller.store(false, Ordering::SeqCst);
+            }
+            idle
         };
         if idle {
-            poller.store(false, Ordering::SeqCst);
             return;
         }
-        let _ = &settings;
     }
 }
 
 /// Start the hidden yt-dlp child for a job's YouTube fallback.
-fn start_youtube(j: &mut Job, query: &str) {
+fn start_youtube(j: &mut Job) {
     j.youtube_started = true;
     j.label = if j.youtube_url.is_some() || j.sources.is_empty() {
         "Getting it from YouTube".to_string()
@@ -785,11 +780,11 @@ fn start_youtube(j: &mut Job, query: &str) {
     let _ = std::fs::create_dir_all(&cache);
     let folders = net::Slskd::read_folders();
     let incomplete = folders.1;
-    let target = j.youtube_url.clone().unwrap_or_else(|| format!("ytsearch1:{query}"));
+    let target = j.youtube_url.clone().unwrap_or_else(|| format!("ytsearch1:{}", j.query));
     let mut args: Vec<String> = vec![
         "--no-playlist".into(),
+        "--no-simulate".into(),
         "--no-warnings".into(),
-        "--force-overwrites".into(),
         "--no-mtime".into(),
         "--encoding".into(),
         "utf-8".into(),
@@ -815,13 +810,13 @@ fn start_youtube(j: &mut Job, query: &str) {
         target,
     ];
     if let Some(tags) = &j.tags {
-        args.splice(20..20, net::tag_args(tags));
+        args.splice(args.len() - 1..args.len() - 1, net::tag_args(tags));
     }
     match net::spawn_hidden(&net::yt_dlp_path(), &args) {
         Ok(mut child) => {
             let lines = Arc::clone(&j.lines);
             if let Some(out) = child.stdout.take() {
-                std::thread::Builder::new().name("online-yt-read".into()).spawn(move || {
+                j.youtube_reader = std::thread::Builder::new().name("online-yt-read".into()).spawn(move || {
                     let mut r = BufReader::new(out);
                     let mut l = String::new();
                     while r.read_line(&mut l).unwrap_or(0) > 0 {
@@ -852,20 +847,25 @@ fn start_youtube(j: &mut Job, query: &str) {
 
 /// Read the YouTube child's progress lines; finish the job when it lands.
 fn tick_youtube(j: &mut Job, now: u128) {
-    let lines: Vec<String> = std::mem::take(&mut *j.lines.lock().unwrap());
-    for l in lines {
-        if let Some(pct) = l.strip_prefix("download:enh ") {
-            let n: String = pct.trim().trim_end_matches('%').trim().to_string();
-            if let Ok(p) = n.parse::<i64>() {
-                j.youtube_percent = p.clamp(0, 99);
-                j.percent = j.youtube_percent;
-            }
-        } else if l.starts_with("after_move:enhpath ") {
-            j.youtube_path = Some(l.trim_start_matches("after_move:enhpath ").trim().to_string());
+    let Some(child) = &j.child else { return };
+    let done = child.lock().unwrap().try_wait().is_ok_and(|s| s.is_some());
+    if done {
+        if let Some(reader) = j.youtube_reader.take() {
+            let _ = reader.join();
         }
     }
-    let Some(child) = &j.child else { return };
-    let done = child.lock().unwrap().try_wait().map(|s| s.is_some()).unwrap_or(false);
+    let lines: Vec<String> = std::mem::take(&mut *j.lines.lock().unwrap());
+    for l in lines {
+        if let Some(pct) = l.strip_prefix("enh ") {
+            let n: String = pct.trim().trim_end_matches('%').trim().to_string();
+            if let Ok(p) = n.parse::<f64>() {
+                j.youtube_percent = p.round().clamp(0.0, 99.0) as i64;
+                j.percent = j.youtube_percent;
+            }
+        } else if l.starts_with("enhpath ") {
+            j.youtube_path = Some(l.trim_start_matches("enhpath ").trim().to_string());
+        }
+    }
     let stalled = now.saturating_sub(j.requested_at) > STALL_MS * 3 && j.percent == 0;
     if done || stalled {
         j.active = false;
@@ -888,137 +888,134 @@ fn tick_youtube(j: &mut Job, now: u128) {
 
 /// The slskd side: enqueue the next source, watch the transfer, finish or
 /// move on when it stalls.
-fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128, query: &str) {
-    // Nothing enqueued yet: queue the next best source.
-    let pending = j.tries.len() < j.next_source && j.tries.last().map(|t| t.percent < 100).unwrap_or(false);
-    let _ = pending;
-    if j.tries.is_empty() || j.tries.last().map(|t| !t.active_attempt(now)).unwrap_or(false) {
-        if j.next_source >= j.sources.len() {
-            if j.youtube_started || j.youtube_failed {
-                if !j.active {
-                    return;
+fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
+    let album = !j.files.is_empty();
+    if j.tries.is_empty() {
+        let Some(source) = j.sources.get(j.next_source).cloned() else {
+            if album {
+                j.active = false;
+                let paths: Vec<_> = j.paths.iter().map(PathBuf::from).collect();
+                if paths.len() == j.files.len() {
+                    finish(j, &paths);
+                } else {
+                    j.failed = true;
+                    j.label = "The sender could not deliver the whole album".into();
                 }
+            } else {
+                start_youtube(j);
             }
-            start_youtube(j, query);
             return;
-        }
-        let source = j.sources[j.next_source].clone();
+        };
         j.next_source += 1;
-        let username = source["username"].as_str().unwrap_or("").to_string();
-        let filename = source["filename"].as_str().unwrap_or("").to_string();
-        let size = source["size"].as_f64().unwrap_or(0.0);
-        let body = json!([{ "username": username, "files": [{ "filename": filename, "size": size }] }]);
+        let user = source["username"].as_str().unwrap_or("");
+        let body = json!({
+            "username": user,
+            "files": [{ "filename": source["filename"], "size": source["size"].as_u64().unwrap_or(0) }],
+        });
         match slskd.api("POST", "/transfers/downloads/batches", Some(&body)) {
             Ok(_) => {
+                j.label = format!("Asking {user}");
                 j.tries.push(Attempt {
-                    source,
-                    id: None,
-                    last_bytes: 0,
-                    last_move_at: now,
-                    requested_at: now,
-                    percent: 0,
+                    source, id: None, last_bytes: 0, last_move_at: now, requested_at: now, percent: 0,
                 });
-                j.requested_at = now;
-                j.last_move_at = now;
-                j.label = format!("Asking {username}");
             }
-            Err(e) => {
-                // Peer refused straight away: next source on the next tick.
-                j.label = error_text(&e);
-            }
+            Err(e) => j.label = error_text(&e),
         }
         return;
     }
-    // Watch the running transfer.
-    let transfers = match slskd.api("GET", "/transfers/downloads", None) {
-        Ok(t) => t,
-        Err(_) => return,
-    };
-    let Some(t) = j.tries.last_mut() else { return };
-    let want_user = t.source["username"].as_str().unwrap_or("").to_string();
-    let want_file = t.source["filename"].as_str().unwrap_or("").to_string();
-    let mut found: Option<(i64, i64, String)> = None; // (id, percent, status)
-    for user in transfers.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-        if user["username"].as_str() != Some(want_user.as_str()) {
-            continue;
+
+    let attempt = &mut j.tries[0];
+    let user = attempt.source["username"].as_str().unwrap_or("");
+    let filename = attempt.source["filename"].as_str().unwrap_or("");
+    let transfers = slskd.api("GET", "/transfers/downloads", None).ok();
+    let transfer = transfers.as_ref().and_then(|all| matching_transfer(all, user, filename));
+    let state = transfer.and_then(|t| t["state"].as_str()).unwrap_or("");
+    if let Some(t) = transfer {
+        attempt.id = t["id"].as_str().map(str::to_owned).or_else(|| t["id"].as_u64().map(|id| id.to_string()));
+        let bytes = t["bytesTransferred"].as_u64().unwrap_or(0);
+        if bytes > attempt.last_bytes {
+            attempt.last_bytes = bytes;
+            attempt.last_move_at = now;
         }
-        for dir in user["directories"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-            for f in dir["files"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-                if f["filename"].as_str() == Some(want_file.as_str()) {
-                    found = Some((
-                        f["id"].as_i64().unwrap_or(0),
-                        f["percentComplete"].as_i64().unwrap_or(0),
-                        f["status"].as_str().unwrap_or("").to_string(),
-                    ));
+        attempt.percent = t["percentComplete"].as_f64().unwrap_or(0.0).round().clamp(0.0, 99.0) as i64;
+        j.percent = if album {
+            (j.paths.len() as i64 * 100 + attempt.percent) / j.files.len() as i64
+        } else {
+            attempt.percent
+        };
+        j.label = if state.contains("InProgress") { "Downloading".into() } else { format!("Waiting for {user}") };
+        if state.contains("Succeeded") {
+            if let Some(path) = find_downloaded(&attempt.source) {
+                j.tries.clear();
+                if album {
+                    j.paths.push(path.to_string_lossy().into_owned());
+                } else {
+                    j.active = false;
+                    finish(j, &[path]);
                 }
+                return;
             }
         }
     }
-    match found {
-        Some((id, pct, status)) => {
-            t.id = Some(id);
-            t.percent = pct;
-            if pct > 0 {
-                t.last_move_at = now;
-            }
-            j.percent = pct;
-            j.label = format!("{status} ({pct}%)");
-            if status == "Completed" || pct >= 100 {
-                if let Some(path) = find_downloaded(slskd, &want_file) {
-                    t.percent = 100;
-                    j.active = false;
-                    finish(j, &[path]);
-                } else {
-                    // The file is complete but not where we look yet; wait a tick.
-                }
-            } else if now.saturating_sub(t.last_move_at) > STALL_MS {
-                // Stalled: drop the transfer, try the next source.
-                if t.id.unwrap_or(0) > 0 {
-                    let _ = slskd.api(
-                        "DELETE",
-                        &format!("/transfers/downloads/{}/{}?remove=true", want_user, t.id.unwrap_or(0)),
-                        None,
-                    );
-                }
-                j.tries.pop();
+
+    let timed_out = if state.contains("Queued") {
+        now.saturating_sub(attempt.requested_at) > REMOTE_QUEUE_MS
+    } else {
+        now.saturating_sub(attempt.last_move_at) > STALL_MS
+    };
+    let completed = state.contains("Completed");
+    if timed_out || (completed && !state.contains("Succeeded")) {
+        if !completed {
+            if let Some(id) = &attempt.id {
+                let user = url_component(user);
+                let id = url_component(id);
+                let _ = slskd.api("DELETE", &format!("/transfers/downloads/{user}/{id}?remove=true"), None);
             }
         }
-        None => {
-            // The transfer vanished from the queue (peer cleared it): next.
-            if now.saturating_sub(t.requested_at) > REMOTE_QUEUE_MS {
-                j.tries.pop();
-            }
-        }
+        j.tries.clear();
     }
 }
 
+fn matching_transfer<'a>(all: &'a Value, user: &str, filename: &str) -> Option<&'a Value> {
+    all.as_array()?.iter().flat_map(|peer| {
+        peer["directories"].as_array().into_iter().flatten().flat_map(move |dir| {
+            dir["files"].as_array().into_iter().flatten().filter(move |file| {
+                file["username"].as_str().or_else(|| peer["username"].as_str()) == Some(user)
+                    && file["filename"].as_str() == Some(filename)
+            })
+        })
+    }).last()
+}
+
+fn url_component(text: &str) -> String {
+    text.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+
 /// A completed slskd transfer lands in its downloads folder; find it.
-fn find_downloaded(slskd: &net::Slskd, want_file: &str) -> Option<PathBuf> {
+fn find_downloaded(source: &Value) -> Option<PathBuf> {
     let (downloads, _) = net::Slskd::read_folders();
-    let base = PathBuf::from(&downloads);
-    if !base.exists() {
+    let mut parts = source["filename"].as_str()?.rsplit('\\');
+    let name = parts.next()?;
+    let folder = parts.next().unwrap_or("");
+    let normal = |part: &str| {
+        matches!(Path::new(part).components().next(), Some(std::path::Component::Normal(_)))
+            && !part.contains(['/', ':'])
+    };
+    if !normal(name) || (!folder.is_empty() && !normal(folder)) {
         return None;
     }
-    let name = want_file.rsplit('\\').next().unwrap_or(want_file);
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    let mut stack = vec![base];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.file_name().map(|n| n.to_string_lossy() == name).unwrap_or(false) {
-                if let Ok(meta) = e.metadata() {
-                    let m = meta.modified().unwrap_or(UNIX_EPOCH);
-                    if best.as_ref().map(|(t, _)| m > *t).unwrap_or(true) {
-                        best = Some((m, p));
-                    }
-                }
-            }
+    let base = Path::new(&downloads);
+    let expected_size = source["size"].as_u64()?;
+    for dir in [base.join(folder), base.to_path_buf()] {
+        let path = dir.join(name);
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected_size) {
+            return Some(path);
         }
     }
-    best.map(|(_, p)| p)
+    None
 }
 
 /// A job finished with files on disk: play them or move them into place.
@@ -1037,6 +1034,10 @@ fn finish(j: &mut Job, paths: &[PathBuf]) {
     for src in paths {
         let Some(name) = src.file_name() else { continue };
         let dest = target.join(name);
+        if src == &dest {
+            moved.push(dest.to_string_lossy().into_owned());
+            continue;
+        }
         if std::fs::rename(src, &dest).is_err() {
             if std::fs::copy(src, &dest).is_ok() {
                 let _ = std::fs::remove_file(src);
