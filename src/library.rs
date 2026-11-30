@@ -255,6 +255,9 @@ impl Library {
             "artist" => ("artists COLLATE NOCASE", false, "album COLLATE NOCASE, disc_no, track_no, title COLLATE NOCASE"),
             "album" => ("album COLLATE NOCASE", false, "disc_no, track_no, title COLLATE NOCASE"),
             "year" => ("year", false, "album COLLATE NOCASE, disc_no, track_no"),
+            "trackNo" => ("track_no", false, "album COLLATE NOCASE, disc_no, title COLLATE NOCASE"),
+            "genres" => ("trim(genres, ';') COLLATE NOCASE", false, "title COLLATE NOCASE"),
+            "love" => ("love", true, "title COLLATE NOCASE"),
             "dateAdded" => ("date_added", true, "id DESC"),
             "dateModified" => ("mtime", true, "id DESC"),
             "datePlayed" => ("last_played", true, "id DESC"),
@@ -268,7 +271,8 @@ impl Library {
             Some(d) => d == "desc",
             None => main_desc,
         };
-        format!("{main}{}, {rest}", if desc { " DESC" } else { "" })
+        let missing = if key == "trackNo" { "track_no IS NULL, " } else { "" };
+        format!("{missing}{main}{}, {rest}, id", if desc { " DESC" } else { "" })
     }
 
     pub fn tracks(&self, sort: &str, filter: Option<&str>, offset: i64, limit: i64) -> Value {

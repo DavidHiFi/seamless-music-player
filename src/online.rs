@@ -582,9 +582,13 @@ pub fn register_player(p: &Arc<crate::player::Player>) {
     let _ = PLAYER.set(Arc::downgrade(p));
 }
 
-fn play_now(paths: &[PathBuf]) {
+fn play_now(paths: &[PathBuf], result_id: &str) {
+    let cover = result_id
+        .strip_prefix("youtube|")
+        .filter(|id| id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
     if let Some(p) = PLAYER.get().and_then(|w| w.upgrade()) {
-        let _ = p.play_paths(paths);
+        let _ = p.play_paths(paths, cover.as_deref());
     }
 }
 
@@ -595,7 +599,7 @@ impl Online {
         if let Some(path) = cached {
             let path = PathBuf::from(path);
             if path.exists() {
-                play_now(&[path]);
+                play_now(&[path], rid);
                 return json!({ "ok": true, "started": true });
             }
         }
@@ -1022,7 +1026,7 @@ fn find_downloaded(source: &Value) -> Option<PathBuf> {
 fn finish(j: &mut Job, paths: &[PathBuf]) {
     j.percent = 100;
     if j.mode == "play" {
-        play_now(paths);
+        play_now(paths, &j.key);
         return;
     }
     let Some(target) = j.target.clone() else {

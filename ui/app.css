@@ -182,12 +182,14 @@ img { -webkit-user-drag: none; user-select: none; }
   gap: 7px;
   color: var(--sub0);
   white-space: nowrap;
-  --tab-edge: var(--edge);
-  background: var(--dock-rest) padding-box, var(--tab-edge) border-box;
+  --tab-edge: linear-gradient(var(--edge), var(--edge));
+  --tab-fill: var(--dock-rest);
+  background: linear-gradient(var(--tab-fill), var(--tab-fill)) padding-box,
+    linear-gradient(var(--mantle), var(--mantle)) padding-box, var(--tab-edge) border-box;
   transition: background-color 150ms ease-out, color 150ms ease-out;
 }
 .tab .ic { color: var(--ov0); transition: color 150ms ease-out; }
-.tab:hover { color: var(--text); background-color: var(--hover-fill); --tab-edge: var(--grad); }
+.tab:hover { color: var(--text); --tab-fill: var(--base); --tab-edge: var(--grad); }
 .tab:hover .ic { color: var(--blue); }
 .tab.on { color: var(--text); --tab-edge: var(--grad); }
 .tab.on .ic { color: var(--blue); }
@@ -566,9 +568,20 @@ img { -webkit-user-drag: none; user-select: none; }
 }
 .tbl-head .h-label { overflow: hidden; text-overflow: ellipsis; }
 .tbl-head .sortable { cursor: pointer; }
-.tbl-head .sortable:hover { background: linear-gradient(var(--s0), var(--s0)) center / calc(100% - 4px) calc(100% - 2px) no-repeat; color: var(--text); }
-.tbl-head .sortable:active { background: linear-gradient(var(--s1), var(--s1)) center / calc(100% - 4px) calc(100% - 2px) no-repeat; }
-.tbl-head .sortable:focus-visible { box-shadow: inset 0 0 0 2px var(--blue); border-radius: 7px; }
+.tbl-head .sortable::before {
+  content: ""; position: absolute; inset: 1px 7px 1px 2px;
+  border: 2px solid transparent; border-radius: 6px;
+  background: linear-gradient(var(--hover-fill), var(--hover-fill)) padding-box,
+    linear-gradient(var(--mantle), var(--mantle)) padding-box, var(--grad) border-box;
+  opacity: 0; pointer-events: none;
+}
+.tbl-head .sortable:is(:hover, :focus-visible) { color: var(--text); box-shadow: none; }
+.tbl-head .sortable:hover:not(:has(.col-resizer:hover))::before,
+.tbl-head .sortable:focus-visible::before { opacity: 1; }
+.tbl-head .sortable:active::before {
+  background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box;
+}
+.tbl-head .sortable .h-label, .tbl-head .sortable .arrow { position: relative; }
 .tbl-head .sort .h-label {
   background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent;
 }
@@ -744,6 +757,7 @@ img { -webkit-user-drag: none; user-select: none; }
   transition: background-color 150ms ease-out, border-color 150ms ease-out;
 }
 .srow:hover { background: rgba(49, 50, 68, 0.5); border-color: var(--blue); }
+.srow + .srow { margin-top: 6px; }
 .srow .slabel { min-width: 0; }
 .srow .slabel .name { font-size: 13px; }
 .srow .slabel .why { color: var(--ov1); font-size: 11px; margin-top: 1px; }

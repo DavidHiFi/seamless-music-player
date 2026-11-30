@@ -642,8 +642,7 @@ const SONG_COLS = [
   ["genres", "Genres"], ["year", "Year"], ["dur", "Time"], ["rating", "Rating"], ["plays", "Plays"], ["love", "Loved"],
   ["added", "Date added"], ["modified", "Date modified"],
 ];
-const SORTABLE = { title: "Title", artist: "Artists", album: "Album", year: "Year", duration: "Time", rating: "Rating", playCount: "Plays", dateAdded: "Date added", dateModified: "Date modified" };
-const COL_SORT = { artist: "artist", album: "album", year: "year", dur: "duration", rating: "rating", plays: "playCount", title: "title", added: "dateAdded", modified: "dateModified" };
+const COL_SORT = { num: "trackNo", artist: "artist", album: "album", genres: "genres", year: "year", dur: "duration", rating: "rating", plays: "playCount", love: "love", title: "title", added: "dateAdded", modified: "dateModified" };
 function fmtDate(v) {
   if (!v) return "";
   const ms = v > 1e12 ? v : v * 1000;
@@ -694,15 +693,17 @@ async function screenSongs(root, token) {
       applyColWidth(d, c);
       const on = key && S.songsSort === key;
       d.innerHTML = `<span class="h-label">${esc(label)}</span>${on ? '<span class="arrow">' + icon(S.songsDir === "asc" ? "chevron-up" : "chevron-down") + "</span>" : ""}`;
-      if (key && SORTABLE[key]) {
+      if (key) {
         headMap[key] = d;
         d.classList.add("sortable");
+        d.setAttribute("role", "button");
+        d.setAttribute("aria-label", `Sort by ${c === "num" ? "track number" : label}${on ? `, ${S.songsDir === "asc" ? "ascending" : "descending"}` : ""}`);
         d.tabIndex = 0;
         d.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); d.click(); } });
         d.addEventListener("click", (e) => {
           if (e.target.closest(".col-resizer")) return;
           if (S.songsSort === key) S.songsDir = S.songsDir === "asc" ? "desc" : "asc";
-          else { S.songsSort = key; S.songsDir = (key === "dateAdded" || key === "dateModified" || key === "playCount" || key === "rating") ? "desc" : "asc"; }
+          else { S.songsSort = key; S.songsDir = (key === "dateAdded" || key === "dateModified" || key === "playCount" || key === "rating" || key === "love") ? "desc" : "asc"; }
           renderPage();
         });
         if (S.songsSort === key) d.classList.add("sort");
@@ -787,7 +788,7 @@ function songRow(t, i) {
     d.dataset.col = c;
     if (c !== "art" && colWidths[c]) d.style.flex = `0 0 ${colWidths[c]}px`;
     switch (c) {
-      case "num": d.className = "c-num"; d.textContent = i + 1; break;
+      case "num": d.className = "c-num"; d.textContent = t.trackNo ?? "–"; break;
       case "art": {
         d.style.flex = "0 0 34px";
         if (t.artworkId) { const im = el("img", "art-mini"); im.loading = "lazy"; im.alt = ""; im.src = artSrc(t.artworkId); d.appendChild(im); }
@@ -1656,6 +1657,17 @@ async function screenSettings(root, token) {
   be.appendChild(srow("Send listens to Last.fm", "Uses the saved Last.fm session", mkToggle(() => b.scrobbleLastfm ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleLastfm", v))));
   be.appendChild(srow("Send listens to ListenBrainz", "Uses the saved ListenBrainz token", mkToggle(() => b.scrobbleListenbrainz ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleListenbrainz", v))));
   be.appendChild(srow("Show listening activity on Discord", "Shows the song on your profile", mkToggle(() => st.discord_enabled, (v) => setSetting("discord_enabled", v))));
+  const discordId = el("input", "txtbox");
+  discordId.inputMode = "numeric";
+  discordId.maxLength = 20;
+  discordId.pattern = "[0-9]{17,20}";
+  discordId.value = st.discord_application_id || "";
+  discordId.setAttribute("aria-label", "Discord application ID");
+  discordId.addEventListener("change", () => {
+    discordId.value = discordId.value.trim();
+    if (discordId.reportValidity()) setSetting("discord_application_id", discordId.value);
+  });
+  be.appendChild(srow("Discord application ID", "Use the ID registered for this music player", discordId));
 
   /* online */
   const on = sec("Online", "Search further than your library and bring songs in.");

@@ -93,6 +93,7 @@ pub struct Settings {
     pub listenbrainz_token: String,
     // Discord
     pub discord_enabled: bool,
+    pub discord_application_id: String,
     // Keys we do not model: kept for the UI and the import.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -139,6 +140,7 @@ impl Default for Settings {
             lastfm_key: String::new(),
             listenbrainz_token: String::new(),
             discord_enabled: false,
+            discord_application_id: String::new(),
             extra: Map::new(),
         }
     }
@@ -269,6 +271,9 @@ impl Settings {
                 if let Some(v) = value.as_str() { self.listenbrainz_token = v.to_string() }
             }
             "discord_enabled" => self.discord_enabled = value.as_bool().unwrap_or(false),
+            "discord_application_id" => {
+                self.discord_application_id = value.as_str().unwrap_or("").trim().to_string();
+            }
             "window" => {
                 self.window = serde_json::from_value(value).ok();
             }

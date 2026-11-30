@@ -264,7 +264,7 @@ impl Player {
     }
 
     /// Play files that are not in the library, like a streamed online song.
-    pub fn play_paths(&self, paths: &[PathBuf]) -> Result<Value, String> {
+    pub fn play_paths(&self, paths: &[PathBuf], artwork_url: Option<&str>) -> Result<Value, String> {
         self.bump();
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
@@ -283,6 +283,7 @@ impl Player {
             "album": "",
             "duration": 0.0,
             "artworkId": Value::Null,
+            "artworkUrl": artwork_url,
         }));
         st.duration = 0.0;
         if first.exists() {

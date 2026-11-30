@@ -582,13 +582,11 @@ fn resolve_play_source(app: &App, args: &Value) -> Vec<i64> {
 /// Settings changes the backend must act on right away.
 fn apply_setting_side_effects(app: &App, key: &str, _s: &settings::Settings) {
     match key {
-        "discord_enabled" => {
-            let on = app.settings.settings.lock().unwrap().discord_enabled;
+        "discord_enabled" | "discord_application_id" => {
+            let config = app.settings.settings.lock().unwrap().clone();
             let mut d = app.discord.lock().unwrap();
-            d.enabled = on;
-            if !on {
-                d.clear();
-            }
+            d.configure(config.discord_enabled, &config.discord_application_id);
+            d.update(&app.player.state_json());
         }
         _ => {}
     }
@@ -876,8 +874,13 @@ fn main() {
     smtc::register_player(&player);
     let smtc = Arc::new(Mutex::new(Smtc::new()));
     smtc::register_worker(&smtc);
-    let discord_on = settings.settings.lock().unwrap().discord_enabled;
-    let discord = Arc::new(Mutex::new(discord::Discord::new(discord_on)));
+    let discord = {
+        let config = settings.settings.lock().unwrap();
+        Arc::new(Mutex::new(discord::Discord::new(
+            config.discord_enabled,
+            &config.discord_application_id,
+        )))
+    };
     {
         let smtc = Arc::clone(&smtc);
         let discord = Arc::clone(&discord);
