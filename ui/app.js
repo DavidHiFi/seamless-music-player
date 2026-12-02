@@ -374,7 +374,9 @@ function trackMenu(ids, x, y, ctx) {
     { label: "Add to queue", ic: "queueadd", fn: () => IPC.call("player.queueAdd", { trackIds: ids }) },
     "sep",
     { label: "Add to playlist", ic: "plus", children: plKids },
-    { label: "Love", ic: "heart", fn: () => ids.forEach((id) => IPC.call("track.setLove", { id, love: true })) },
+    allLoved(ids)
+      ? { label: "Remove from Likes", ic: "heart", fn: () => ids.forEach((id) => IPC.call("track.setLove", { id, love: false })) }
+      : { label: "Add to Likes", ic: "heart", fn: () => ids.forEach((id) => IPC.call("track.setLove", { id, love: true })) },
     { label: "Rate", ic: "star", children: rateKids },
   ];
   if (ctx && ctx.playlist) {
@@ -391,6 +393,16 @@ function trackMenu(ids, x, y, ctx) {
     { label: "Delete", ic: "trash", fn: () => confirmDelete(ids) });
   showMenu(items, x, y);
 }
+/* What the page already knows about a song, from whichever list holds it. */
+function knownTrack(id) {
+  if (S.player.track && S.player.track.id === id) return S.player.track;
+  if (S.likes && S.likes.some((t) => t.id === id)) return { love: true };
+  if (S.songs && S.songs.cache) for (const t of S.songs.cache.values()) if (t && t.id === id) return t;
+  const pl = S.playlistsState && S.playlistsState.tracks;
+  if (pl) { const t = pl.find((x) => x.id === id); if (t) return t; }
+  return null;
+}
+function allLoved(ids) { return ids.length > 0 && ids.every((id) => { const t = knownTrack(id); return !!(t && t.love); }); }
 function confirmDelete(ids) {
   showDialog("Delete from library",
     `<p>Delete ${ids.length === 1 ? "this song" : ids.length + " songs"} from your library? The files move to the Recycle Bin.</p>`,
@@ -411,7 +423,7 @@ async function newPlaylistDialog(addIds) {
         await loadPlaylists();
         const p = res && res.path ? res : (S.playlists || []).find((p) => p.name === name);
         if (p && addIds && addIds.length) await IPC.call("playlists.add", { path: p.path, trackIds: addIds });
-        nav("playlists", { path: p && p.path });
+        if (p && p.path) nav("playlist", { path: p.path }); else nav("playlists");
       } },
     ]);
 }
@@ -442,7 +454,8 @@ function applySettings() {
 /* ---------- tabs and router ---------- */
 const TABS = [
   ["home", "Home", "home"], ["artists", "Artists", "artists"], ["genres", "Genres", "genres"],
-  ["albums", "Albums", "albums"], ["songs", "Songs", "songs"], ["playlists", "Playlists", "playlists"],
+  ["albums", "Albums", "albums"], ["songs", "Songs", "songs"], ["likes", "Likes", "heart"],
+  ["playlists", "Playlists", "playlists"],
   ["folders", "Folders", "folders"], ["settings", "Settings", "settings"],
 ];
 function buildTabs() {
@@ -473,27 +486,44 @@ function goBack() {
   markTabs();
   renderPage();
 }
+/* Pages build off screen and replace the old one in a single step, so the
+   app never shows a blank frame between them (owner bug, 2026-12-02). A
+   slow page swaps in after a short wait and fills in where it stands. */
+const PAGE_SWAP_MS = 250;
 function renderPage() {
-  const root = $("#page");
-  root.className = "page";
-  if (S.animPage !== S.page) {
-    S.animPage = S.page;
-    void root.offsetWidth;
-    root.className = "page page-anim";
-  }
-  root.innerHTML = "";
+  const old = $("#page");
+  const key = S.page + "|" + JSON.stringify(S.params || {});
+  const same = !!old && old.dataset.key === key;
+  const root = el("main", "page");
+  root.tabIndex = -1;
+  root.dataset.key = key;
+  if (S.animPage !== S.page) { S.animPage = S.page; root.classList.add("page-anim"); }
+  S.songsRender = null; S.songsRefresh = null;
   const token = S.renderToken;
+  let swapped = false;
+  const swap = () => {
+    if (swapped || token !== S.renderToken) return;
+    swapped = true;
+    const cur = $("#page");
+    const top = same && cur ? cur.scrollTop : 0;
+    if (cur) { cur.removeAttribute("id"); cur.replaceWith(root); }
+    root.id = "page";
+    if (top) root.scrollTop = top;
+    if (S.songsRender) S.songsRender(); // the list measures itself once it is on screen
+  };
+  const timer = setTimeout(swap, PAGE_SWAP_MS);
   const fn = {
     home: screenHome, artists: screenArtists, genres: screenGenres, albums: screenAlbums,
-    songs: screenSongs, playlists: screenPlaylists, folders: screenFolders, settings: screenSettings,
-    search: screenSearch, artist: screenArtist, album: screenAlbum, genre: screenGenre,
-    playlist: screenPlaylist,
+    songs: screenSongs, likes: screenLikes, playlists: screenPlaylists, folders: screenFolders,
+    settings: screenSettings, search: screenSearch, artist: screenArtist, album: screenAlbum,
+    genre: screenGenre, playlist: screenPlaylist,
   }[S.page] || screenHome;
   return fn(root, token).catch((err) => {
     if (token !== S.renderToken) return;
     root.innerHTML = "";
+    root.className = "page";
     root.appendChild(stateBox("error", "warning", "This page did not load", String(err && err.message || err), "Try again", () => renderPage()));
-  });
+  }).finally(() => { clearTimeout(timer); swap(); });
 }
 function pageHead(title, sub, tools) {
   const h = el("div", "page-head");
@@ -760,22 +790,49 @@ async function screenSongs(root, token) {
   S.songs.total = first.total;
   spacer.style.height = (first.total * ROW_H) + "px";
 
+  /* Rows are kept and moved, never rebuilt, unless their song changed:
+     rebuilding every frame reloaded each cover and made the list blink. */
+  let built = new Map();
   const render = () => {
     const st = scroll.scrollTop, vh = scroll.clientHeight || 600;
     const i0 = Math.max(0, Math.floor(st / ROW_H) - 10);
     const i1 = Math.floor((st + vh) / ROW_H) + 10;
-    layer.style.transform = `translateY(${i0 * ROW_H}px)`;
-    layer.innerHTML = "";
+    const next = new Map();
     for (let i = i0; i <= Math.min(i1, S.songs.total - 1); i++) {
       const t = S.songs.cache.get(i);
       if (!t) { ensureSongs(i, i + 1, token); break; }
-      layer.appendChild(songRow(t, i));
+      const prev = built.get(i);
+      next.set(i, prev && prev._t === t ? prev : Object.assign(songRow(t, i), { _t: t }));
     }
+    layer.style.transform = `translateY(${i0 * ROW_H}px)`;
+    const nodes = [...next.values()];
+    const kids = layer.children;
+    if (kids.length !== nodes.length || nodes.some((n, k) => kids[k] !== n)) layer.replaceChildren(...nodes);
+    built = next;
   };
   let raf = 0;
   scroll.addEventListener("scroll", () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); });
   render();
   S.songsRender = render;
+  /* A library change refreshes the rows in place, keeping the old ones on
+     screen until the new ones arrive. */
+  S.songsRefresh = async () => {
+    const tk = S.renderToken;
+    const fresh = { total: 0, cache: new Map(), fetched: new Set() };
+    const i0 = Math.max(0, Math.floor(scroll.scrollTop / ROW_H) - 10);
+    const pages = new Set([Math.floor(i0 / PAGE_N), Math.floor((i0 + 80) / PAGE_N)]);
+    for (const pg of pages) {
+      const res = await IPC.call("library.tracks", { sort: S.songsSort + ":" + S.songsDir, offset: pg * PAGE_N, limit: PAGE_N });
+      if (tk !== S.renderToken) return;
+      if (!res) continue;
+      fresh.fetched.add(pg);
+      fresh.total = res.total || 0;
+      (res.items || []).forEach((t, k) => fresh.cache.set(pg * PAGE_N + k, t));
+    }
+    S.songs = fresh;
+    spacer.style.height = (fresh.total * ROW_H) + "px";
+    render();
+  };
 }
 function songRow(t, i) {
   const r = el("div", "tbl-row");
@@ -1054,6 +1111,29 @@ async function screenGenre(root, token) {
 }
 
 /* ---------- playlists ---------- */
+/* ---------- likes ---------- */
+async function screenLikes(root, token) {
+  const res = await IPC.call("library.loved", { sort: "artist" });
+  if (token !== S.renderToken) return;
+  const tracks = (res && res.items) || [];
+  S.likes = tracks;
+  const ids = tracks.map((t) => t.id);
+  const play = el("button", "btn primary", icon("play") + "Play");
+  play.addEventListener("click", () => playFromList(ids, 0));
+  const shuf = el("button", "btn", icon("shuffle") + "Shuffle");
+  shuf.addEventListener("click", () => playFromList(ids, Math.floor(Math.random() * ids.length)));
+  play.disabled = shuf.disabled = !ids.length;
+  root.appendChild(pageHead("Likes", `${tracks.length} ${tracks.length === 1 ? "song" : "songs"}`, [play, shuf]));
+  if (!tracks.length) {
+    root.appendChild(stateBox("info", "heart", "No liked songs yet",
+      "Press the heart on a song, or right click it and choose Add to Likes.", "Go to songs", () => nav("songs")));
+    return;
+  }
+  const rows = el("div", "rows");
+  tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+  root.appendChild(rows);
+}
+
 async function screenPlaylists(root, token) {
   const list = await loadPlaylists();
   if (token !== S.renderToken) return;
@@ -2090,21 +2170,25 @@ function wireEvents() {
     if (w && w.onClose) { try { w.onClose(); } catch (err) { console.error(err); } }
   });
   IPC.on("viz", (p) => { vizBars = p && p.bars ? p.bars : null; if (S.np) requestAnimationFrame(drawViz); });
-  IPC.on("library.changed", async () => {
-    S.overview = await IPC.call("library.overview");
-    S.songs && S.songs.cache && (S.songs = { total: 0, cache: new Map(), fetched: new Set() });
-    // Keep the reader's place in the list when a scan finishes.
-    const sc = document.querySelector("#page .tbl-scroll");
-    const top = sc ? sc.scrollTop : 0;
-    await renderPage();
-    const sc2 = document.querySelector("#page .tbl-scroll");
-    if (sc2 && top) sc2.scrollTop = top;
+  /* Changes arrive in bursts while a folder copies in: wait for a quiet
+     moment, then refresh once. The songs list updates its rows in place;
+     other pages rebuild off screen and keep their scroll. Settings is left
+     alone while the owner may be typing in it. */
+  let libT = 0;
+  IPC.on("library.changed", () => {
+    clearTimeout(libT);
+    libT = setTimeout(async () => {
+      S.overview = await IPC.call("library.overview");
+      S.likes = null;
+      if (S.page === "songs" && S.songsRefresh) S.songsRefresh();
+      else if (S.page !== "settings") renderPage();
+    }, 400);
   });
   IPC.on("scan.progress", (p) => {
-    S.scan = p;
-    const hint = document.querySelector(".songs-tools .hint");
-    if (hint && S.page === "songs") hint.textContent = `Scanning: ${p.done} of ${p.total}`;
-    if (p.done >= p.total && p.total > 0) S.scan = null;
+    const done = p.done >= p.total;
+    S.scan = done ? null : p;
+    const hint = document.querySelector("#page .songs-tools .hint");
+    if (hint) txtIf(hint, done ? "" : `Scanning: ${p.done} of ${p.total}`);
   });
   IPC.on("online.results", (p) => {
     if (!p || p.query !== S.online.q) return;
@@ -2130,6 +2214,9 @@ function wireEvents() {
       }
       if (S.songsRender) S.songsRender();
     }
+    // The Likes page follows the heart.
+    if (S.page === "likes") { clearTimeout(S.likesT); S.likesT = setTimeout(() => renderPage(), 150); }
+    else S.likes = null;
   });
   IPC.on("download.progress", (p) => {
     if (!p) return;

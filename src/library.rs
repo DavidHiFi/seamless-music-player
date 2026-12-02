@@ -292,6 +292,12 @@ impl Library {
         json!({ "total": total, "items": items })
     }
 
+    /// Every hearted song, for the Likes tab.
+    pub fn loved(&self, sort: &str) -> Value {
+        let (total, items) = self.query_tracks("WHERE love = 1", &[], &Self::track_order(sort), 0, -1);
+        json!({ "total": total, "items": items })
+    }
+
     /// Album rows grouped in SQL, shaped in Rust.
     fn album_rows(&self, artist: Option<&str>, genre: Option<&str>) -> Vec<Value> {
         let mut conds = Vec::new();
@@ -855,18 +861,21 @@ impl Library {
             rows.into_iter().filter_map(|r| r.ok()).collect()
         };
         let mut done = 0i64;
+        let mut changed = false;
         let mut seen: HashSet<String> = HashSet::new();
         for path in &files {
             let key = path.to_string_lossy().to_string();
             seen.insert(key.to_lowercase());
             let mtime = file_mtime(path);
             match existing.get(&key.to_lowercase()) {
-                Some((m, id)) if *m == mtime => {}
+                Some((m, _)) if *m == mtime => {}
                 Some((_, id)) => {
                     self.upsert_track(path, mtime, Some(*id));
+                    changed = true;
                 }
                 None => {
                     self.upsert_track(path, mtime, None);
+                    changed = true;
                 }
             }
             done += 1;
@@ -881,12 +890,18 @@ impl Library {
             .map(|(_, (_, id))| *id)
             .collect();
         if !gone.is_empty() {
+            changed = true;
             let conn = self.conn.lock().unwrap();
             for id in gone {
                 let _ = conn.execute("DELETE FROM tracks WHERE id = ?1", params![id]);
             }
         }
-        events.emit("library.changed", json!({}));
+        // A scan that found nothing new must not redraw the page: every file
+        // touch in a watched folder ran one, and each redraw blinked the app
+        // (owner bug, 2026-12-02).
+        if changed {
+            events.emit("library.changed", json!({}));
+        }
     }
 
     /// Read the tags of one file and insert or update its row.

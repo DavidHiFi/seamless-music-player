@@ -232,6 +232,10 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
     match cmd {
         // ---- library ----
         "library.overview" => Some(Ok(app.lib.overview())),
+        "library.loved" => {
+            let sort = arg("sort").as_str().unwrap_or("artist").to_string();
+            Some(Ok(app.lib.loved(&sort)))
+        }
         "library.tracks" => {
             let sort = arg("sort").as_str().unwrap_or("title").to_string();
             let filter = arg("filter").as_str().map(String::from);
@@ -1005,6 +1009,7 @@ fn main() {
     // WebView2 child, which fires Focused(false) on this window and closed
     // every menu the instant it opened (owner bug, 2026-11-25).
     popup::make_no_activate(popup_window.hwnd());
+    popup::strip_frame(popup_window.hwnd());
     let popup_ipc = event_loop.create_proxy();
     let popup_view = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url("smp://app/index.html?popup=1")
@@ -1041,6 +1046,7 @@ fn main() {
         .expect("toast window");
     popup::make_no_activate(toast_window.hwnd());
     popup::apply_acrylic(toast_window.hwnd(), popup::TINT);
+    popup::strip_frame(toast_window.hwnd());
     let toast_ipc = event_loop.create_proxy();
     let toast_view = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url("smp://app/index.html?toast=1")
@@ -1198,7 +1204,7 @@ fn main() {
                     "popup.open" => {
                         let args = &v["args"];
                         let origin = window.inner_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
-                        if pending.open && popup_window.is_visible() {
+                        if pending.open {
                             events.emit("popup.closed", json!({ "token": pending.token }));
                         }
                         pending = popup::Pending {
@@ -1262,8 +1268,7 @@ fn main() {
                             size: wry::dpi::PhysicalSize::new(w as u32, h as u32).into(),
                         });
                         if popup_kind == "dialog" {
-                            popup_window.set_visible(true);
-                            popup_window.set_focus();
+                            popup::show_at_active(popup_window.hwnd(), x, y, w, h);
                             let _ = popup_view.focus();
                         } else {
                             popup::show_at_no_activate(popup_window.hwnd(), x, y, w, h);
@@ -1285,7 +1290,7 @@ fn main() {
                         // window when the token still names the pop-up that is open.
                         let tok = args["token"].as_str().unwrap_or("");
                         if !pending.open || tok == pending.token {
-                            popup_window.set_visible(false);
+                            popup::hide_window(popup_window.hwnd());
                             if pending.open {
                                 pending.open = false;
                                 events.emit("popup.closed", json!({ "token": token }));

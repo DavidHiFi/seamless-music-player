@@ -78,6 +78,7 @@ async page => {
           case "library.artists": reply(ARTISTS); break;
           case "library.genres": reply(GENRES); break;
           case "library.search": reply({ tracks: TRACKS.slice(0, 3), albums: ALBUMS.slice(0, 2), artists: ARTISTS.slice(0, 2) }); break;
+          case "library.loved": { const l = TRACKS.filter((t) => t.love); reply({ total: l.length, items: l }); break; }
           case "playlists.list": reply(PLAYLISTS); break;
           case "playlists.tracks": reply(TRACKS.slice(0, 5)); break;
           case "player.state": reply({ trackId: TRACKS[0].id, track: TRACKS[0], playing: true, position: 63, duration: TRACKS[0].duration, volume: 0.64, shuffle: false, loop: "all", sleepTimer: null, speed: 1 }); break;
@@ -126,6 +127,39 @@ async page => {
     return a && a.getAttribute("src") && a.complete && a.naturalWidth > 0;
   }));
   await page.evaluate(() => closeNp());
+
+  // Likes page lists the hearted songs
+  await page.evaluate(() => nav("likes"));
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: REPORTS + "ui-likes.png" });
+  check("Likes tab is in the bar", await page.evaluate(() => !!document.querySelector('#tabs .tab[data-page="likes"]')));
+  check("Likes page lists only hearted songs", await page.evaluate(() =>
+    document.querySelectorAll("#page .rows .row").length === 8));
+
+  // page changes never show a blank page
+  check("pages swap without a blank frame", await page.evaluate(async () => {
+    let blank = false;
+    const obs = new MutationObserver(() => {
+      const pg = document.querySelector("#page");
+      if (!pg || pg.children.length === 0) blank = true;
+    });
+    obs.observe(document.querySelector("#app") || document.body, { childList: true, subtree: true });
+    for (const pg of ["home", "albums", "artists", "likes", "playlists", "songs"]) {
+      nav(pg);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    window.__smp.event("library.changed", {});
+    await new Promise((r) => setTimeout(r, 700));
+    obs.disconnect();
+    return !blank;
+  }));
+  check("songs rows are kept while scrolling", await page.evaluate(async () => {
+    const sc = document.querySelector("#page .tbl-scroll");
+    const first = document.querySelector("#page .tbl-row[data-i='12']");
+    sc.scrollTop = 30;
+    await new Promise((r) => setTimeout(r, 120));
+    return !!first && first.isConnected;
+  }));
 
   // Settings page
   await page.evaluate(() => nav("settings"));
@@ -289,6 +323,33 @@ async page => {
     const picks = window.__POSTED.filter((m) => m.cmd === "popup.pick");
     return picks.length && picks[picks.length - 1].args.id === "1";
   }));
+
+  // dialog: sized by its content even in the small warm window
+  await p2.setViewportSize({ width: 240, height: 120 });
+  await p2.evaluate(() => {
+    window.__smpPopup.render({ token: "t4a", kind: "dialog", placement: "center", anchor: { x: 200, y: 200, w: 0, h: 0 }, title: "New playlist",
+      body: '<input class="txtbox" type="text" data-name="name" placeholder="Playlist name" required spellcheck="false">',
+      items: [{ id: "a0", label: "Cancel" }, { id: "a1", label: "Create", primary: true }] });
+  });
+  await p2.waitForTimeout(150);
+  const dlgSize = await p2.evaluate(() => {
+    const s = window.__POSTED.filter((m) => m.cmd === "popup.size").pop();
+    return s ? s.args : null;
+  });
+  check("dialog measures its own size", !!dlgSize && dlgSize.w >= 398 && dlgSize.h >= 100);
+  await p2.setViewportSize({ width: dlgSize ? dlgSize.w : 400, height: dlgSize ? dlgSize.h : 160 });
+  await p2.evaluate(() => window.__smpPopup.shown());
+  await p2.waitForTimeout(250);
+  const dlg = await p2.evaluate(() => {
+    const box = (sel) => { const n = document.querySelector(sel); if (!n) return null; const r = n.getBoundingClientRect(); return { l: r.left, r: r.right, w: r.width, h: r.height }; };
+    const s = box(".pdlg"), h = box(".pdlg h3"), a = box(".dlg-actions .btn"), b = box(".dlg-actions .btn.primary"), i = box('[data-name="name"]');
+    return { s, h, a, b, i };
+  });
+  check("name box shows", !!dlg.i && dlg.i.h >= 24 && dlg.i.w > 300);
+  check("dialog title is centred", !!dlg.h && Math.abs((dlg.h.l + dlg.h.r) / 2 - (dlg.s.l + dlg.s.r) / 2) <= 1);
+  check("dialog buttons are centred", !!dlg.a && Math.abs((dlg.a.l + dlg.b.r) / 2 - (dlg.s.l + dlg.s.r) / 2) <= 1);
+  await p2.screenshot({ path: REPORTS + "ui-new-playlist.png" });
+  await p2.setViewportSize({ width: 640, height: 480 });
 
   // dialog: required input, values back, Escape closes, header drags
   await p2.evaluate(() => {

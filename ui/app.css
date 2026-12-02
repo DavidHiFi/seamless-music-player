@@ -509,7 +509,9 @@ img { -webkit-user-drag: none; user-select: none; }
 .playbtn:hover { transform: scale(1.06); }
 .playbtn:hover .inner { background: var(--grad); color: var(--crust); }
 
-.badge-love { color: var(--mauve); width: 14px; height: 14px; }
+/* One heart everywhere: filled red, same as the player bar and Songs table. */
+.badge-love { color: var(--red); width: 14px; height: 14px; }
+.badge-love svg { fill: currentColor; }
 
 /* quality chip on online rows */
 .qchip {
@@ -977,7 +979,8 @@ img { -webkit-user-drag: none; user-select: none; }
 .dialog h3 { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
 .dialog .dlg-body { color: var(--sub0); font-size: 12px; line-height: 1.6; overflow-y: auto; min-height: 0; }
 .dialog .dlg-body .txtbox, .dialog .dlg-body input[type="text"] { width: 100%; margin-top: 10px; }
-.dialog .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.dialog .dlg-actions { display: flex; justify-content: center; gap: 8px; margin-top: 16px; }
+.dialog .dlg-actions .btn { min-width: 96px; justify-content: center; }
 .col-list { display: flex; flex-direction: column; gap: 2px; margin-top: 10px; max-height: 300px; overflow-y: auto; }
 .col-opt { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 8px; border-radius: 8px; cursor: pointer; }
 .col-opt:hover { background: var(--row-hover); }
@@ -1399,10 +1402,12 @@ body.toastpage .toast::after {
   inset: 1px;
   border-radius: calc(var(--pop-r, 8px) - 1px);
 }
-.popup-layer .dialog { position: relative; border-radius: var(--pop-r, 8px); max-height: none; max-width: none; width: 100%; height: 100%; box-shadow: none; }
-.pdlg { width: 400px; padding: 12px 18px 16px; }
+/* The dialog sets the window size, never the other way round: a 100% box
+   measured the old small window and squashed the name box away. */
+.popup-layer .dialog { position: relative; border-radius: var(--pop-r, 8px); max-height: none; max-width: none; box-shadow: none; }
+.popup-layer .pdlg { width: 400px; height: auto; flex: 0 0 auto; padding: 12px 18px 16px; }
 .pdlg .dlg-head {
-  display: flex; align-items: center;
+  display: flex; align-items: center; justify-content: center; text-align: center;
   margin: 0 -8px 8px; padding: 6px 8px 8px;
   border-bottom: 1px solid var(--s0);
   cursor: default;

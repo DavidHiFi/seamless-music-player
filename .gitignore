@@ -3,3 +3,4 @@ target/
 reports/*.png
 !reports/ui-*.png
 dist/
+.playwright-cli/

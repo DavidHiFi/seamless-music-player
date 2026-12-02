@@ -77,11 +77,48 @@ pub fn make_no_activate(hwnd: isize) {
     }
 }
 
+/// Drop the caption and frame bits tao leaves on an undecorated window.
+/// With WS_CAPTION still set, the Seamless Borders mod counts the pop-up as a
+/// framed window and draws its own ring outside our CSS edge: the double
+/// border (owner bug, 2026-12-02). Called after build and before every show,
+/// because tao re-applies its style flags on some calls.
+pub fn strip_frame(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    };
+    let h = HWND(hwnd as *mut c_void);
+    let drop = (WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0) as isize;
+    unsafe {
+        let st = GetWindowLongPtrW(h, GWL_STYLE);
+        if st & drop != 0 {
+            SetWindowLongPtrW(h, GWL_STYLE, st & !drop);
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+}
+
+/// Show a dialog and give it the keyboard so the name box takes typing.
+pub fn show_at_active(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, SetWindowPos, HWND_TOP, SWP_SHOWWINDOW,
+    };
+    strip_frame(hwnd);
+    let hw = HWND(hwnd as *mut c_void);
+    unsafe {
+        let _ = SetWindowPos(hw, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(hw);
+    }
+}
+
 /// Move, size and show a window without activating it.
 pub fn show_at_no_activate(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     };
+    strip_frame(hwnd);
     let hw = HWND(hwnd as *mut c_void);
     unsafe {
         let _ = SetWindowPos(hw, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
