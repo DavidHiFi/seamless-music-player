@@ -105,9 +105,36 @@ async page => {
   await page.setViewportSize({ width: 1280, height: 800 });
   watch(page, "main");
   await page.goto(URL, { waitUntil: "load" });
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(1600);
   // the real app has the native acrylic behind the transparent body; stand in for it
   await page.evaluate(() => { document.documentElement.style.background = "#1E1E2E"; });
+
+  // Home page: Start radio needs room under the cards, and every edge is one 2px owner
+  await page.evaluate(() => nav("home"));
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: REPORTS + "ui-home.png" });
+  check("Start radio has room under the cards", await page.evaluate(() => {
+    const r = document.querySelector(".radio-line"); const s = document.querySelector(".stats");
+    if (!r || !s || !r.querySelector(".btn")) return false;
+    return r.getBoundingClientRect().top - s.getBoundingClientRect().bottom >= 12;
+  }));
+  const thick = await page.evaluate(() => {
+    const bad = [];
+    for (const el of document.querySelectorAll("body *")) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) continue;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === "hidden" || cs.display === "none" || +cs.opacity === 0) continue;
+      const bt = cs.borderTopStyle === "none" ? 0 : (parseFloat(cs.borderTopWidth) || 0);
+      const m = cs.boxShadow.match(/(?:rgba?\([^)]*\)|color\([^)]*\)) 0px 0px 0px ([\d.]+)px inset/);
+      const ring = m ? parseFloat(m[1]) : 0;
+      const w = Math.max(bt, ring);
+      if (w > 2.1) bad.push((typeof el.className === "string" && el.className.trim() ? el.className.trim().split(/\s+/)[0] : el.tagName) + " " + w + "px");
+    }
+    return bad.slice(0, 10);
+  });
+  check("no edge thicker than 2px", thick.length === 0);
+  if (thick.length) results["thick edges"] = thick.join(", ");
 
   // Songs page
   await page.evaluate(() => nav("songs"));
