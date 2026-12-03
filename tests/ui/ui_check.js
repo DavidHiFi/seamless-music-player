@@ -72,7 +72,11 @@ async page => {
           case "library.overview": reply({ tracks: 36, albums: 8, artists: 6, genres: 4, playlists: 3, folders: 1 }); break;
           case "library.tracks": {
             const off = (v.args && v.args.offset) || 0, lim = (v.args && v.args.limit) || 200;
-            reply({ total: TRACKS.length, items: TRACKS.slice(off, off + lim) }); break;
+            // __SHIFT puts a new song on top; __FRESH hands back copies, like the real app's JSON
+            const list = window.__SHIFT ? [Object.assign({}, TRACKS[0], { id: "tnew", title: "Brand new song", artworkId: "art3" }), ...TRACKS] : TRACKS;
+            let items = list.slice(off, off + lim);
+            if (window.__FRESH) items = JSON.parse(JSON.stringify(items));
+            reply({ total: list.length, items }); break;
           }
           case "library.albums": reply(ALBUMS); break;
           case "library.artists": reply(ARTISTS); break;
@@ -93,13 +97,14 @@ async page => {
   `;
 
   // stand-in artwork: one gradient tile per id
-  await page.route("http://localhost:9/art/**", (route) => {
+  const fakeArt = (route) => {
     const id = route.request().url().split("/art/")[1] || "0";
     let h = 0; for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
     const a = 180 + (h % 60), b = 40 + ((h >> 3) % 60), c = 60 + ((h >> 6) % 50);
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="rgb(${a},${b},${c})"/><stop offset="1" stop-color="rgb(${c},${a},${b})"/></linearGradient></defs><rect width="120" height="120" fill="url(#g)"/></svg>`;
     route.fulfill({ status: 200, contentType: "image/svg+xml", body: svg });
-  });
+  };
+  await page.route("http://localhost:9/art/**", fakeArt);
 
   await page.addInitScript(STUB);
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -310,6 +315,115 @@ async page => {
     await new Promise((r) => setTimeout(r, 120));
     return !!first && first.isConnected;
   }));
+
+  // a library refresh keeps every unchanged row, and only moves rows when a song lands on top
+  check("library refresh keeps unchanged rows", await page.evaluate(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    document.querySelector("#page .tbl-scroll").scrollTop = 0;
+    await wait(150);
+    const before = new Map([...document.querySelectorAll("#page .tbl-row")].map((r) => [r.dataset.id, r]));
+    window.__FRESH = true;
+    window.__smp.event("library.changed", {});
+    await wait(900);
+    const after = [...document.querySelectorAll("#page .tbl-row")];
+    return after.length > 10 && after.every((r) => before.get(r.dataset.id) === r);
+  }));
+  check("a new song on top moves rows instead of rebuilding them", await page.evaluate(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const before = new Map([...document.querySelectorAll("#page .tbl-row")].map((r) => [r.dataset.id, r]));
+    window.__SHIFT = true;
+    window.__smp.event("library.changed", {});
+    await wait(900);
+    const after = [...document.querySelectorAll("#page .tbl-row")];
+    const fresh = after.filter((r) => before.get(r.dataset.id) !== r).map((r) => r.dataset.id);
+    const t1 = after.find((r) => r.dataset.id === "t1");
+    const ok = after[0].dataset.id === "tnew" && fresh.length === 1 && fresh[0] === "tnew" && t1 && t1.dataset.i === "1";
+    window.__SHIFT = false;
+    window.__smp.event("library.changed", {});
+    await wait(900);
+    window.__FRESH = false;
+    return ok;
+  }));
+
+  // likes, ratings and playlist adds each say what they did, with the song's name and cover
+  {
+    const toastAfter = (fn) => page.evaluate(async (src) => {
+      const n = window.__POSTED.length;
+      await (0, eval)(src)();
+      await new Promise((r) => setTimeout(r, 60));
+      const m = window.__POSTED.slice(n).filter((x) => x.cmd === "toast.show").pop();
+      return m ? m.args : null;
+    }, fn);
+    const love = await toastAfter("() => setLove(['t2'], true)");
+    check("liking a song says so", !!love && love.title === "Song number 2" && love.text === "Added to Likes" && love.art === "art2");
+    const unlove = await toastAfter("() => setLove(['t2'], false)");
+    check("unliking a song says so", !!unlove && unlove.text === "Removed from Likes");
+    const rate = await toastAfter("() => setRating(['t3'], 4)");
+    check("rating a song says the stars", !!rate && rate.title === "Song number 3" && rate.text === "Rated 4 stars");
+    const one = await toastAfter("() => setRating(['t3'], 1)");
+    check("one star reads as one star", !!one && one.text === "Rated 1 star");
+    const pl = await toastAfter("() => addToPlaylist(['t1'], { name: 'Late night drive', path: 'C:/p/night.m3u' })");
+    check("adding to a playlist names the playlist", !!pl && pl.title === "Song number 1" && pl.text === "Added to Late night drive");
+    const many = await toastAfter("() => setLove(['t4', 't5', 't6'], true)");
+    check("several songs read as a count", !!many && many.title === "3 songs");
+    const q = await toastAfter("() => addToQueue(['t7'])");
+    check("adding to the queue names the song", !!q && q.title === "Song number 7" && q.text === "Added to the queue");
+  }
+
+  // column headers: 2px grey edge at rest, 2px blue to mauve edge on hover, never a bare fill
+  {
+    const hd = page.locator("#page .tbl-head .sortable.c-artist").first();
+    const look = () => page.evaluate(() => {
+      const h = document.querySelector("#page .tbl-head .sortable.c-artist");
+      const b = getComputedStyle(h, "::before"), a = getComputedStyle(h, "::after");
+      const lab = h.querySelector(".h-label").getBoundingClientRect(), hr = h.getBoundingClientRect();
+      return { restW: b.borderTopWidth, restC: b.borderTopColor, hovOp: a.opacity, hovW: a.borderTopWidth,
+        hovBg: a.backgroundImage, gapL: lab.left - (hr.left + parseFloat(b.left) + 2) };
+    });
+    const rest = await look();
+    await hd.hover();
+    await page.waitForTimeout(250);
+    const hov = await look();
+    await page.mouse.move(5, 5);
+    check("column header rests on a 2px grey edge", rest.restW === "2px" && rest.restC === "rgb(69, 71, 90)" && rest.hovOp === "0");
+    check("column header hovers to the blue to mauve edge", hov.hovOp === "1" && hov.hovW === "2px" && /gradient/.test(hov.hovBg));
+    check("column header label clears its edge", rest.gapL >= 5);
+  await hd.hover();
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: REPORTS + "ui-songs-head-hover.png", clip: await page.evaluate(() => {
+    const r = document.querySelector(".tbl-head").getBoundingClientRect();
+    return { x: r.left, y: r.top - 4, width: Math.min(r.width, 640), height: r.height + 40 };
+  }) });
+  await page.mouse.move(5, 5);
+  }
+
+  // a refresh of the page on screen keeps the old page up until the new covers are painted
+  await page.route("http://localhost:9/art/**", async (route) => {
+    await new Promise((r) => setTimeout(r, 60));
+    route.fulfill({ status: 200, contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkqPv/HwAFhAJ/wlseKgAAAABJRU5ErkJggg==", "base64") });
+  });
+  await page.evaluate(() => nav("albums"));
+  await page.waitForTimeout(900);
+  check("refresh never shows an empty cover", await page.evaluate(async () => {
+    const before = document.querySelectorAll("#page img").length;
+    if (!before) return false;
+    let bad = 0, swaps = 0;
+    const obs = new MutationObserver(() => {
+      const pg = document.querySelector("#page");
+      if (pg && !pg._seen) {
+        pg._seen = true; swaps++;
+        pg.querySelectorAll("img").forEach((i) => { if (!(i.complete && i.naturalWidth)) bad++; });
+      }
+    });
+    document.querySelector("#page")._seen = true;
+    obs.observe(document.querySelector("#page").parentNode, { childList: true });
+    window.__smp.event("library.changed", {});
+    await new Promise((r) => setTimeout(r, 1500));
+    obs.disconnect();
+    return swaps === 1 && bad === 0;
+  }));
+  await page.unroute("http://localhost:9/art/**");
+  await page.route("http://localhost:9/art/**", fakeArt);
 
   // Settings page
   await page.evaluate(() => nav("settings"));
@@ -641,5 +755,34 @@ await page.evaluate(() => { window.__cornerProbe = (root) => {
   check("surface cleared after hide", await p2.evaluate(() => document.querySelector("#popupLayer").children.length === 0));
 
   await p2.close();
+
+  // ---- toast window page (?toast=1): a song toast leads with its edged cover ----
+  const p3 = await page.context().newPage();
+  watch(p3, "toast");
+  await p3.route("http://localhost:9/art/**", (route) => route.fulfill({ status: 200, contentType: "image/svg+xml",
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60" fill="#89b4fa"/></svg>' }));
+  await p3.addInitScript(STUB);
+  await p3.setViewportSize({ width: 420, height: 260 });
+  await p3.goto(URL + "?toast=1", { waitUntil: "load" });
+  await p3.waitForTimeout(300);
+  await p3.evaluate(() => {
+    document.documentElement.style.background = "#1E1E2E";
+    window.__smpToast.shown && window.__smpToast.shown();
+    window.__smpToast.add({ kind: "ok", title: "Little Talks", text: "Added to Likes", art: "art1", ic: "heart", key: "love:t1", motion: { on: false } });
+    window.__smpToast.add({ kind: "ok", title: "Little Talks", text: "Rated 4 stars", art: "art1", ic: "star", key: "rate:t1", motion: { on: false } });
+    window.__smpToast.add({ kind: "ok", title: "Little Talks", text: "Rated 5 stars", art: "art1", ic: "star", key: "rate:t1", motion: { on: false } });
+  });
+  await p3.waitForTimeout(400);
+  const tl = await p3.evaluate(() => {
+    const ts = [...document.querySelectorAll("#toasts .toast")];
+    const img = document.querySelector("#toasts .toast .toast-art");
+    const cs = img && getComputedStyle(img);
+    return { n: ts.length, texts: ts.map((t) => t.querySelector("p").textContent), edge: cs ? cs.borderTopWidth + " " + cs.borderTopColor : "",
+      loaded: !!(img && img.complete && img.naturalWidth) };
+  });
+  check("song toast shows the cover with a 2px edge", tl.loaded && tl.edge === "2px rgb(69, 71, 90)");
+  check("a newer rating toast replaces the older one", tl.n === 2 && tl.texts.join("|") === "Added to Likes|Rated 5 stars");
+  await p3.screenshot({ path: REPORTS + "ui-toasts.png" });
+  await p3.close();
   return JSON.stringify({ results, consoleErrors: errors }, null, 2);
 }

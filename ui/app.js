@@ -163,15 +163,20 @@ const S = {
 /* ---------- toasts ---------- */
 /* Toasts open in their own glass window above the playback bar. The toast
    page cannot read settings, so the motion it should use travels with each one. */
-function toast(kind, title, text) {
+function toast(kind, title, text, extra) {
   const r = document.documentElement;
   const still = (r.dataset.still || "").split(" ").includes("toasts");
   const motion = { on: r.dataset.motion !== "off" && !still, speed: r.dataset.speed || "normal" };
-  IPC.call("toast.show", { kind: kind || "ok", title: String(title || ""), text: String(text || ""), motion }).catch(() => {});
+  const x = extra || {};
+  IPC.call("toast.show", { kind: kind || "ok", title: String(title || ""), text: String(text || ""), art: x.art || null, ic: x.ic || "", key: x.key || "", motion }).catch(() => {});
 }
-function toastNode(kind, title, text) {
-  const t = el("div", "toast pop-surface" + (kind === "error" ? " error" : kind === "warn" ? " warn" : ""));
-  t.innerHTML = `${icon(kind === "error" || kind === "warn" ? "warning" : "check")}<div><b>${esc(title)}</b><p>${esc(text || "")}</p></div>`;
+/* A song toast leads with its cover, like Spotify; others with a status icon. */
+function toastNode(kind, title, text, art, ic) {
+  const t = el("div", "toast pop-surface" + (kind === "error" ? " error" : kind === "warn" ? " warn" : "") + (art ? " has-art" : ""));
+  const lead = art
+    ? `<img class="toast-art" alt="" decoding="sync" src="${esc(artSrc(art))}">`
+    : icon(kind === "error" || kind === "warn" ? "warning" : (ic && ICONS[ic] ? ic : "check"));
+  t.innerHTML = `${lead}<div><b>${esc(title)}</b><p>${esc(text || "")}</p></div>`;
   return t;
 }
 function readDur(node, name) {
@@ -358,26 +363,59 @@ function stateBox(kind, iconName, title, text, actionLabel, onAction) {
 async function playTracksOf(list) {
   await playFromList(list.map((t) => t.id), 0);
 }
+/* ---------- song actions ----------
+   Every like, rating and playlist add goes through here, so each one says
+   what it did in a toast, the way Spotify does (owner, 2026-12-03). */
+function songsLabel(ids) {
+  if (ids.length !== 1) return ids.length + " songs";
+  const t = knownTrack(ids[0]);
+  return (t && t.title) || "This song";
+}
+function songsArt(ids) {
+  const t = ids.length ? knownTrack(ids[0]) : null;
+  return (t && t.artworkId) || null;
+}
+function starsText(n) { return n ? `Rated ${n} ${n === 1 ? "star" : "stars"}` : "Rating cleared"; }
+async function setLove(ids, on) {
+  ids = ids.filter((id) => id != null);
+  if (!ids.length) return;
+  const res = await Promise.all(ids.map((id) => IPC.call("track.setLove", { id, love: on })));
+  if (res.some((r) => !r)) { toast("error", "Likes did not save", "The library could not be written. Try again."); return; }
+  toast("ok", songsLabel(ids), on ? "Added to Likes" : "Removed from Likes", { art: songsArt(ids), ic: "heart", key: "love:" + ids.join(",") });
+}
+async function setRating(ids, n) {
+  ids = ids.filter((id) => id != null);
+  if (!ids.length) return;
+  const res = await Promise.all(ids.map((id) => IPC.call("track.setRating", { id, rating: n })));
+  if (res.some((r) => !r)) { toast("error", "Rating did not save", "The library could not be written. Try again."); return; }
+  toast("ok", songsLabel(ids), starsText(n), { art: songsArt(ids), ic: "star", key: "rate:" + ids.join(",") });
+}
+async function addToPlaylist(ids, p) {
+  if (!ids.length || !p) return;
+  const res = await IPC.call("playlists.add", { path: p.path, trackIds: ids });
+  if (!res) { toast("error", "Could not add to " + p.name, "The playlist file could not be written."); return; }
+  toast("ok", songsLabel(ids), "Added to " + p.name, { art: songsArt(ids), ic: "playlists" });
+}
 function trackMenu(ids, x, y, ctx) {
   const multi = ids.length > 1;
   const rateKids = [0, 1, 2, 3, 4, 5].map((n) => ({
     label: n === 0 ? "No rating" : n + (n === 1 ? " star" : " stars"), ic: "star",
-    fn: () => ids.forEach((id) => IPC.call("track.setRating", { id, rating: n })),
+    fn: () => setRating(ids, n),
   }));
   const plKids = (S.playlists || []).map((p) => ({
     label: p.name, ic: "playlists",
-    fn: async () => { await IPC.call("playlists.add", { path: p.path, trackIds: ids }); toast("ok", "Added to playlist", p.name); },
+    fn: () => addToPlaylist(ids, p),
   }));
   plKids.push("sep", { label: "New playlist", ic: "plus", fn: () => newPlaylistDialog(ids) });
   const items = [
     { label: multi ? "Play now" : "Play now", ic: "play", fn: async () => { await playFromList(ids, 0); } },
-    { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: ids, next: true }) },
-    { label: "Add to queue", ic: "queueadd", fn: () => IPC.call("player.queueAdd", { trackIds: ids }) },
+    { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: ids, next: true }).then(() => toast("ok", songsLabel(ids), "Plays next", { art: songsArt(ids), ic: "next" })) },
+    { label: "Add to queue", ic: "queueadd", fn: () => addToQueue(ids) },
     "sep",
     { label: "Add to playlist", ic: "plus", children: plKids },
     allLoved(ids)
-      ? { label: "Remove from Likes", ic: "heart", fn: () => ids.forEach((id) => IPC.call("track.setLove", { id, love: false })) }
-      : { label: "Add to Likes", ic: "heart", fn: () => ids.forEach((id) => IPC.call("track.setLove", { id, love: true })) },
+      ? { label: "Remove from Likes", ic: "heart", fn: () => setLove(ids, false) }
+      : { label: "Add to Likes", ic: "heart", fn: () => setLove(ids, true) },
     { label: "Rate", ic: "star", children: rateKids },
   ];
   if (ctx && ctx.playlist) {
@@ -386,6 +424,7 @@ function trackMenu(ids, x, y, ctx) {
       if (!pl) return;
       const idxs = ctx.indexes || [];
       await IPC.call("playlists.remove", { path: pl.path, indexes: idxs });
+      toast("ok", songsLabel(ids), "Removed from " + pl.name, { art: songsArt(ids), ic: "playlists" });
       refreshPlaylist(pl.path);
     } });
   }
@@ -397,7 +436,7 @@ function trackMenu(ids, x, y, ctx) {
 /* What the page already knows about a song, from whichever list holds it. */
 function knownTrack(id) {
   if (S.player.track && S.player.track.id === id) return S.player.track;
-  if (S.likes && S.likes.some((t) => t.id === id)) return { love: true };
+  if (S.likes) { const t = S.likes.find((x) => x.id === id); if (t) return t; }
   if (S.songs && S.songs.cache) for (const t of S.songs.cache.values()) if (t && t.id === id) return t;
   const pl = S.playlistsState && S.playlistsState.tracks;
   if (pl) { const t = pl.find((x) => x.id === id); if (t) return t; }
@@ -423,7 +462,8 @@ async function newPlaylistDialog(addIds) {
         const res = await IPC.call("playlists.create", { name });
         await loadPlaylists();
         const p = res && res.path ? res : (S.playlists || []).find((p) => p.name === name);
-        if (p && addIds && addIds.length) await IPC.call("playlists.add", { path: p.path, trackIds: addIds });
+        if (p && addIds && addIds.length) await addToPlaylist(addIds, p);
+        else if (p) toast("ok", "Playlist made", p.name || name, { ic: "playlists" });
         if (p && p.path) nav("playlist", { path: p.path }); else nav("playlists");
       } },
     ]);
@@ -621,7 +661,22 @@ function renderPage() {
     if (top) root.scrollTop = top;
     if (S.songsRender) S.songsRender(); // the list measures itself once it is on screen
   };
-  const timer = setTimeout(swap, PAGE_SWAP_MS);
+  /* A refresh of the page already on screen (a scan found new songs, a play
+     count moved) keeps the old page up until the new one is complete and
+     its covers are painted. Swapping early showed empty cover boxes for a
+     moment, the flicker the owner kept seeing (2026-12-03). */
+  const settle = async () => {
+    const cur = $("#page");
+    if (!same || !cur) return swap();
+    const have = new Set(Array.from(cur.querySelectorAll("img")).filter((i) => i.complete && i.naturalWidth).map((i) => i.src));
+    const waits = Array.from(root.querySelectorAll("img")).filter((i) => have.has(i.src)).map((i) => {
+      i.loading = "eager";
+      return i.decode().catch(() => {});
+    });
+    if (waits.length) await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, 400))]);
+    swap();
+  };
+  const timer = same ? 0 : setTimeout(swap, PAGE_SWAP_MS);
   const fn = {
     home: screenHome, artists: screenArtists, genres: screenGenres, albums: screenAlbums,
     songs: screenSongs, likes: screenLikes, playlists: screenPlaylists, folders: screenFolders,
@@ -633,7 +688,7 @@ function renderPage() {
     root.innerHTML = "";
     root.className = "page";
     root.appendChild(stateBox("error", "warning", "This page did not load", String(err && err.message || err), "Try again", () => renderPage()));
-  }).finally(() => { clearTimeout(timer); swap(); });
+  }).finally(() => { clearTimeout(timer); return settle(); });
 }
 function pageHead(title, sub, tools) {
   const h = el("div", "page-head");
@@ -922,8 +977,19 @@ async function screenSongs(root, token) {
     for (let i = i0; i <= Math.min(i1, S.songs.total - 1); i++) {
       const t = S.songs.cache.get(i);
       if (!t) { ensureSongs(i, i + 1, token); break; }
-      const prev = built.get(i);
-      next.set(i, prev && prev._t === t ? prev : Object.assign(songRow(t, i), { _t: t }));
+      /* A library refresh hands over fresh objects for the same songs, often
+         one place lower when a song lands on top. Keep the row when its song
+         reads the same and only move it, so a refresh touches nothing else on
+         screen. Rebuilding every row blanked the lower half of the list for a
+         frame (owner, 2026-12-03). */
+      const prev = built.get(t.id);
+      if (prev && (prev._t === t || prev._sig === JSON.stringify(t))) {
+        prev._t = t;
+        if (prev.dataset.i !== String(i)) prev.dataset.i = i;
+        next.set(t.id, prev);
+        continue;
+      }
+      next.set(t.id, Object.assign(songRow(t, i), { _sig: JSON.stringify(t) }));
     }
     layer.style.transform = `translateY(${i0 * ROW_H}px)`;
     const nodes = [...next.values()];
@@ -969,7 +1035,7 @@ function songRow(t, i) {
       case "num": d.className = "c-num"; d.textContent = t.trackNo ?? "–"; break;
       case "art": {
         d.style.flex = `0 0 ${colWidths.art || 34}px`;
-        if (t.artworkId) { const im = el("img", "art-mini"); im.loading = "lazy"; im.alt = ""; im.src = artSrc(t.artworkId); d.appendChild(im); }
+        if (t.artworkId) { const im = el("img", "art-mini"); im.decoding = "sync"; im.alt = ""; im.src = artSrc(t.artworkId); d.appendChild(im); }
         else d.innerHTML = icon("songs");
         break;
       }
@@ -988,6 +1054,7 @@ function songRow(t, i) {
           e.stopPropagation();
           const stars = [...d.querySelectorAll(".star")];
           const clicked = stars.indexOf(star) + 1;
+          const t = r._t;
           const next = (t.rating || 0) === clicked ? 0 : clicked;
           t.rating = next;
           d.innerHTML = ratingStars(next, true);
@@ -995,7 +1062,7 @@ function songRow(t, i) {
             S.player.track.rating = next;
             $("#rating").innerHTML = ratingStars(next, true);
           }
-          IPC.call("track.setRating", { id: t.id, rating: next });
+          setRating([t.id], next);
         });
         break;
       }
@@ -1005,6 +1072,7 @@ function songRow(t, i) {
         d.innerHTML = icon("heart", t.love ? "badge-love" : "badge-love off");
         d.addEventListener("click", (e) => {
           e.stopPropagation();
+          const t = r._t;
           const next = !t.love;
           t.love = next;
           d.innerHTML = icon("heart", next ? "badge-love" : "badge-love off");
@@ -1012,7 +1080,7 @@ function songRow(t, i) {
             S.player.track.love = next;
             $("#loveBtn").classList.toggle("love-on", next);
           }
-          IPC.call("track.setLove", { id: t.id, love: next });
+          setLove([t.id], next);
         });
         break;
       }
@@ -1023,13 +1091,17 @@ function songRow(t, i) {
     if (!d.firstElementChild) d.classList.add("c-text");
     r.appendChild(d);
   }
-  r.addEventListener("click", (e) => songsClick(e, i, t.id));
+  /* handlers read the row's current song and place, because a refresh may
+     keep this row and move it when songs land above it */
+  r._t = t;
+  r.addEventListener("click", (e) => songsClick(e, +r.dataset.i, r._t.id));
   r.addEventListener("dblclick", () => {
-    if (enqueueByDefault()) { addToQueue([t.id]); return; }
-    playFromList(null, i);
+    if (enqueueByDefault()) { addToQueue([r._t.id]); return; }
+    playFromList(null, +r.dataset.i);
   });
   r.addEventListener("contextmenu", (e) => {
     e.preventDefault();
+    const t = r._t, i = +r.dataset.i;
     if (!S.selection.has(t.id)) { S.selection.clear(); S.selection.add(t.id); S.anchor = i; markSelection(); }
     const ctx = { playlist: false };
     trackMenu([...S.selection], e.clientX, e.clientY, ctx);
@@ -1759,7 +1831,7 @@ function enqueueByDefault() {
 }
 function addToQueue(ids) {
   IPC.call("player.queueAdd", { trackIds: ids })
-    .then(() => toast("ok", "Added to the queue", ids.length === 1 ? "1 song" : ids.length + " songs"))
+    .then(() => toast("ok", songsLabel(ids), "Added to the queue", { art: songsArt(ids), ic: "queueadd" }))
     .catch(() => {});
 }
 
@@ -2459,7 +2531,7 @@ function wireControls() {
     const next = !t.love;
     t.love = next;
     $("#loveBtn").classList.toggle("love-on", next);
-    IPC.call("track.setLove", { id: t.id, love: next });
+    setLove([t.id], next);
   });
   $("#rating").addEventListener("click", (e) => {
     const t = S.player.track;
@@ -2470,7 +2542,7 @@ function wireControls() {
     const next = (t.rating || 0) === clicked ? 0 : clicked;
     t.rating = next;
     $("#rating").innerHTML = ratingStars(next, true);
-    IPC.call("track.setRating", { id: t.id, rating: next });
+    setRating([t.id], next);
   });
   $("#volSlider").addEventListener("input", (e) => {
     S.lastVol = S.lastVol == null ? S.player.volume : S.lastVol;
@@ -2610,8 +2682,12 @@ function bootToast() {
   function add(a) {
     a = a || {};
     setMotion(a.motion);
-    const t = toastNode(a.kind, a.title, a.text);
+    const t = toastNode(a.kind, a.title, a.text, a.art, a.ic);
     t.classList.add("pre");
+    if (a.key) {
+      t.dataset.key = a.key;
+      box.querySelectorAll(".toast[data-key]").forEach((o) => { if (o.dataset.key === a.key) o.remove(); });
+    }
     box.appendChild(t);
     while (box.children.length > 3) box.removeChild(box.firstChild);
     requestAnimationFrame(sendSize);

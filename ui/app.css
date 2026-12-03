@@ -580,7 +580,7 @@ img { -webkit-user-drag: none; user-select: none; }
 .tbl-head > div {
   position: relative;
   display: flex; align-items: center; gap: 5px;
-  padding: 0 8px; flex: 1 1 0; min-width: 0;
+  padding: 0 10px; flex: 1 1 0; min-width: 0;
   overflow: hidden; white-space: nowrap;
   transition: color 150ms ease-out;
 }
@@ -604,24 +604,27 @@ img { -webkit-user-drag: none; user-select: none; }
 }
 .tbl-head .h-label { overflow: hidden; text-overflow: ellipsis; }
 .tbl-head .sortable { cursor: pointer; }
-/* hover fills the cell between its two lines with the same gap on every side;
-   the gradient ring is for the keyboard only */
+/* Each sortable header is a button like every other: a 2px grey edge at
+   rest, the same 2px blue to mauve edge on hover or keyboard focus, on a
+   dark fill, with the same gap to the column lines on every side. A grey
+   fill with no edge read as a smudge (owner, 2026-12-03). */
 .tbl-head .sortable::before {
-  content: ""; position: absolute; inset: 4px 5px 4px 4px;
-  border: 2px solid transparent; border-radius: 6px;
-  background: var(--hover-fill) padding-box;
+  content: ""; position: absolute; inset: 3px 3px 3px 2px;
+  border: var(--edge-width) solid var(--edge); border-radius: 7px;
+  background: var(--base) padding-box;
+  pointer-events: none;
+}
+.tbl-head .sortable::after {
+  content: ""; position: absolute; inset: 3px 3px 3px 2px;
+  border: var(--edge-width) solid transparent; border-radius: 7px;
+  background: linear-gradient(var(--s0), var(--s0)) padding-box, var(--grad) border-box;
   opacity: 0; pointer-events: none;
   transition: opacity 120ms ease-out;
 }
 .tbl-head .sortable:is(:hover, :focus-visible) { color: var(--text); outline: none; box-shadow: none; }
-.tbl-head .sortable:hover:not(:has(.col-resizer:hover))::before { opacity: 1; }
-.tbl-head .sortable:focus-visible::before {
-  opacity: 1;
-  background: linear-gradient(var(--hover-fill), var(--hover-fill)) padding-box,
-    linear-gradient(var(--mantle), var(--mantle)) padding-box, var(--grad) border-box;
-}
-.tbl-head .sortable:active::before { background: var(--crust) padding-box; }
-.tbl-head .sortable .h-label, .tbl-head .sortable .arrow { position: relative; }
+.tbl-head .sortable:is(:hover:not(:has(.col-resizer:hover)), :focus-visible)::after { opacity: 1; }
+.tbl-head .sortable:active::after { background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box; }
+.tbl-head .sortable .h-label, .tbl-head .sortable .arrow { position: relative; z-index: 1; }
 .tbl-head .sort .h-label {
   background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent;
 }
@@ -639,7 +642,7 @@ img { -webkit-user-drag: none; user-select: none; }
 }
 .tbl-row > div {
   display: flex; align-items: center; gap: 6px;
-  padding: 0 8px; flex: 1 1 0; min-width: 0;
+  padding: 0 10px; flex: 1 1 0; min-width: 0;
   font-size: 12px; color: var(--sub1);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
@@ -685,7 +688,7 @@ img { -webkit-user-drag: none; user-select: none; }
 .tbl-row .c-date { color: var(--sub0); }
 .tbl-row .c-colon { flex: 0 0 34px; justify-content: center; color: var(--ov1); }
 /* short columns: label and values both centred in the column */
-.tbl-head > .c-mid, .tbl-row > .c-mid { justify-content: center; text-align: center; }
+.tbl-head > .c-mid, .tbl-row > .c-mid { justify-content: center; text-align: center; padding: 0 6px; }
 
 /* spacer keeps the row height inside the virtual scroll */
 .tbl-spacer { width: 100%; pointer-events: none; }
@@ -1090,7 +1093,11 @@ img { -webkit-user-drag: none; user-select: none; }
 .toast .ic { color: var(--green); margin-top: 1px; }
 .toast.error .ic { color: var(--red); }
 .toast.warn .ic { color: var(--yellow); }
-.toast b { display: block; font-weight: 500; font-size: 12px; }
+.toast.has-art { align-items: center; }
+/* a song toast leads with its cover, edged like every other picture */
+.toast-art { width: 36px; height: 36px; flex: none; border-radius: 6px; object-fit: cover; border: var(--edge-width) solid var(--edge); background: var(--s0); }
+.toast > div { min-width: 0; }
+.toast b { display: block; font-weight: 500; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast p { color: var(--sub0); font-size: 11px; line-height: 1.5; margin-top: 2px; }
 
 /* ---------- spinner ---------- */
