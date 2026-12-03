@@ -157,7 +157,7 @@ impl Dsp {
 /// Soft guard: only touches samples near full scale so ordinary levels pass
 /// through untouched.
 #[inline]
-fn clip_guard(x: f64) -> f64 {
+pub(crate) fn clip_guard(x: f64) -> f64 {
     let a = x.abs();
     if a <= 0.95 {
         x

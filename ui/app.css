@@ -604,27 +604,20 @@ img { -webkit-user-drag: none; user-select: none; }
 }
 .tbl-head .h-label { overflow: hidden; text-overflow: ellipsis; }
 .tbl-head .sortable { cursor: pointer; }
-/* Each sortable header is a button like every other: a 2px grey edge at
-   rest, the same 2px blue to mauve edge on hover or keyboard focus, on a
-   dark fill, with the same gap to the column lines on every side. A grey
-   fill with no edge read as a smudge (owner, 2026-12-03). */
-.tbl-head .sortable::before {
-  content: ""; position: absolute; inset: 3px 3px 3px 2px;
-  border: var(--edge-width) solid var(--edge); border-radius: 7px;
-  background: var(--base) padding-box;
-  pointer-events: none;
-}
+/* Sortable headers sit flat in the header band, with no box of their own.
+   Hover or keyboard focus turns the label blue to mauve and draws a 2px blue
+   to mauve line under that column. No fill ever changes (owner, 2026-12-03:
+   "remove the docks within the dock"). The sorted column keeps its
+   gradient label. */
+.tbl-head .sortable { outline: none; box-shadow: none; }
 .tbl-head .sortable::after {
-  content: ""; position: absolute; inset: 3px 3px 3px 2px;
-  border: var(--edge-width) solid transparent; border-radius: 7px;
-  background: linear-gradient(var(--s0), var(--s0)) padding-box, var(--grad) border-box;
+  content: ""; position: absolute; left: 8px; right: 12px; bottom: 0; height: 2px;
+  border-radius: 1px; background: var(--grad-90);
   opacity: 0; pointer-events: none;
   transition: opacity 120ms ease-out;
 }
-.tbl-head .sortable:is(:hover, :focus-visible) { color: var(--text); outline: none; box-shadow: none; }
 .tbl-head .sortable:is(:hover:not(:has(.col-resizer:hover)), :focus-visible)::after { opacity: 1; }
-.tbl-head .sortable:active::after { background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box; }
-.tbl-head .sortable .h-label, .tbl-head .sortable .arrow { position: relative; z-index: 1; }
+.tbl-head .sortable:is(:hover:not(:has(.col-resizer:hover)), :focus-visible) .h-label,
 .tbl-head .sort .h-label {
   background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent;
 }
@@ -1466,12 +1459,21 @@ body:not(.popup) .popup-layer { display: none; }
    leaving an even 2px all the way round, corners included. One ring owner:
    the window has no Windows border of its own (Etcher's proven edge). */
 .popup-layer .pop-surface::before,
-.popup-layer .pop-surface::after,
-body.toastpage .toast::before,
-body.toastpage .toast::after {
+.popup-layer .pop-surface::after {
   inset: 0;
   padding: 3px;
   border-radius: var(--pop-r, 8px);
+}
+/* The toast keeps a 1px glass margin (its transparent border) so the
+   window's smoothed corner only ever touches glass. The ring inside it is
+   2px on an arc 1px tighter than the window's, the same width round every
+   corner as along the sides. The old ring sat on a smaller radius than the
+   window, and the window's curve shaved it thin (owner, 2026-12-03). */
+body.toastpage .toast::before,
+body.toastpage .toast::after {
+  inset: 0;
+  padding: var(--edge-width);
+  border-radius: max(0px, calc(var(--pop-r, 8px) - 1px));
 }
 /* rows sit 6px in from the edge: their corners follow the outer curve */
 .popup-layer .menu-item { border-radius: max(6px, calc(var(--pop-r, 8px) - 6px)); }

@@ -428,6 +428,10 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
         "player.next" => Some(app.player.next()),
         "player.prev" => Some(app.player.prev()),
         "player.seek" => Some(app.player.seek(arg("seconds").as_f64().unwrap_or(0.0))),
+        "player.audioStats" => {
+            let (underruns, clipped) = app.player.audio_stats();
+            Some(Ok(serde_json::json!({ "underruns": underruns, "clipped": clipped })))
+        }
         "player.volume" => Some(app.player.set_volume(arg("value").as_f64().unwrap_or(1.0))),
         "player.shuffle" => Some(app.player.set_shuffle(arg("on").as_bool().unwrap_or(false))),
         "player.loop" => {
@@ -1281,7 +1285,10 @@ fn main() {
                     "toast.show" => {
                         // No toast over a hidden or minimised window.
                         if window.is_visible() && !window.is_minimized() {
-                            let args = &v["args"];
+                            // The toast's ring sits on the window's own rounding,
+                            // which is the desktop's live corner radius.
+                            let mut args = v["args"].clone();
+                            args["radius"] = json!(popup::corner_radius() as f64 / look.zoom);
                             let _ = toast_view.evaluate_script(&format!(
                                 "window.__smpToast&&window.__smpToast.add({args})"
                             ));
@@ -1421,13 +1428,29 @@ fn main() {
                             position: wry::dpi::PhysicalPosition::new(0, 0).into(),
                             size: wry::dpi::PhysicalSize::new(w as u32, h as u32).into(),
                         });
+                        // The whole window fades with the words, so its glass
+                        // never shows as an empty box first.
+                        let open_ms = args["fade"].as_u64().unwrap_or(0) as u32;
+                        let hw = toast_window.hwnd();
                         if !toast_window.is_visible() {
-                            popup::glass(toast_window.hwnd(), popup::TINT);
+                            popup::glass(hw, popup::TINT);
+                            popup::fade(hw, 0, 0);
+                            popup::show_at_no_activate(hw, x, y, w, h);
+                            popup::fade(hw, 255, open_ms);
+                        } else {
+                            popup::show_at_no_activate(hw, x, y, w, h);
+                            if popup::fade_level() < 255 {
+                                popup::fade(hw, 255, open_ms);
+                            }
                         }
-                        popup::show_at_no_activate(toast_window.hwnd(), x, y, w, h);
                         let _ = toast_view.evaluate_script("window.__smpToast&&window.__smpToast.shown()");
                     }
-                    "toast.hidden" => popup::hide_window(toast_window.hwnd()),
+                    // The last toast started to close: the window fades out with it.
+                    "toast.fade" => popup::fade(toast_window.hwnd(), 0, args["ms"].as_u64().unwrap_or(0) as u32),
+                    "toast.hidden" => {
+                        popup::hide_window(toast_window.hwnd());
+                        popup::fade(toast_window.hwnd(), 0, 0);
+                    }
                     _ => {}
                 }
             }

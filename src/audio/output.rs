@@ -20,6 +20,10 @@ pub struct Shared {
     pub rate: AtomicU32,
     pub channels: AtomicU32,
     pub alive: AtomicBool,
+    /// Device callbacks that ran short of audio mid-song (heard as a crackle).
+    pub underruns: AtomicU64,
+    /// Samples that left the callback above full scale (heard as distortion).
+    pub clipped: AtomicU64,
 }
 
 impl Shared {
@@ -34,6 +38,8 @@ impl Shared {
             rate: AtomicU32::new(rate),
             channels: AtomicU32::new(channels),
             alive: AtomicBool::new(true),
+            underruns: AtomicU64::new(0),
+            clipped: AtomicU64::new(0),
         })
     }
 
@@ -172,6 +178,9 @@ fn fill(shared: &Shared, data: &mut [f32], _scratch: &mut Vec<f32>) {
         shared.ring.read().unwrap().read(&mut data[..frames * ch])
     };
     data[n * ch..].fill(0.0);
+    if target == 1.0 && cur == 1.0 && n < frames {
+        shared.underruns.fetch_add(1, Ordering::Relaxed);
+    }
     let vol = Shared::f32a(&shared.volume);
     if cur == target {
         if vol != 1.0 {
@@ -189,6 +198,12 @@ fn fill(shared: &Shared, data: &mut [f32], _scratch: &mut Vec<f32>) {
         // A pause still reaches silence if the buffered tail runs out.
         if target == 0.0 && n < frames {
             cur = 0.0;
+        }
+    }
+    if vol > 1.0 {
+        let over = data[..n * ch].iter().filter(|s| s.abs() > 1.0).count();
+        if over > 0 {
+            shared.clipped.fetch_add(over as u64, Ordering::Relaxed);
         }
     }
     shared.fade_cur.store(cur.to_bits(), Ordering::Relaxed);

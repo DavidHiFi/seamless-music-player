@@ -112,6 +112,48 @@ pub fn main_glass(hwnd: isize, strength: u32) {
     accent(h, 4, 2, (a << 24) | 0x002E_1E1E);
 }
 
+static FADE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FADE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Fades a whole window, glass included, to `to` (0 or 255) over `ms`,
+/// turning round from wherever the last fade got to. Used by the toast, so
+/// its glass sheet never shows empty before the words or after them.
+pub fn fade(hwnd: isize, to: u8, ms: u32) {
+    use std::sync::atomic::Ordering;
+    let gen = FADE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let from = FADE_LEVEL.load(Ordering::SeqCst) as f32;
+    let to_f = to as f32;
+    let span = ((to_f - from).abs() / 255.0 * ms as f32).max(0.0);
+    if span < 1.0 {
+        FADE_LEVEL.store(to as u32, Ordering::SeqCst);
+        set_alpha(hwnd, Some(to));
+        return;
+    }
+    set_alpha(hwnd, Some(from.round() as u8));
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        loop {
+            if FADE_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let t = (t0.elapsed().as_secs_f32() * 1000.0 / span).min(1.0);
+            let k = if to > 0 { 1.0 - (1.0 - t).powi(3) } else { t * t * t };
+            let a = from + (to_f - from) * k;
+            FADE_LEVEL.store(a.round() as u32, Ordering::SeqCst);
+            set_alpha(hwnd, Some(a.round() as u8));
+            if t >= 1.0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    });
+}
+
+/// Where the last `fade` got to, 0 to 255.
+pub fn fade_level() -> u8 {
+    FADE_LEVEL.load(std::sync::atomic::Ordering::SeqCst) as u8
+}
+
 /// Window alpha through the layered style: Some(a) fades, None drops the
 /// layered style again so the window draws normally.
 pub fn set_alpha(hwnd: isize, a: Option<u8>) {

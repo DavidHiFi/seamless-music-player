@@ -303,6 +303,17 @@ function artImg(src, cls, iconCls) {
   }
   return el("div", cls + " ph", icon(iconCls || "songs"));
 }
+/* Swap a cover in place only once the new picture is decoded, so the box
+   never shows empty between songs (the flash on every song change). */
+function swapCover(box, key, make) {
+  box.dataset.want = key;
+  const node = make();
+  const img = node.tagName === "IMG" ? node : null;
+  if (!img || !box.firstChild) { box.replaceChildren(node); return; }
+  img.loading = "eager";
+  const put = () => { if (box.dataset.want === key) box.replaceChildren(node); };
+  (img.decode ? img.decode() : Promise.resolve()).then(put, put);
+}
 function trackRow(t, opts) {
   opts = opts || {};
   const r = el("div", "row");
@@ -910,6 +921,7 @@ async function screenSongs(root, token) {
           if (e.target.closest(".col-resizer")) return;
           if (S.songsSort === key) S.songsDir = S.songsDir === "asc" ? "desc" : "asc";
           else { S.songsSort = key; S.songsDir = (key === "dateAdded" || key === "dateModified" || key === "playCount" || key === "rating" || key === "love") ? "desc" : "asc"; }
+          saveSongsSort();
           renderPage();
         });
         if (S.songsSort === key) d.classList.add("sort");
@@ -1835,6 +1847,20 @@ function addToQueue(ids) {
     .catch(() => {});
 }
 
+/* The songs sort lives with the other settings, so it is still there after a restart. */
+function loadSongsSort() {
+  const v = S.settings && S.settings.behaviour && S.settings.behaviour.songsSort;
+  if (typeof v !== "string") return;
+  const [key, dir] = v.split(":");
+  if (!Object.values(COL_SORT).includes(key) || !(dir === "asc" || dir === "desc")) return;
+  S.songsSort = key;
+  S.songsDir = dir;
+}
+function saveSongsSort() {
+  if (!S.settings) return;
+  setSetting("behaviour.songsSort", S.songsSort + ":" + S.songsDir);
+}
+
 /* ---------- settings screen ---------- */
 function setSetting(key, value) {
   const keys = key.split(".");
@@ -2115,13 +2141,14 @@ function updatePlaybar() {
   const wantArt = t && t.artworkId ? String(t.artworkId) : "icon";
   if (artBox.dataset.id !== wantArt) {
     artBox.dataset.id = wantArt;
-    artBox.innerHTML = "";
-    if (wantArt === "icon") { artBox.innerHTML = icon("songs"); }
+    if (wantArt === "icon") { artBox.dataset.want = wantArt; artBox.innerHTML = icon("songs"); }
     else {
-      const im = el("img");
-      im.alt = ""; im.loading = "lazy"; im.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:inherit";
-      im.src = artSrc(t.artworkId);
-      artBox.appendChild(im);
+      swapCover(artBox, wantArt, () => {
+        const im = el("img");
+        im.alt = ""; im.style.cssText = "width:100%;height:100%;object-fit:cover;border-radius:inherit";
+        im.src = artSrc(t.artworkId);
+        return im;
+      });
     }
   }
   $("#loveBtn").classList.toggle("love-on", !!(t && t.love));
@@ -2386,7 +2413,7 @@ function updateMini() {
   const src = t ? artSrc(t.artworkId) : "";
   if (a.dataset.src !== src) {
     a.dataset.src = src;
-    a.replaceChildren(artImg(src, "mini-cover", "songs"));
+    swapCover(a, src || "icon", () => artImg(src, "mini-cover", "songs"));
   }
   setIf($("#miniPlay"), icon(S.player.playing ? "pause" : "play"));
   const pct = S.player.duration ? (S.player.position / S.player.duration) * 100 : 0;
@@ -2638,8 +2665,8 @@ const CHECK_HTML = `<span class="ic chk"><svg viewBox="0 0 24 24" fill="none" st
    at once (the main window moved). Up to three stack, newest at the bottom. */
 function bootToast() {
   document.body.classList.add("popup", "toastpage");
-  /* Match the toast ring to the window's own 8 physical px corner radius. */
-  document.documentElement.style.setProperty("--pop-r", (8 / (window.devicePixelRatio || 1)).toFixed(2) + "px");
+  /* Until the first toast brings the desktop's live radius, Windows' own 8. */
+  document.documentElement.style.setProperty("--pop-r", "8px");
   ["#app", "#npPage", "#onlinePanel", "#queueDrawer", "#miniPlayer", "#popupLayer"].forEach((sel) => {
     const n = document.querySelector(sel);
     if (n) n.remove();
@@ -2655,7 +2682,8 @@ function bootToast() {
   }
   function sendSize() {
     const r = box.getBoundingClientRect();
-    post("toast.size", { w: Math.ceil(r.width), h: Math.ceil(r.height) });
+    const t = box.querySelector(".toast");
+    post("toast.size", { w: Math.ceil(r.width), h: Math.ceil(r.height), fade: t ? readDur(t, "--dur-open") : 0 });
   }
   function later(fn, ms) {
     const t = setTimeout(() => { T.timers.delete(t); fn(); }, ms);
@@ -2673,6 +2701,8 @@ function bootToast() {
     if (!dur) { drop(t); return; }
     t.classList.remove("anim-in-top");
     t.classList.add("closing", "anim-out-top");
+    /* The last one going: fade the window too, so no empty glass lingers. */
+    if (!box.querySelector(".toast:not(.closing)")) post("toast.fade", { ms: dur });
     later(() => drop(t), dur + 20);
   }
   function reveal(t) {
@@ -2682,6 +2712,8 @@ function bootToast() {
   function add(a) {
     a = a || {};
     setMotion(a.motion);
+    // The window rounds at the desktop's corner radius: the ring follows it.
+    if (Number(a.radius) > 0) document.documentElement.style.setProperty("--pop-r", Number(a.radius).toFixed(2) + "px");
     const t = toastNode(a.kind, a.title, a.text, a.art, a.ic);
     t.classList.add("pre");
     if (a.key) {
@@ -3011,6 +3043,7 @@ async function boot() {
   hydrateIcons(document);
   S.settings = (await IPC.call("settings.get")) || {};
   applySettings();
+  loadSongsSort();
   buildTabs();
   wireEvents();
   wireControls();

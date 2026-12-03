@@ -403,7 +403,14 @@ impl Worker {
     /// fit (the ring is sized to hold hundreds of ms, so this is rare).
     fn write(&mut self, stereo: &[f32]) -> usize {
         let ch = self.shared.channels.load(Ordering::Relaxed).max(1) as usize;
-        self.out_buf = crate::audio::dsp::from_stereo(stereo, ch);
+        // The last guard before the device: the resampler can overshoot a
+        // loud master and a crossfade adds two songs together, and anything
+        // past full scale is clipped hard by Windows, which crackles.
+        let mut guarded = stereo.to_vec();
+        for s in &mut guarded {
+            *s = crate::audio::dsp::clip_guard(*s as f64) as f32;
+        }
+        self.out_buf = crate::audio::dsp::from_stereo(&guarded, ch);
         let n = self.shared.ring.read().unwrap().write(&self.out_buf);
         self.written += n as u64;
         n
@@ -431,8 +438,31 @@ impl Worker {
 /// The worker loop: commands first, then feed while playing. Sleeps scale
 /// with how much the ring still holds, so the thread idles when paused and
 /// wakes a few dozen times a second while playing.
+/// One line in audio.log when the output ran dry mid-song, at most once a
+/// second, so a crackle the owner hears leaves a trace with its time.
+fn note_underruns(shared: &Shared, seen: &mut u64, last: &mut Option<Instant>) {
+    let now = shared.underruns.load(Ordering::Relaxed);
+    if now < *seen {
+        *seen = now; // the device was reopened: a fresh count
+    }
+    if now <= *seen || last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    use std::io::Write;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let used = shared.ring.read().map(|r| r.used_frames()).unwrap_or(0);
+    let p = crate::settings::app_dir().join("audio.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{stamp} underruns +{} total={now} clipped={} ring={used}", now - *seen, shared.clipped.load(Ordering::Relaxed));
+    }
+    *seen = now;
+    *last = Some(Instant::now());
+}
+
 fn run(mut w: Worker) {
     let mut dead_since: Option<Instant> = None;
+    let mut seen_underruns = w.shared.underruns.load(Ordering::Relaxed);
+    let mut last_note: Option<Instant> = None;
     // The stream lives on this thread for as long as the worker runs.
     let pref = w.settings.settings.lock().unwrap().device_id.clone();
     let mut out = w.open_output(pref);
@@ -479,6 +509,7 @@ fn run(mut w: Worker) {
             continue;
         }
         dead_since = None;
+        note_underruns(&w.shared, &mut seen_underruns, &mut last_note);
 
         let fed = w.feed();
         if !w.playing {
@@ -498,6 +529,18 @@ fn run(mut w: Worker) {
         };
         let _ = ch;
         std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// Tell Windows this thread feeds audio, so a busy PC or a busy window
+/// cannot starve it (the same class every music player's audio thread uses).
+fn pro_audio_thread() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut idx = 0u32;
+        let _ = AvSetMmThreadCharacteristicsW(w!("Audio"), &mut idx);
     }
 }
 
@@ -616,7 +659,10 @@ impl Engine {
         }
         std::thread::Builder::new()
             .name("smp-audio".into())
-            .spawn(move || run(w))
+            .spawn(move || {
+                pro_audio_thread();
+                run(w)
+            })
             .ok();
         Engine { tx, state, events: Mutex::new(ev_rx) }
     }
@@ -672,6 +718,13 @@ impl Engine {
 
     pub fn device(&self) -> (String, u32, bool) {
         self.state.device.lock().unwrap().clone()
+    }
+
+    /// Crackle counters from the live device: short callbacks mid-song and
+    /// samples past full scale.
+    pub fn audio_stats(&self) -> (u64, u64) {
+        let cur = self.cur();
+        (cur.underruns.load(Ordering::Relaxed), cur.clipped.load(Ordering::Relaxed))
     }
 
     pub fn bars(&self) -> [f32; BARS] {

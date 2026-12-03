@@ -6,8 +6,14 @@ it holds the decisions, the folder ownership, the IPC contract and the speed gat
 - Look and feel follow the `rice` skill (`C:\Users\localuser\.agents\skills\rice\SKILL.md`)
   and its references. Mocha, blue to mauve, FiraCode Nerd Font, real frosted glass.
 - Builds only through the load gate (see SPEC.md). Never open windows, click or type.
-- Keep search text inside its field and table-header hover fills inside their separators.
-- Column headers and every hoverable thing rest on a 2px #45475A edge and hover to the same 2px blue to mauve edge; never a bare grey fill.
+- Keep search text inside its field.
+- Column headers get no per-column box or edge; on hover the label turns blue to mauve with a 2px blue to mauve line under it, and the fill never changes.
+- Every other hoverable thing rests on a 2px #45475A edge and hovers to the same 2px blue to mauve edge; never a bare grey fill.
+- The songs sort is saved (`behaviour.songsSort`) and comes back after a restart.
+- Toast and pop-up rings are an even 2px all the way round, drawn on the window's live corner radius; check all four corners at 4x before calling it done.
+- The toast window fades with its words; its glass never shows as an empty box before or after.
+- Keep the final peak guard on the audio output (`clip_guard`) and the audio thread's pro-audio class; they stop crackle.
+- A rescan keeps every song's id, like, rating and play count: match paths in lower case and never re-insert a known path.
 - A library refresh must keep unchanged song rows and only move them; never rebuild the list, it flashes blank.
 - Every like, rating, playlist or queue action shows a toast naming the song and what happened (Spotify style), through `setLove`, `setRating` and `addToPlaylist`.
 - Never touch the installed Dopamine Enhanced or its data folder; read copies only.

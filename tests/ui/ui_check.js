@@ -370,24 +370,33 @@ async page => {
     check("adding to the queue names the song", !!q && q.title === "Song number 7" && q.text === "Added to the queue");
   }
 
-  // column headers: 2px grey edge at rest, 2px blue to mauve edge on hover, never a bare fill
+  // column headers: flat in the band, no box per column; hover turns the label
+  // blue to mauve and draws a 2px blue to mauve line under it, fill unchanged
   {
     const hd = page.locator("#page .tbl-head .sortable.c-artist").first();
     const look = () => page.evaluate(() => {
       const h = document.querySelector("#page .tbl-head .sortable.c-artist");
-      const b = getComputedStyle(h, "::before"), a = getComputedStyle(h, "::after");
-      const lab = h.querySelector(".h-label").getBoundingClientRect(), hr = h.getBoundingClientRect();
-      return { restW: b.borderTopWidth, restC: b.borderTopColor, hovOp: a.opacity, hovW: a.borderTopWidth,
-        hovBg: a.backgroundImage, gapL: lab.left - (hr.left + parseFloat(b.left) + 2) };
+      const b = getComputedStyle(h, "::before"), a = getComputedStyle(h, "::after"), c = getComputedStyle(h);
+      const lab = getComputedStyle(h.querySelector(".h-label"));
+      return { box: b.content !== "none" && b.content !== "normal" ? b.borderTopWidth : "none", fill: c.backgroundColor,
+        lineOp: a.opacity, lineH: a.height, lineBg: a.backgroundImage, labBg: lab.backgroundImage };
     });
     const rest = await look();
     await hd.hover();
     await page.waitForTimeout(250);
     const hov = await look();
     await page.mouse.move(5, 5);
-    check("column header rests on a 2px grey edge", rest.restW === "2px" && rest.restC === "rgb(69, 71, 90)" && rest.hovOp === "0");
-    check("column header hovers to the blue to mauve edge", hov.hovOp === "1" && hov.hovW === "2px" && /gradient/.test(hov.hovBg));
-    check("column header label clears its edge", rest.gapL >= 5);
+    check("column headers have no box of their own", rest.box === "none" && rest.lineOp === "0" && !/gradient/.test(rest.labBg));
+    check("column header hover is a blue to mauve label and line", hov.lineOp === "1" && hov.lineH === "2px" && /gradient/.test(hov.lineBg) && /gradient/.test(hov.labBg));
+    check("column header hover keeps the same fill", rest.fill === hov.fill);
+    // the sort is saved with the settings, so it is still there after a restart
+    await page.evaluate(() => { window.__POSTED.length = 0; });
+    await page.locator("#page .tbl-head .sortable.c-date").first().click().catch(() => {});
+    await page.waitForTimeout(200);
+    const saved = await page.evaluate(() => { const z = window.__POSTED.filter((m) => m.cmd === "settings.set" && m.args.key === "behaviour.songsSort").pop(); return z ? z.args.value : null; });
+    check("the songs sort is saved", saved === "dateAdded:desc", String(saved));
+    await page.locator("#page .tbl-head .sortable.c-title").first().click().catch(() => {});
+    await page.waitForTimeout(200);
   await hd.hover();
   await page.waitForTimeout(250);
   await page.screenshot({ path: REPORTS + "ui-songs-head-hover.png", clip: await page.evaluate(() => {

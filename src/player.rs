@@ -399,6 +399,11 @@ impl Player {
         Ok(json!({ "ok": true }))
     }
 
+    /// Crackle counters from the live device, for the self-check.
+    pub fn audio_stats(&self) -> (u64, u64) {
+        self.engine.audio_stats()
+    }
+
     pub fn set_volume(&self, v: f64) -> Result<Value, String> {
         let v = v.clamp(0.0, MAX_VOLUME);
         self.settings.update(|s| s.volume = v);

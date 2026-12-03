@@ -854,8 +854,11 @@ impl Library {
                 Err(_) => return,
             };
             let rows = st
+                // Keyed in lower case, like the lookups below. A mixed-case key
+                // missed every lookup, so each scan re-added every song under a
+                // new id and wiped likes, plays and the queue (owner bug, 2026-12-03).
                 .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+                    Ok((r.get::<_, String>(0)?.to_lowercase(), (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
                 })
                 .map(|it| it.collect::<Vec<_>>()).unwrap_or_default();
             rows.into_iter().filter_map(|r| r.ok()).collect()
@@ -935,10 +938,16 @@ impl Library {
         } else {
             let added = file_date_added(path);
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO tracks (path, title, artists, album_artists, album, album_key, genres, \
+                // A path already in the table keeps its id, likes, ratings and plays.
+                "INSERT INTO tracks (path, title, artists, album_artists, album, album_key, genres, \
                  year, track_no, disc_no, duration, bitrate, sample_rate, rating, love, play_count, skip_count, \
                  date_added, last_played, artwork_id, mtime) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,0,0,?14,NULL,?15,?16)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,0,0,?14,NULL,?15,?16) \
+                 ON CONFLICT(path) DO UPDATE SET title=excluded.title, artists=excluded.artists, \
+                 album_artists=excluded.album_artists, album=excluded.album, album_key=excluded.album_key, \
+                 genres=excluded.genres, year=excluded.year, track_no=excluded.track_no, disc_no=excluded.disc_no, \
+                 duration=excluded.duration, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate, \
+                 artwork_id=excluded.artwork_id, mtime=excluded.mtime",
                 params![
                     path.to_string_lossy(),
                     meta.title,
@@ -1214,3 +1223,35 @@ pub fn ensure_app_dirs() {
     let _ = std::fs::create_dir_all(art_dir());
 }
 
+
+#[cfg(test)]
+mod rescan_tests {
+    use super::*;
+
+    /// A rescan must keep each song's id and like, even for a mixed-case path.
+    #[test]
+    fn rescan_keeps_ids_and_likes() {
+        let dir = std::env::temp_dir().join(format!("smp-rescan-{}", std::process::id()));
+        let music = dir.join("Music Folder");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::write(music.join("Some Song.MP3"), b"not really audio").unwrap();
+        let events = crate::Events::new();
+        let lib = Library::open(&dir.join("t.db"), Arc::clone(&events)).unwrap();
+        lib.add_folder(&music.to_string_lossy()).unwrap();
+        lib.rescan(&events);
+        let id = |lib: &Library| -> i64 {
+            lib.conn.lock().unwrap().query_row("SELECT id FROM tracks", [], |r| r.get(0)).unwrap()
+        };
+        let first = id(&lib);
+        lib.set_love(first, true).unwrap();
+        lib.rescan(&events);
+        lib.rescan(&events);
+        assert_eq!(id(&lib), first);
+        let love: i64 = lib.conn.lock().unwrap().query_row("SELECT love FROM tracks", [], |r| r.get(0)).unwrap();
+        assert_eq!(love, 1);
+        let n: i64 = lib.conn.lock().unwrap().query_row("SELECT count(*) FROM tracks", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
