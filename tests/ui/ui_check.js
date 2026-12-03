@@ -140,6 +140,59 @@ async page => {
   await page.evaluate(() => nav("songs"));
   await page.waitForTimeout(600);
   await page.screenshot({ path: REPORTS + "ui-songs.png" });
+  await page.screenshot({ path: REPORTS + "ui-songs-head.png", clip: await page.evaluate(() => {
+    const r = document.querySelector(".tbl-head").getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  }) });
+  const head = await page.evaluate(() => {
+    const h = document.querySelector(".tbl-head"); const hr = h.getBoundingClientRect();
+    const cells = [...h.children];
+    const row = document.querySelector("#page .tbl-row");
+    const lines = cells.slice(0, -1).map((c) => c.querySelector(".col-resizer")).map((g) => g && g.getBoundingClientRect());
+    const mid = cells.filter((c) => c.classList.contains("c-mid")).map((c) => {
+      const t = c.querySelector(".h-label") || c; const range = document.createRange(); range.selectNodeContents(t);
+      const tr = range.getBoundingClientRect(); const cr = c.getBoundingClientRect();
+      return Math.abs((tr.left + tr.right) / 2 - (cr.left + cr.right) / 2);
+    });
+    const align = row ? cells.map((c) => {
+      const rc = row.querySelector(`[data-col="${c.dataset.col}"]`); if (!rc) return 99;
+      const a = c.getBoundingClientRect(), b = rc.getBoundingClientRect();
+      return Math.max(Math.abs(a.left - b.left), Math.abs(a.right - b.right));
+    }) : [99];
+    return {
+      numGrip: !!h.querySelector('[data-col="num"] .col-resizer'),
+      full: lines.every((r) => r && Math.abs(r.top - (hr.top + 2)) <= 0.5 && Math.abs(r.bottom - (hr.bottom - 2)) <= 0.5),
+      mid: Math.max(0, ...mid), midCount: mid.length,
+      align: Math.max(...align),
+    };
+  });
+  check("# has its own drag line", head.numGrip);
+  check("column lines touch top and bottom", head.full);
+  check("short column labels are centred", head.midCount >= 4 && head.mid <= 1);
+  check("header lines up with the rows", head.align <= 0.5);
+  check("long text ends in dots", await page.evaluate(() => {
+    const cells = [...document.querySelectorAll("#page .tbl-row > .c-text")];
+    return cells.length > 0 && cells.every((c) => { const cs = getComputedStyle(c); return cs.display === "block" && cs.textOverflow === "ellipsis"; });
+  }));
+  if (head.align > 0.5) results["header vs row"] = head.align;
+  // drag the line after Time and see the column grow in the header and the rows
+  const grip = await page.evaluate(() => {
+    const g = document.querySelector('.tbl-head [data-col="dur"] .col-resizer'); if (!g) return null;
+    const r = g.getBoundingClientRect(); return { x: r.right - 2, y: r.top + r.height / 2 };
+  });
+  if (grip) {
+    const before = await page.evaluate(() => document.querySelector('.tbl-head [data-col="dur"]').getBoundingClientRect().width);
+    await page.mouse.move(grip.x, grip.y); await page.mouse.down();
+    await page.mouse.move(grip.x + 30, grip.y, { steps: 5 }); await page.mouse.up();
+    await page.waitForTimeout(100);
+    const after = await page.evaluate(() => ({
+      h: document.querySelector('.tbl-head [data-col="dur"]').getBoundingClientRect().width,
+      r: document.querySelector('#page .tbl-row [data-col="dur"]').getBoundingClientRect().width,
+    }));
+    check("dragging a line resizes the column", after.h - before >= 25 && Math.abs(after.h - after.r) <= 0.5);
+    results["drag width"] = `${Math.round(before)} -> ${Math.round(after.h)} (row ${Math.round(after.r)})`;
+    await page.evaluate(() => { localStorage.removeItem("smp.colWidths"); });
+  } else check("dragging a line resizes the column", false);
 
   // Now playing page, with visualizer bars
   await page.evaluate(() => {
@@ -305,6 +358,15 @@ async page => {
     return sizes.length > 1 && sizes[sizes.length - 1] > sizes[0];
   }));
   await p2.screenshot({ path: REPORTS + "ui-popup-menu.png" });
+  check("menu rows sit evenly inside the edge", await p2.evaluate(() => {
+    return [...document.querySelectorAll("#popupLayer .menu")].every((m) => {
+      const s = m.getBoundingClientRect();
+      return [...m.querySelectorAll(":scope > .menu-item")].every((i) => {
+        const r = i.getBoundingClientRect();
+        return Math.abs((r.left - s.left) - (s.right - r.right)) <= 0.5 && r.left - s.left >= 6;
+      });
+    });
+  }));
 
   // clicking a row posts popup.pick
   await p2.click(".menu > .menu-item:has-text('Play next')");

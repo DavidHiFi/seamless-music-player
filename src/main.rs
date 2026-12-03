@@ -1001,7 +1001,10 @@ fn main() {
         .with_inner_size(PhysicalSize::new(240u32, 120u32))
         .with_skip_taskbar(true)
         .with_owner_window(window.hwnd())
-        .with_undecorated_shadow(true)
+        // No tao shadow: with it tao keeps an 8px resize border inside the
+        // window on the left, right and bottom, so the page sat 8px right of
+        // the glass and lost its right and bottom edge (owner bug, 2026-12-03).
+        .with_undecorated_shadow(false)
         .build(&event_loop)
         .expect("popup window");
     popup::apply_acrylic(popup_window.hwnd(), popup::TINT);
@@ -1041,7 +1044,7 @@ fn main() {
         .with_inner_size(PhysicalSize::new(260u32, 60u32))
         .with_skip_taskbar(true)
         .with_owner_window(window.hwnd())
-        .with_undecorated_shadow(true)
+        .with_undecorated_shadow(false)
         .build(&event_loop)
         .expect("toast window");
     popup::make_no_activate(toast_window.hwnd());

@@ -551,38 +551,45 @@ img { -webkit-user-drag: none; user-select: none; }
   display: flex; align-items: center; gap: 5px;
   padding: 0 8px; flex: 1 1 0; min-width: 0;
   overflow: hidden; white-space: nowrap;
-  border-radius: 7px;
-  transition: background-color 150ms ease-out, color 150ms ease-out;
+  transition: color 150ms ease-out;
 }
+/* Each column ends in a line from the dock's top edge to its bottom edge.
+   Dragging the line sets the width (double-click puts it back). */
 .tbl-head .col-resizer {
-  position: absolute; top: 4px; right: 0; bottom: 4px; width: 7px;
+  position: absolute; top: 0; right: 0; bottom: 0; width: 8px;
   cursor: col-resize; z-index: 4;
-  display: flex; align-items: center; justify-content: center;
+  display: flex; justify-content: flex-end;
 }
 .tbl-head .col-resizer::after {
   content: ""; width: 1px; height: 100%;
-  background: var(--s1); opacity: 0.55;
-  transition: background-color 120ms ease-out, opacity 120ms ease-out, width 120ms ease-out;
+  background: var(--s1);
+  transition: background-color 120ms ease-out, width 120ms ease-out;
 }
+/* the last column ends at the dock's own edge: no second line there */
+.tbl-head > div:last-child .col-resizer::after { background: transparent; }
 .tbl-head .col-resizer:hover::after,
 .tbl-head .col-resizer.dragging::after {
-  width: 2px; background: var(--blue); opacity: 1;
+  width: 2px; background: var(--grad-180);
 }
 .tbl-head .h-label { overflow: hidden; text-overflow: ellipsis; }
 .tbl-head .sortable { cursor: pointer; }
+/* hover fills the cell between its two lines with the same gap on every side;
+   the gradient ring is for the keyboard only */
 .tbl-head .sortable::before {
-  content: ""; position: absolute; inset: 1px 7px 1px 2px;
+  content: ""; position: absolute; inset: 4px 5px 4px 4px;
   border: 2px solid transparent; border-radius: 6px;
+  background: var(--hover-fill) padding-box;
+  opacity: 0; pointer-events: none;
+  transition: opacity 120ms ease-out;
+}
+.tbl-head .sortable:is(:hover, :focus-visible) { color: var(--text); outline: none; box-shadow: none; }
+.tbl-head .sortable:hover:not(:has(.col-resizer:hover))::before { opacity: 1; }
+.tbl-head .sortable:focus-visible::before {
+  opacity: 1;
   background: linear-gradient(var(--hover-fill), var(--hover-fill)) padding-box,
     linear-gradient(var(--mantle), var(--mantle)) padding-box, var(--grad) border-box;
-  opacity: 0; pointer-events: none;
 }
-.tbl-head .sortable:is(:hover, :focus-visible) { color: var(--text); box-shadow: none; }
-.tbl-head .sortable:hover:not(:has(.col-resizer:hover))::before,
-.tbl-head .sortable:focus-visible::before { opacity: 1; }
-.tbl-head .sortable:active::before {
-  background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box;
-}
+.tbl-head .sortable:active::before { background: var(--crust) padding-box; }
 .tbl-head .sortable .h-label, .tbl-head .sortable .arrow { position: relative; }
 .tbl-head .sort .h-label {
   background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent;
@@ -591,7 +598,7 @@ img { -webkit-user-drag: none; user-select: none; }
 .tbl-head .arrow .ic, .tbl-head .arrow svg { width: 12px; height: 12px; }
 
 /* both reserve the scrollbar's room so the header lines up with the rows */
-.tbl-head { overflow: hidden; scrollbar-gutter: stable; padding: 3px 9px 3px 3px; }
+.tbl-head { overflow: hidden; scrollbar-gutter: stable; padding: 2px 9px 2px 3px; }
 .tbl-scroll { flex: 1; min-height: 0; overflow-y: auto; position: relative; scrollbar-gutter: stable; }
 
 .tbl-row {
@@ -605,6 +612,8 @@ img { -webkit-user-drag: none; user-select: none; }
   font-size: 12px; color: var(--sub1);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* plain text cells are blocks so a long title ends in dots instead of a cut letter */
+.tbl-row > .c-text { display: block; line-height: 30px; }
 /* table rows carry fill and edge on the first cell: no anonymous cells, no column drift */
 .tbl-row > div:first-child { position: static; }
 .tbl-row > div:first-child::before,
@@ -644,6 +653,8 @@ img { -webkit-user-drag: none; user-select: none; }
 .tbl-row .c-date, .tbl-head .c-date { flex: 0 0 112px; }
 .tbl-row .c-date { color: var(--sub0); }
 .tbl-row .c-colon { flex: 0 0 34px; justify-content: center; color: var(--ov1); }
+/* short columns: label and values both centred in the column */
+.tbl-head > .c-mid, .tbl-row > .c-mid { justify-content: center; text-align: center; }
 
 /* spacer keeps the row height inside the virtual scroll */
 .tbl-spacer { width: 100%; pointer-events: none; }

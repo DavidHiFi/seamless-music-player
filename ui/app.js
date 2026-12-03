@@ -681,10 +681,18 @@ function fmtDate(v) {
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
 const ROW_H = 30, PAGE_N = 200;
+/* short columns sit centred under a centred label */
+const MID_COLS = new Set(["num", "year", "dur", "rating", "plays", "love", "added", "modified"]);
+const COL_MIN = { art: 34 };
+let colWidthCache = null; // read once, not once per row
 function loadColWidths() {
-  try { return JSON.parse(localStorage.getItem("smp.colWidths") || "{}") || {}; } catch { return {}; }
+  if (!colWidthCache) {
+    try { colWidthCache = JSON.parse(localStorage.getItem("smp.colWidths") || "{}") || {}; } catch { colWidthCache = {}; }
+  }
+  return colWidthCache;
 }
 function saveColWidths(w) {
+  colWidthCache = w;
   try { localStorage.setItem("smp.colWidths", JSON.stringify(w)); } catch {}
 }
 
@@ -714,12 +722,13 @@ async function screenSongs(root, token) {
   const headMap = {};
   S.songsCols.forEach((c) => {
     const d = el("div");
-    if (c === "art") { d.innerHTML = "&nbsp;"; d.style.flex = "0 0 34px"; d.dataset.col = "art"; }
+    if (c === "art") { d.innerHTML = "&nbsp;"; d.dataset.col = "art"; d.style.flex = `0 0 ${colWidths.art || 34}px`; }
     else {
       const key = COL_SORT[c];
       const label = (SONG_COLS.find(([k]) => k === c) || [, c])[1] || "Title";
       const cls = { num: "c-num", dur: "c-dur", rating: "c-rate", plays: "c-plays", love: "c-love", added: "c-date", modified: "c-date", album: "c-album", title: "c-title", artist: "c-artist" }[c];
       if (cls) d.className = cls;
+      if (MID_COLS.has(c)) d.classList.add("c-mid");
       applyColWidth(d, c);
       const on = key && S.songsSort === key;
       d.innerHTML = `<span class="h-label">${esc(label)}</span>${on ? '<span class="arrow">' + icon(S.songsDir === "asc" ? "chevron-up" : "chevron-down") + "</span>" : ""}`;
@@ -738,43 +747,43 @@ async function screenSongs(root, token) {
         });
         if (S.songsSort === key) d.classList.add("sort");
       }
-      if (c !== "num") {
-        const grip = el("span", "col-resizer");
-        grip.addEventListener("click", (e) => e.stopPropagation());
-        grip.addEventListener("dblclick", (e) => {
-          e.stopPropagation();
-          delete colWidths[c];
-          saveColWidths(colWidths);
-          d.style.flex = "";
-          document.querySelectorAll(`#page .tbl-row > [data-col="${c}"]`).forEach((cell) => { cell.style.flex = ""; });
-        });
-        grip.addEventListener("pointerdown", (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          grip.classList.add("dragging");
-          grip.setPointerCapture(e.pointerId);
-          const startX = e.clientX;
-          const startW = d.getBoundingClientRect().width;
-          const onMove = (ev) => {
-            const w = Math.round(Math.min(640, Math.max(44, startW + (ev.clientX - startX))));
-            colWidths[c] = w;
-            d.style.flex = `0 0 ${w}px`;
-            document.querySelectorAll(`#page .tbl-row > [data-col="${c}"]`).forEach((cell) => { cell.style.flex = `0 0 ${w}px`; });
-          };
-          const onUp = () => {
-            grip.classList.remove("dragging");
-            grip.removeEventListener("pointermove", onMove);
-            grip.removeEventListener("pointerup", onUp);
-            grip.removeEventListener("pointercancel", onUp);
-            saveColWidths(colWidths);
-          };
-          grip.addEventListener("pointermove", onMove);
-          grip.addEventListener("pointerup", onUp);
-          grip.addEventListener("pointercancel", onUp);
-        });
-        d.appendChild(grip);
-      }
     }
+    /* every column gets a full-height line that drags its width */
+    const grip = el("span", "col-resizer");
+    grip.addEventListener("click", (e) => e.stopPropagation());
+    grip.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      delete colWidths[c];
+      saveColWidths(colWidths);
+      const reset = c === "art" ? "0 0 34px" : "";
+      d.style.flex = reset;
+      document.querySelectorAll(`#page .tbl-row > [data-col="${c}"]`).forEach((cell) => { cell.style.flex = reset; });
+    });
+    grip.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      grip.classList.add("dragging");
+      grip.setPointerCapture(e.pointerId);
+      const startX = e.clientX;
+      const startW = d.getBoundingClientRect().width;
+      const onMove = (ev) => {
+        const w = Math.round(Math.min(640, Math.max(COL_MIN[c] || 44, startW + (ev.clientX - startX))));
+        colWidths[c] = w;
+        d.style.flex = `0 0 ${w}px`;
+        document.querySelectorAll(`#page .tbl-row > [data-col="${c}"]`).forEach((cell) => { cell.style.flex = `0 0 ${w}px`; });
+      };
+      const onUp = () => {
+        grip.classList.remove("dragging");
+        grip.removeEventListener("pointermove", onMove);
+        grip.removeEventListener("pointerup", onUp);
+        grip.removeEventListener("pointercancel", onUp);
+        saveColWidths(colWidths);
+      };
+      grip.addEventListener("pointermove", onMove);
+      grip.addEventListener("pointerup", onUp);
+      grip.addEventListener("pointercancel", onUp);
+    });
+    d.appendChild(grip);
     header.appendChild(d);
   });
 
@@ -843,11 +852,11 @@ function songRow(t, i) {
   for (const c of S.songsCols) {
     const d = el("div");
     d.dataset.col = c;
-    if (c !== "art" && colWidths[c]) d.style.flex = `0 0 ${colWidths[c]}px`;
+    if (colWidths[c]) d.style.flex = `0 0 ${colWidths[c]}px`;
     switch (c) {
       case "num": d.className = "c-num"; d.textContent = t.trackNo ?? "–"; break;
       case "art": {
-        d.style.flex = "0 0 34px";
+        d.style.flex = `0 0 ${colWidths.art || 34}px`;
         if (t.artworkId) { const im = el("img", "art-mini"); im.loading = "lazy"; im.alt = ""; im.src = artSrc(t.artworkId); d.appendChild(im); }
         else d.innerHTML = icon("songs");
         break;
@@ -898,6 +907,8 @@ function songRow(t, i) {
       case "added": d.className = "c-date"; d.textContent = fmtDate(t.dateAdded); break;
       case "modified": d.className = "c-date"; d.textContent = fmtDate(t.dateModified); break;
     }
+    if (MID_COLS.has(c)) d.classList.add("c-mid");
+    if (!d.firstElementChild) d.classList.add("c-text");
     r.appendChild(d);
   }
   r.addEventListener("click", (e) => songsClick(e, i, t.id));
