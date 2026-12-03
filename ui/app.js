@@ -56,6 +56,7 @@ const ICONS = {
   maximize: '<rect x="4.5" y="4.5" width="15" height="15" rx="2"/><path d="M4.5 9.5h15"/>',
   minimize: '<rect x="4.5" y="4.5" width="15" height="15" rx="2"/><path d="M9.5 4.5v15"/>',
   minus: '<path d="M5.5 12h13"/>',
+  winmax: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   "chevron-down": '<path d="m6 9.5 6 6 6-6"/>',
   "chevron-up": '<path d="m6 14.5 6-6 6 6"/>',
   "chevron-right": '<path d="m9.5 6 6 6-6 6"/>',
@@ -449,6 +450,112 @@ function applySettings() {
   r.dataset.still = Object.keys(surf).filter((k) => surf[k] === false).join(" ");
   const be = st.behaviour || {};
   if (be.showArtwork === false) r.dataset.noart = "1"; else delete r.dataset.noart;
+  applyColors(ap.colors);
+  applyBarLayout(ap.barLayout);
+  r.dataset.titlebar = ap.titleBar === "app" ? "app" : "native";
+  queueFit();
+}
+
+/* ---------- colours, bar layout, zoom ---------- */
+const HEX = /^#[0-9a-f]{6}$/i;
+const COLOR_DEFAULT = { preset: "mocha", from: "#89B4FA", to: "#CBA6F7", fill: "#181825", glass: 60 };
+const COLOR_PRESETS = [
+  ["mocha", "Blue to mauve", "#89B4FA", "#CBA6F7"],
+  ["lavender", "Lavender to pink", "#B4BEFE", "#F5C2E7"],
+  ["teal", "Teal to blue", "#94E2D5", "#89B4FA"],
+  ["peach", "Peach to red", "#FAB387", "#F38BA8"],
+  ["green", "Green to teal", "#A6E3A1", "#94E2D5"],
+];
+function colorsNow() {
+  const c = Object.assign({}, COLOR_DEFAULT, ((S.settings || {}).appearance || {}).colors || {});
+  if (!HEX.test(c.from)) c.from = COLOR_DEFAULT.from;
+  if (!HEX.test(c.to)) c.to = COLOR_DEFAULT.to;
+  if (!HEX.test(c.fill)) c.fill = COLOR_DEFAULT.fill;
+  c.glass = Math.min(100, Math.max(20, Number(c.glass) || COLOR_DEFAULT.glass));
+  return c;
+}
+function applyColors() {
+  const c = colorsNow();
+  const r = document.documentElement.style;
+  r.setProperty("--blue", c.from);
+  r.setProperty("--mauve", c.to);
+  r.setProperty("--mantle", c.fill);
+  document.querySelectorAll("#wave-grad stop").forEach((st, i) => st.setAttribute("stop-color", i ? c.to : c.from));
+}
+const BAR_GROUPS = ["np", "controls", "utils"];
+const BAR_SLOTS = ["left", "middle", "right"];
+function barLayoutNow() {
+  const l = Object.assign({ np: "left", controls: "middle", utils: "right" }, ((S.settings || {}).appearance || {}).barLayout || {});
+  const used = new Set(BAR_GROUPS.map((g) => l[g]));
+  if (used.size !== 3 || ![...used].every((v) => BAR_SLOTS.includes(v))) return { np: "left", controls: "middle", utils: "right" };
+  return l;
+}
+function applyBarLayout() {
+  const l = barLayoutNow();
+  BAR_GROUPS.forEach((g) => {
+    const n = document.querySelector("#playbar ." + g);
+    if (!n) return;
+    BAR_SLOTS.forEach((s) => n.classList.toggle("slot-" + s, l[g] === s));
+  });
+  queueFit();
+}
+// Narrow windows: tabs drop their words before anything is cut off, and the play
+// bar drops extras (volume number, then speed and sleep, then stars) before two
+// groups touch. Each pass starts from the full layout and measures, so it never sticks.
+const BAR_TIGHT = ["", "tight1", "tight2", "tight3"];
+function barCollides() {
+  const row = document.querySelector("#playbar .playbar-row");
+  if (!row) return false;
+  const rr = row.getBoundingClientRect();
+  const rs = BAR_GROUPS.map((g) => document.querySelector("#playbar ." + g))
+    .filter((n) => n && n.offsetParent).map((n) => n.getBoundingClientRect())
+    .sort((a, b) => a.left - b.left);
+  if (rs.some((r) => r.left < rr.left - 1 || r.right > rr.right + 1)) return true;
+  for (let i = 1; i < rs.length; i++) if (rs[i].left - rs[i - 1].right < 8) return true;
+  return false;
+}
+function fitChrome() {
+  const tabs = $("#tabs");
+  if (tabs) {
+    tabs.classList.remove("icons");
+    if (tabs.scrollWidth > tabs.clientWidth + 1) tabs.classList.add("icons");
+  }
+  const bar = $("#playbar");
+  if (bar) {
+    for (const t of BAR_TIGHT) {
+      BAR_TIGHT.forEach((c) => c && bar.classList.remove(c));
+      if (t) bar.classList.add(t);
+      if (!barCollides()) break;
+    }
+  }
+}
+var fitQueued = false;
+function queueFit() {
+  if (fitQueued) return;
+  fitQueued = true;
+  requestAnimationFrame(() => { fitQueued = false; fitChrome(); });
+}
+if (typeof ResizeObserver === "function") {
+  const ro = new ResizeObserver(queueFit);
+  document.addEventListener("DOMContentLoaded", () => {
+    ro.observe(document.documentElement);
+    document.querySelectorAll("#playbar .np-meta, #npTitle, #npArtist").forEach((n) => ro.observe(n));
+  });
+}
+window.addEventListener("resize", queueFit);
+// Picking a spot another group holds swaps the two, so nothing ever overlaps.
+function setBarSlot(group, slot) {
+  const l = barLayoutNow();
+  const other = BAR_GROUPS.find((g) => g !== group && l[g] === slot);
+  if (other) l[other] = l[group];
+  l[group] = slot;
+  setSetting("appearance.barLayout", l);
+}
+function zoomNow() { return Number(((S.settings || {}).appearance || {}).zoom) || 1; }
+function setZoom(z) {
+  const v = Math.round(Math.min(2, Math.max(0.5, z)) * 10) / 10;
+  if (!S.settings) S.settings = {};
+  setSetting("appearance.zoom", v);
 }
 
 /* ---------- tabs and router ---------- */
@@ -465,9 +572,12 @@ function buildTabs() {
     const b = el("button", "tab");
     b.dataset.page = id;
     b.innerHTML = `${icon(ic)}<span>${label}</span>`;
+    b.title = label;
+    b.setAttribute("aria-label", label);
     b.addEventListener("click", () => nav(id));
     tabs.appendChild(b);
   });
+  queueFit();
 }
 function markTabs() {
   document.querySelectorAll("#tabs .tab").forEach((b) => b.classList.toggle("on", b.dataset.page === S.page));
@@ -558,10 +668,12 @@ async function screenHome(root, token) {
     return;
   }
   const stats = el("div", "stats");
-  [[ov.tracks, "songs"], [ov.artists, "artists"], [ov.albums, "albums"], [ov.playlists, "playlists"]].forEach(([n, l]) => {
-    const s = el("div", "stat");
+  [[ov.tracks, "songs", "songs"], [ov.artists, "artists", "artists"], [ov.albums, "albums", "albums"], [ov.playlists, "playlists", "playlists"]].forEach(([n, l, page]) => {
+    const s = el("button", "stat eframe");
+    s.title = "Open " + l;
     s.appendChild(el("div", "stat-value", fmtCount(n)));
     s.appendChild(el("div", "stat-label", l));
+    s.addEventListener("click", () => nav(page));
     stats.appendChild(s);
   });
   root.appendChild(stats);
@@ -926,7 +1038,7 @@ function songRow(t, i) {
 }
 function ratingStars(n, dim) {
   let out = "";
-  for (let k = 1; k <= 5; k++) out += `<span class="star ${k <= n ? "on" : ""}" style="${dim ? "width:11px;height:11px" : ""}">${icon("star")}</span>`;
+  for (let k = 1; k <= 5; k++) out += `<span class="star${k <= n ? " on" : ""}${dim ? " sm" : ""}">${icon("star")}</span>`;
   return out;
 }
 async function ensureSongs(from, to, token) {
@@ -1514,12 +1626,15 @@ function renderOnlineInto(body) {
   syncChildren(body, want);
 }
 function onlineSub(it) {
-  return [it.artist, it.album, it.user, it.duration ? fmtTime(it.duration) : ""].filter(Boolean).map(esc).join('<span class="sep">·</span>');
+  const len = typeof it.duration === "number" ? (it.duration > 0 ? fmtTime(it.duration) : "") : (it.duration || "");
+  return [it.artist, it.album, it.user, len].filter(Boolean).map(esc).join('<span class="sep">·</span>');
 }
 function onlineRow(it) {
   const r = el("div", "row online-row");
   r._it = it;
-  const art = artImg(artSrc(it.artworkId), "r-art", it.kind === "album" ? "albums" : "songs");
+  const art = artImg(it.artUrl || artSrc(it.artworkId), "r-art", it.kind === "album" ? "albums" : "songs");
+  r._art = art;
+  r._artUrl = it.artUrl || "";
   const titles = el("div", "r-titles");
   titles.appendChild(el("div", "r-name", esc(it.title || it.name || "?")));
   const sub = el("div", "r-sub");
@@ -1561,6 +1676,12 @@ function updateOnlineRow(r, it) {
   r._it = it;
   const sub = onlineSub(it);
   if (r._sub.innerHTML !== sub) r._sub.innerHTML = sub;
+  if (it.artUrl && it.artUrl !== r._artUrl) {
+    r._artUrl = it.artUrl;
+    const art = artImg(it.artUrl, "r-art", it.kind === "album" ? "albums" : "songs");
+    r._art.replaceWith(art);
+    r._art = art;
+  }
   paintDownload(r);
 }
 // Only touches the button when its look really changes, so a spinner never restarts.
@@ -1717,6 +1838,80 @@ async function screenSettings(root, token) {
     (v) => setSetting("appearance.fontWeight", v), 100)));
   ap.appendChild(srow("Blur amount", "How strong the frosted glass is", mkSlider(16, 30, 1,
     () => (st.appearance || {}).blur || 22, (v) => setSetting("appearance.blur", v), " px")));
+  ap.appendChild(srow("Zoom", "Ctrl with plus, minus or 0", mkSlider(50, 200, 10,
+    () => Math.round(zoomNow() * 100), (v) => setZoom(v / 100), "%")));
+  ap.appendChild(srow("Title bar", "Windows bar or the app's own bar", mkCombo(
+    [{ label: "Windows title bar", value: "native" }, { label: "App's own bar", value: "app" }],
+    () => ((st.appearance || {}).titleBar === "app" ? "app" : "native"),
+    (v) => setSetting("appearance.titleBar", v), 170)));
+
+  /* colours */
+  const co = sec("Colours", "The accent on edges, hovers and highlights. Pick a preset or set your own.");
+  const presetRow = el("div", "swatches");
+  const advanced = [];
+  const paintPresets = () => {
+    const c = colorsNow();
+    presetRow.querySelectorAll(".swatch").forEach((b) => b.classList.toggle("on", b.dataset.preset === c.preset));
+    advanced.forEach((f) => f());
+  };
+  const saveColors = (patch) => {
+    setSetting("appearance.colors", Object.assign(colorsNow(), patch));
+    paintPresets();
+  };
+  COLOR_PRESETS.forEach(([id, label, from, to]) => {
+    const b = el("button", "swatch");
+    b.dataset.preset = id;
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.style.setProperty("--sw", `linear-gradient(135deg, ${from}, ${to})`);
+    b.addEventListener("click", () => saveColors({ preset: id, from, to }));
+    presetRow.appendChild(b);
+  });
+  co.appendChild(srow("Preset", "Blue to mauve is the default", presetRow));
+  const hexField = (key, label) => {
+    const w = el("span", "sctl hexfield");
+    const chip = el("span", "hexchip");
+    const box = el("input", "txtbox hexbox");
+    box.maxLength = 7;
+    box.spellcheck = false;
+    box.setAttribute("aria-label", label);
+    const paint = () => { const v = colorsNow()[key]; box.value = v.toUpperCase(); chip.style.background = v; box.classList.remove("bad"); };
+    paint();
+    advanced.push(paint);
+    box.addEventListener("change", () => {
+      let v = box.value.trim();
+      if (v && v[0] !== "#") v = "#" + v;
+      if (!HEX.test(v)) { box.classList.add("bad"); return; }
+      saveColors({ [key]: v.toUpperCase(), preset: "custom" });
+    });
+    w.append(chip, box);
+    return w;
+  };
+  co.appendChild(el("div", "sdiv"));
+  co.appendChild(el("div", "ssub", "Advanced"));
+  co.appendChild(srow("Gradient start", "The first colour of every edge and hover", hexField("from", "Gradient start colour")));
+  co.appendChild(srow("Gradient end", "The second colour of every edge and hover", hexField("to", "Gradient end colour")));
+  co.appendChild(srow("Fill", "The dark colour behind docks and fields", hexField("fill", "Fill colour")));
+  const glassSl = mkSlider(20, 100, 5, () => colorsNow().glass, (v) => saveColors({ glass: v }), "%");
+  advanced.push(() => { const i = glassSl.querySelector("input"); const o = glassSl.querySelector(".r-meta"); i.value = colorsNow().glass; o.textContent = colorsNow().glass + "%"; });
+  co.appendChild(srow("Glass strength", "How much the window frosts what sits behind it", glassSl));
+  const reset = el("button", "btn small", "Reset colours");
+  reset.addEventListener("click", () => saveColors(Object.assign({}, COLOR_DEFAULT)));
+  co.appendChild(srow("Reset", "Back to blue to mauve and the default glass", reset));
+  paintPresets();
+
+  /* playbar layout */
+  const pl = sec("Play bar layout", "Where each group sits. Picking a taken spot swaps the two.");
+  const spots = [{ label: "Left", value: "left" }, { label: "Middle", value: "middle" }, { label: "Right", value: "right" }];
+  const barCombos = [];
+  [["np", "Song info", "Artwork, title, heart and stars"], ["controls", "Play controls", "Shuffle, back, play, next and loop"], ["utils", "Volume and extras", "Sleep, speed, volume, queue and mini player"]].forEach(([g, name, why]) => {
+    const c = mkCombo(spots, () => barLayoutNow()[g], (v) => {
+      setBarSlot(g, v);
+      barCombos.forEach(([og, oc]) => { const o = spots.find((x) => x.value === barLayoutNow()[og]); oc.textContent = o ? o.label : ""; });
+    }, 110);
+    barCombos.push([g, c]);
+    pl.appendChild(srow(name, why, c));
+  });
 
   /* motion */
   const mo = sec("Open and close animation", "Every panel, menu and dialog fades and slides when it opens and closes.");
@@ -2172,12 +2367,14 @@ function wireEvents() {
     if (!p) return;
     const w = popupWaiters.get(p.token);
     popupWaiters.delete(p.token);
+    if (p.token === popupTokenNow) popupTokenNow = null;
     if (w && w.onPick) { try { w.onPick(p.id, p.values || {}); } catch (err) { console.error(err); } }
   });
   IPC.on("popup.closed", (p) => {
     if (!p) return;
     const w = popupWaiters.get(p.token);
     popupWaiters.delete(p.token);
+    if (p.token === popupTokenNow) popupTokenNow = null;
     if (w && w.onClose) { try { w.onClose(); } catch (err) { console.error(err); } }
   });
   IPC.on("viz", (p) => { vizBars = p && p.bars ? p.bars : null; if (S.np) requestAnimationFrame(drawViz); });
@@ -2318,6 +2515,15 @@ function wireControls() {
   $("#miniNext").addEventListener("click", () => IPC.call("player.next", {}));
   $("#miniExpand").addEventListener("click", () => { toggleMini(false); if (S.player.track) openNp(); });
   $("#miniMin").addEventListener("click", () => IPC.call("window.minimize", {}));
+  // The app's own title bar (Settings, Title bar): drag, buttons and edge grips.
+  $("#appbarDrag").addEventListener("mousedown", (e) => { if (e.button === 0 && e.detail < 2) IPC.call("window.startDrag", {}); });
+  $("#appbarDrag").addEventListener("dblclick", () => IPC.call("window.maximize", {}));
+  $("#winMin").addEventListener("click", () => IPC.call("window.minimize", {}));
+  $("#winMax").addEventListener("click", () => IPC.call("window.maximize", {}));
+  $("#winClose").addEventListener("click", () => IPC.call("window.close", {}));
+  document.querySelectorAll(".grip").forEach((g) => g.addEventListener("mousedown", (e) => {
+    if (e.button === 0) { e.preventDefault(); IPC.call("window.startResize", { dir: g.dataset.dir }); }
+  }));
   $("#miniClose").addEventListener("click", () => { toggleMini(false); IPC.call("window.close", {}); });
 
   document.addEventListener("keydown", (e) => {
@@ -2327,7 +2533,10 @@ function wireControls() {
       IPC.call("popup.key", { key: e.key });
       return;
     }
-    if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); $("#searchInput").focus(); }
+    if (e.ctrlKey && !e.altKey && (e.key === "=" || e.key === "+" || e.code === "NumpadAdd")) { e.preventDefault(); setZoom(zoomNow() + 0.1); }
+    else if (e.ctrlKey && !e.altKey && (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract")) { e.preventDefault(); setZoom(zoomNow() - 0.1); }
+    else if (e.ctrlKey && !e.altKey && (e.key === "0" || e.code === "Numpad0")) { e.preventDefault(); setZoom(1); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); $("#searchInput").focus(); }
     else if (e.key === "Escape") {
       if (S.mini) toggleMini(false);
       else if (S.np) closeNp();
@@ -2432,7 +2641,7 @@ function bootPopup() {
   const layer = $("#popupLayer");
   const P = {
     token: "", kind: "menu", place: "point", surface: null, shown: false,
-    rows: [], kbd: -1, buf: "", bufT: 0, fallback: 0, subs: [],
+    rows: [], kbd: -1, buf: "", bufT: 0, fallback: 0, items: [], stack: [],
   };
 
   IPC.call("settings.get").then((st) => {
@@ -2452,15 +2661,9 @@ function bootPopup() {
   function post(cmd, args) { IPC.post({ id: 0, cmd, args: args || {} }); }
   function sendSize() {
     if (!P.surface) return;
-    const lr = layer.getBoundingClientRect();
-    let w = P.surface.offsetWidth, h = P.surface.offsetHeight;
-    /* sub-menus hang outside the surface: measure the union */
-    [...layer.children].forEach((c) => {
-      const r = c.getBoundingClientRect();
-      w = Math.max(w, r.right - lr.left);
-      h = Math.max(h, r.bottom - lr.top);
-    });
-    post("popup.size", { w: Math.ceil(w), h: Math.ceil(h) });
+    /* one surface fills the whole window; sub-menus drill down inside it */
+    const r = P.surface.getBoundingClientRect();
+    post("popup.size", { token: P.token, w: Math.ceil(r.width), h: Math.ceil(r.height) });
   }
   /* which way the surface slides, away from the edge it is anchored to */
   function slideDir() {
@@ -2485,9 +2688,23 @@ function bootPopup() {
     return b;
   }
 
+  /* fill a menu surface with one level of rows; a "Back" row leads a sub-level */
+  function fillMenu(s, items, backLabel) {
+    s.innerHTML = "";
+    if (backLabel) {
+      const b = makeRow({ id: "__back", icon: "chevron-left", label: backLabel });
+      b.classList.add("menu-back");
+      s.appendChild(b);
+      s.appendChild(el("div", "menu-sep"));
+    }
+    items.forEach((it) => s.appendChild(makeRow(it)));
+    P.items = items;
+    P.rows = [...s.querySelectorAll(".menu-item:not(.disabled)")];
+    P.kbd = -1;
+  }
   function buildMenuSurface(payload, list) {
     const s = el("div", "menu pop-surface" + (list ? " plist" : ""));
-    (payload.items || []).forEach((it) => s.appendChild(makeRow(it)));
+    fillMenu(s, payload.items || [], "");
     return s;
   }
   function buildPopover(payload) {
@@ -2545,14 +2762,15 @@ function bootPopup() {
       r.dataset.speed = m.speed && m.speed !== "normal" ? m.speed : "";
       r.dataset.still = m.still || "";
     }
-    /* The native window rounds at 8 physical px (DWM small radius). Keep the
-       surface's radius matched to it in CSS px or the corner cuts the ring. */
-    document.documentElement.style.setProperty("--pop-r", (8 / (window.devicePixelRatio || 1)).toFixed(2) + "px");
+    /* The native window rounds at the live corner radius (Rust sends it in CSS
+       px). The surface and its ring follow it, or the corner cuts the ring. */
+    const rad = Number(payload.radius) > 0 ? Number(payload.radius) : 8 / (window.devicePixelRatio || 1);
+    document.documentElement.style.setProperty("--pop-r", rad.toFixed(2) + "px");
     P.token = payload.token || "";
     P.kind = payload.kind || "menu";
     P.place = payload.placement || "point";
     P.shown = false;
-    P.rows = []; P.kbd = -1; P.buf = ""; P.subs = [];
+    P.rows = []; P.kbd = -1; P.buf = ""; P.stack = []; P.items = [];
     clearTimeout(P.hideT); // a replaced pop-up's close timer must not wipe this one
     layer.innerHTML = "";
     let s;
@@ -2562,7 +2780,7 @@ function bootPopup() {
     s.classList.add("pre");
     layer.appendChild(s);
     P.surface = s;
-    P.rows = [...s.querySelectorAll(".menu-item:not(.disabled)")];
+    if (P.kind !== "menu" && P.kind !== "list") P.rows = [];
     requestAnimationFrame(() => {
       sendSize();
       if (P.kind === "dialog") {
@@ -2581,6 +2799,17 @@ function bootPopup() {
     const s = P.surface;
     s.classList.remove("pre");
     if (motionOn()) s.classList.add("anim-in-" + slideDir());
+    /* The window stays fully clear until this frame has painted: tell Rust,
+       two frames on, so the glass and the whole ring appear together. */
+    const tok = P.token;
+    requestAnimationFrame(() => requestAnimationFrame(() => post("popup.painted", { token: tok })));
+  }
+
+  /* Rust force-hid the window (close timer stalled): drop everything now. */
+  function reset() {
+    clearTimeout(P.fallback); clearTimeout(P.hideT);
+    layer.innerHTML = "";
+    P.surface = null; P.shown = false; P.rows = []; P.kbd = -1; P.stack = []; P.items = [];
   }
 
   function hide() {
@@ -2591,7 +2820,7 @@ function bootPopup() {
     const finish = () => {
       // A newer render may have replaced this surface: only clean up our own.
       if (P.surface !== s) return;
-      layer.innerHTML = ""; P.surface = null; P.subs = [];
+      layer.innerHTML = ""; P.surface = null; P.stack = [];
       post("popup.hidden", { token: tok });
     };
     if (!motionOn()) { finish(); return; }
@@ -2602,29 +2831,23 @@ function bootPopup() {
     P.hideT = setTimeout(finish, readDur("--dur-close") + 20);
   }
 
-  /* nested sub-menu: another glass panel beside this one, inside the same window */
-  function closeSubmenus(from) {
-    while (P.subs.length > from) {
-      const sub = P.subs.pop();
-      sub.el.remove();
-      if (sub.owner) sub.owner.classList.remove("open-sub");
-    }
-    sendSize();
-  }
-  function openSubmenu(row) {
-    const depth = P.subs.findIndex((x) => x.owner === row);
-    if (depth >= 0) { closeSubmenus(depth + 1); return; }
-    closeSubmenus(P.subs.length ? 1 : 0);
-    const sub = el("div", "menu submenu pop-surface");
-    (row._kids || []).forEach((it) => sub.appendChild(makeRow(it)));
-    layer.appendChild(sub);
-    const lr = layer.getBoundingClientRect();
-    const r = row.getBoundingClientRect();
-    sub.style.left = Math.max(0, r.right - lr.left - 6) + "px";
-    sub.style.top = Math.max(0, r.top - lr.top - 4) + "px";
-    row.classList.add("open-sub");
-    P.subs.push({ el: sub, owner: row });
+  /* sub-menus drill down: the same surface swaps to the child rows with a
+     Back row on top. No second panel, so there is one glass, one ring. */
+  function openSubmenu(row, viaKey) {
+    if (!row || !row._kids || !P.surface) return;
+    const label = (row.querySelector("span") || row).textContent.trim();
+    P.stack.push({ items: P.items, label: P.stack.length ? P.surface.querySelector(".menu-back span")?.textContent || "" : "" });
+    fillMenu(P.surface, row._kids, label || "Back");
+    if (viaKey) setKbd(1); // first real row (0 is Back)
     requestAnimationFrame(sendSize);
+  }
+  function goBack(viaKey) {
+    if (!P.stack.length || !P.surface) return false;
+    const prev = P.stack.pop();
+    fillMenu(P.surface, prev.items, P.stack.length ? prev.label || "Back" : "");
+    if (viaKey) setKbd(0);
+    requestAnimationFrame(sendSize);
+    return true;
   }
 
   function setKbd(i) {
@@ -2636,7 +2859,8 @@ function bootPopup() {
   }
   function activate(row) {
     if (!row || row.classList.contains("disabled")) return;
-    if (row._kids) { openSubmenu(row); return; }
+    if (row.dataset.id === "__back") { goBack(true); return; }
+    if (row._kids) { openSubmenu(row, true); return; }
     pick(row.dataset.id);
   }
   function typeFind(ch) {
@@ -2659,7 +2883,12 @@ function bootPopup() {
   });
   layer.addEventListener("click", (e) => {
     const row = e.target.closest(".menu-item");
-    if (row) { activate(row); return; }
+    if (row) {
+      if (row.dataset.id === "__back") goBack(false);
+      else if (row._kids) openSubmenu(row, false);
+      else activate(row);
+      return;
+    }
     const opt = e.target.closest(".col-opt");
     if (opt) {
       opt.classList.toggle("on");
@@ -2673,7 +2902,11 @@ function bootPopup() {
 
   function handleKey(e) {
     if (!P.surface) return;
-    if (e.key === "Escape") { e.preventDefault(); post("popup.close", { token: P.token }); return; }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (!goBack(true)) post("popup.close", { token: P.token });
+      return;
+    }
     if (P.kind === "dialog" || P.kind === "popover") {
       if (e.key === "Enter" && e.target.tagName !== "BUTTON") {
         const p = P.surface.querySelector(".dlg-actions .btn.primary");
@@ -2684,14 +2917,14 @@ function bootPopup() {
     if (e.key === "ArrowDown") { e.preventDefault(); setKbd(P.kbd + 1); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setKbd(P.kbd - 1); }
     else if (e.key === "Enter") { e.preventDefault(); activate(P.rows[P.kbd]); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); const r = P.rows[P.kbd]; if (r && r._kids) openSubmenu(r); }
-    else if (e.key === "ArrowLeft") { e.preventDefault(); if (P.subs.length) closeSubmenus(P.subs.length - 1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); const r = P.rows[P.kbd]; if (r && r._kids) openSubmenu(r, true); }
+    else if (e.key === "ArrowLeft" || e.key === "Backspace") { e.preventDefault(); goBack(true); }
     else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) typeFind(e.key);
   }
   document.addEventListener("keydown", handleKey);
 
   window.__smpPopup = {
-    render, shown, hide,
+    render, shown, hide, reset,
     key(p) {
       handleKey({ key: p.key, ctrlKey: false, altKey: false, metaKey: false, target: { tagName: "" }, preventDefault() {} });
     },

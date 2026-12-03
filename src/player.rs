@@ -299,7 +299,8 @@ impl Player {
         self.bump();
         let playing = {
             let mut st = self.state.lock().unwrap();
-            if st.track_id.is_none() {
+            // A streamed song has no library id but is still loaded: pause it.
+            if st.track.is_none() {
                 drop(st);
                 // Nothing loaded: start the remembered queue if there is one.
                 let (q, i) = {
@@ -359,12 +360,13 @@ impl Player {
         let mut st = self.state.lock().unwrap();
         if st.position > 3.0 {
             st.position = 0.0;
-            let id = st.track_id;
+            let path = match st.track_id {
+                Some(id) => self.track_path(id),
+                None => st.track.as_ref().and_then(|t| t["path"].as_str().map(|p| p.to_string())),
+            };
             drop(st);
-            if let Some(id) = id {
-                if let Some(p) = self.track_path(id) {
-                    self.engine.play(Path::new(&p), 0.0);
-                }
+            if let Some(p) = path {
+                self.engine.play(Path::new(&p), 0.0);
             }
             self.push_state();
             return Ok(json!({ "ok": true }));
@@ -389,9 +391,9 @@ impl Player {
         let mut st = self.state.lock().unwrap();
         let s = seconds.clamp(0.0, if st.duration > 0.0 { st.duration } else { seconds.max(0.0) });
         st.position = s;
-        let id = st.track_id;
+        let loaded = st.track.is_some();
         drop(st);
-        if id.is_some() {
+        if loaded {
             self.engine.seek(s);
         }
         Ok(json!({ "ok": true }))

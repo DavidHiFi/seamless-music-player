@@ -15,8 +15,9 @@ use std::ffi::c_void;
 use windows::core::{w, PCSTR};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -36,32 +37,146 @@ struct WinCompAttrData {
     size: usize,
 }
 
-/// Mocha base tint, 85% (the desktop and Steam menus' value). AABBGGRR.
-pub const TINT: u32 = 0xD82E1E1E;
+/// Mocha base tint at 60%, AABBGGRR. Etcher's pop-ups measured frosted at
+/// this value with the glass check; 85% read as barely frosted there.
+pub const TINT: u32 = 0x992E1E1E;
 
-/// Real acrylic through the accent policy (ACCENT_ENABLE_ACRYLICBLURBEHIND),
-/// rounded corners and a dark frame. Never the system backdrop attribute: a
-/// window that is never active gets plain grey from it.
-pub fn apply_acrylic(hwnd: isize, tint: u32) {
-    let h = HWND(hwnd as *mut c_void);
+fn dwm_set<T>(h: HWND, attr: DWMWINDOWATTRIBUTE, v: &T) {
     unsafe {
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as *const c_void, 4);
-        let round: i32 = DWMWCP_ROUND.0;
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const i32 as *const c_void, 4);
-        // Hide Windows 11's own 1px system border so only our single CSS edge shows.
-        let no_border: u32 = 0xFFFF_FFFE;
-        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &no_border as *const u32 as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(h, attr, v as *const T as *const c_void, std::mem::size_of::<T>() as u32);
+    }
+}
+
+fn accent(h: HWND, state: u32, flags: u32, tint: u32) {
+    unsafe {
         let Ok(lib) = LoadLibraryW(w!("user32.dll")) else { return };
         let Some(f) = GetProcAddress(lib, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr())) else { return };
         let set: extern "system" fn(HWND, *mut WinCompAttrData) -> i32 = std::mem::transmute(f);
-        let mut policy = AccentPolicy { state: 4, flags: 2, gradient: tint, anim: 0 };
+        let mut policy = AccentPolicy { state, flags, gradient: tint, anim: 0 };
         let mut data = WinCompAttrData {
             attr: 19, // WCA_ACCENT_POLICY
             data: &mut policy as *mut AccentPolicy as *mut c_void,
             size: std::mem::size_of::<AccentPolicy>(),
         };
         set(h, &mut data);
+    }
+}
+
+/// The house glass sheet (rice skill): no system backdrop, dark mode, round
+/// corners, no system border, no DWM open and close animation, accent off and
+/// then on so a long-lived window gets its blur back (defect 94). Run on every
+/// show, not only at creation.
+pub fn glass(hwnd: isize, tint: u32) {
+    use windows::Win32::Graphics::Dwm::{DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND};
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+    let h = HWND(hwnd as *mut c_void);
+    dwm_set(h, DWMWA_SYSTEMBACKDROP_TYPE, &1i32);
+    dwm_set(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &1i32);
+    dwm_set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND.0);
+    dwm_set(h, DWMWA_TRANSITIONS_FORCEDISABLED, &1i32);
+    dwm_set(h, DWMWA_BORDER_COLOR, &0xFFFF_FFFEu32);
+    no_caption(hwnd);
+    accent(h, 0, 0, 0);
+    unsafe {
+        let rgn = CreateRectRgn(0, 0, -1, -1);
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: true.into(),
+            hRgnBlur: rgn,
+            fTransitionOnMaximized: false.into(),
+        };
+        let _ = DwmEnableBlurBehindWindow(h, &bb);
+        let _ = DeleteObject(rgn);
+    }
+    accent(h, 4, 2, tint);
+}
+
+/// The main window's glass: the same sheet with the frame pulled into the
+/// page, so the page sits on the blur, and the tint set by the "glass
+/// strength" colour setting (0 to 100).
+pub fn main_glass(hwnd: isize, strength: u32) {
+    use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DWMWA_CAPTION_COLOR};
+    use windows::Win32::UI::Controls::MARGINS;
+    let h = HWND(hwnd as *mut c_void);
+    dwm_set(h, DWMWA_SYSTEMBACKDROP_TYPE, &1i32);
+    dwm_set(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &1i32);
+    dwm_set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND.0);
+    unsafe {
+        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(h, &m);
+    }
+    // Mocha base as the caption colour (0x00BBGGRR), so no light strip shows.
+    dwm_set(h, DWMWA_CAPTION_COLOR, &0x002E_1E1Eu32);
+    accent(h, 0, 0, 0);
+    let a = (strength.clamp(20, 100) * 255 / 100) as u32;
+    accent(h, 4, 2, (a << 24) | 0x002E_1E1E);
+}
+
+/// Window alpha through the layered style: Some(a) fades, None drops the
+/// layered style again so the window draws normally.
+pub fn set_alpha(hwnd: isize, a: Option<u8>) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+    };
+    let h = HWND(hwnd as *mut c_void);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let want = if a.is_some() { ex | WS_EX_LAYERED.0 as isize } else { ex & !(WS_EX_LAYERED.0 as isize) };
+        if want != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+        }
+        if let Some(a) = a {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), a, LWA_ALPHA);
+        }
+    }
+}
+
+/// The window corner radius the desktop draws, in CSS pixels at 100%: the
+/// custom-corner-radius mod's setting while it is on, else Windows' own 8.
+pub fn corner_radius() -> u32 {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+    let read = |path: PCWSTR, name: PCWSTR| -> Option<u32> {
+        let mut v = 0u32;
+        let mut n = 4u32;
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, path, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut n))
+        };
+        r.is_ok().then_some(v)
+    };
+    match read(w!("SOFTWARE\\Windhawk\\Engine\\Mods\\custom-corner-radius"), w!("Disabled")) {
+        Some(0) => read(w!("SOFTWARE\\Windhawk\\Engine\\Mods\\custom-corner-radius\\Settings"), w!("radius"))
+            .filter(|r| *r > 0 && *r <= 40)
+            .unwrap_or(8),
+        _ => 8,
+    }
+}
+
+/// Windows still paints its old light caption across a frameless window when
+/// it gains or loses focus (dialogs take focus). Answer those messages
+/// without letting Windows paint anything (Etcher, 2026-11-24).
+pub fn no_caption(hwnd: isize) {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut c_void), Some(no_caption_proc), 0xE7C4, 0);
+    }
+}
+
+unsafe extern "system" fn no_caption_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+    _id: usize,
+    _data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LPARAM, LRESULT};
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    match msg {
+        0x0086 => DefSubclassProc(hwnd, msg, wp, LPARAM(-1)), // WM_NCACTIVATE: no caption repaint
+        0x0085 | 0x00AE | 0x00AF => LRESULT(0),               // WM_NCPAINT, NCUAHDRAWCAPTION, NCUAHDRAWFRAME
+        _ => DefSubclassProc(hwnd, msg, wp, lp),
     }
 }
 
@@ -91,9 +206,14 @@ pub fn strip_frame(hwnd: isize) {
     let h = HWND(hwnd as *mut c_void);
     let drop = (WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0) as isize;
     unsafe {
-        let st = GetWindowLongPtrW(h, GWL_STYLE);
-        if st & drop != 0 {
-            SetWindowLongPtrW(h, GWL_STYLE, st & !drop);
+        // Styles are a 32-bit value: work in u32 so WS_POPUP's top bit is safe.
+        let st = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let drop = drop as u32;
+        // WS_POPUP too, or Seamless Borders draws a second ring round the
+        // pop-up (rice defect 73).
+        let popup = windows::Win32::UI::WindowsAndMessaging::WS_POPUP.0;
+        if st & drop != 0 || st & popup == 0 {
+            SetWindowLongPtrW(h, GWL_STYLE, ((st & !drop) | popup) as i32 as isize);
             let _ = SetWindowPos(h, None, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
@@ -187,6 +307,13 @@ pub struct Pending {
     pub anchor: (i32, i32, i32, i32),
     pub placement: String,
     pub open: bool,
+    /// The window is on screen (possibly still at alpha 0).
+    pub visible: bool,
+    /// Shown at alpha 0 until the page says it painted, or this deadline.
+    pub reveal_at: Option<std::time::Instant>,
+    /// The page was asked to close: hide the window by this time even if
+    /// its close animation never reports back (the ghost menu fix).
+    pub hide_by: Option<std::time::Instant>,
 }
 
 /// Turn the page's anchor (CSS pixels, relative to the main page) into

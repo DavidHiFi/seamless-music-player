@@ -28,7 +28,6 @@ use scrobble::Scrobbler;
 use serde_json::{json, Value};
 use settings::{app_dir, SettingsFile};
 use smtc::Smtc;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -39,12 +38,7 @@ use tao::window::{Icon, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::{w, PCSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWM_SYSTEMBACKDROP_TYPE, DWMWCP_ROUND,
-};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
@@ -53,7 +47,6 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE,
 };
-use windows::Win32::UI::Controls::MARGINS;
 use wry::http::{Request, Response};
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
@@ -677,49 +670,34 @@ fn set_menu_mode(dark: bool) {
     }
 }
 
-/// The glass: dark Mocha caption, rounded corners, acrylic backdrop. When
-/// acrylic is not available the caption and the page background stay opaque
-/// Mocha base, which is the fallback.
-fn apply_glass(window: &Window) {
-    let hwnd = HWND(window.hwnd() as *mut c_void);
-    let bg: u32 = 0x1e1e2e;
-    unsafe {
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const i32 as *const c_void,
-            4,
-        );
-        let round: i32 = DWMWCP_ROUND.0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &round as *const i32 as *const c_void,
-            4,
-        );
-        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
-        let acrylic = DWM_SYSTEMBACKDROP_TYPE(3); // DWMSBT_TRANSIENTWINDOW
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &acrylic as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-            4,
-        );
-        // COLORREF is 0x00BBGGRR; a dark caption so no system-painted strip
-        // can ever show light over the page.
-        let caption: u32 = ((bg & 0xff) << 16) | (bg & 0xff00) | ((bg >> 16) & 0xff);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            &caption as *const u32 as *const c_void,
-            4,
-        );
-    }
+type Proxy = tao::event_loop::EventLoopProxy<UserEvent>;
+
+/// How long a pop-up's close animation may take before Rust hides the
+/// window itself: the longest close (240 ms at "slow") plus slack.
+const POPUP_HIDE_GRACE: Duration = Duration::from_millis(420);
+
+/// What the window itself shows from the Appearance settings: page zoom,
+/// glass strength (0 to 100) and whether the native Windows title bar is on.
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    zoom: f64,
+    glass: u32,
+    native_bar: bool,
 }
 
-type Proxy = tao::event_loop::EventLoopProxy<UserEvent>;
+fn window_look(settings: &SettingsFile) -> Look {
+    let s = settings.settings.lock().unwrap();
+    let ap = s.extra.get("appearance");
+    let get = |k: &str| ap.and_then(|a| a.get(k));
+    let zoom = get("zoom").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.5, 2.0);
+    let glass = get("colors")
+        .and_then(|c| c.get("glass"))
+        .and_then(Value::as_f64)
+        .unwrap_or(60.0)
+        .clamp(20.0, 100.0) as u32;
+    let native_bar = get("titleBar").and_then(Value::as_str).unwrap_or("native") != "app";
+    Look { zoom, glass, native_bar }
+}
 
 fn window_motion(settings: &SettingsFile) -> Option<f32> {
     winanim::window_scale(settings.settings.lock().unwrap().extra.get("motion"))
@@ -743,6 +721,8 @@ fn show(window: &Window, webview: &WebView, settings: &SettingsFile, proxy: &Pro
             let _ = webview.evaluate_script("document.documentElement.classList.remove('win-moving')");
         }
     }
+    // The house glass sheet again on every show (rice defect 94).
+    popup::main_glass(hwnd, window_look(settings).glass);
     window.set_visible(true);
     window.set_focus();
     let _ = webview.evaluate_script("window.__smpHidden&&window.__smpHidden(false)");
@@ -913,6 +893,7 @@ fn main() {
         online: Arc::new(Online::new(Arc::clone(&events), Arc::clone(&settings))),
         watcher,
     });
+    app.online.start_covers();
 
     // The one-time Dopamine import, when this library is still empty (step 3).
     {
@@ -962,8 +943,9 @@ fn main() {
                 .with_maximized(r.maximized);
         }
     }
-    let window = wb.build(&event_loop).expect("window");
-    apply_glass(&window);
+    let mut look = window_look(&settings);
+    let window = wb.with_decorations(look.native_bar).build(&event_loop).expect("window");
+    popup::main_glass(window.hwnd(), look.glass);
 
     let data_dir = app_dir().join("WebView2");
     let mut ctx = wry::WebContext::new(Some(data_dir));
@@ -1007,7 +989,7 @@ fn main() {
         .with_undecorated_shadow(false)
         .build(&event_loop)
         .expect("popup window");
-    popup::apply_acrylic(popup_window.hwnd(), popup::TINT);
+    popup::glass(popup_window.hwnd(), popup::TINT);
     // Menus must never activate: taking focus flips Win32 focus into the
     // WebView2 child, which fires Focused(false) on this window and closed
     // every menu the instant it opened (owner bug, 2026-11-25).
@@ -1048,7 +1030,7 @@ fn main() {
         .build(&event_loop)
         .expect("toast window");
     popup::make_no_activate(toast_window.hwnd());
-    popup::apply_acrylic(toast_window.hwnd(), popup::TINT);
+    popup::glass(toast_window.hwnd(), popup::TINT);
     popup::strip_frame(toast_window.hwnd());
     let toast_ipc = event_loop.create_proxy();
     let toast_view = WebViewBuilder::new_with_web_context(&mut ctx)
@@ -1066,6 +1048,10 @@ fn main() {
         .with_navigation_handler(move |url| app_nav_ok(&url))
         .build(&toast_window)
         .expect("toast webview");
+
+    for v in [&webview, &popup_view, &toast_view] {
+        let _ = v.zoom(look.zoom);
+    }
 
     let mut tray: Option<TrayIcon> = None;
     let item_show = MenuItem::with_id("show", "Show", true, None);
@@ -1093,8 +1079,32 @@ fn main() {
 
     let anim_proxy = event_loop.create_proxy();
     event_loop.run(move |event, _, cf| {
-        *cf = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1000));
+        let now = Instant::now();
+        let mut wake = now + Duration::from_millis(1000);
+        for t in [pending.reveal_at, pending.hide_by].into_iter().flatten() {
+            wake = wake.min(t.max(now));
+        }
+        *cf = ControlFlow::WaitUntil(wake);
         let _keep = &ctx;
+        // The pop-up page never said it painted: show it anyway.
+        if pending.reveal_at.is_some_and(|t| now >= t) {
+            pending.reveal_at = None;
+            popup::set_alpha(popup_window.hwnd(), None);
+        }
+        // The page never finished its close: hide the window now, reset the
+        // page and tell the main page, so no invisible menu stays behind.
+        if pending.hide_by.is_some_and(|t| now >= t) {
+            pending.hide_by = None;
+            pending.reveal_at = None;
+            pending.visible = false;
+            popup::hide_window(popup_window.hwnd());
+            popup::set_alpha(popup_window.hwnd(), None);
+            let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.reset()");
+            if pending.open {
+                pending.open = false;
+                events.emit("popup.closed", json!({ "token": pending.token }));
+            }
+        }
         // Bars are only worked out while someone can see them.
         let seen = window.is_visible() && !window.is_minimized();
         player.viz_visible.store(seen, std::sync::atomic::Ordering::Relaxed);
@@ -1204,26 +1214,59 @@ fn main() {
                         let _ = window.drag_window();
                         reply(&events, id, true, json!({ "ok": true }));
                     }
+                    // The app's own title bar: resize from the page's edge strips.
+                    "window.startResize" => {
+                        use tao::window::ResizeDirection as R;
+                        let dir = match v["args"]["dir"].as_str().unwrap_or("") {
+                            "n" => Some(R::North),
+                            "s" => Some(R::South),
+                            "e" => Some(R::East),
+                            "w" => Some(R::West),
+                            "ne" => Some(R::NorthEast),
+                            "nw" => Some(R::NorthWest),
+                            "se" => Some(R::SouthEast),
+                            "sw" => Some(R::SouthWest),
+                            _ => None,
+                        };
+                        if let Some(d) = dir {
+                            let _ = window.drag_resize_window(d);
+                        }
+                        reply(&events, id, true, json!({ "ok": true }));
+                    }
                     "popup.open" => {
                         let args = &v["args"];
                         let origin = window.inner_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
                         if pending.open {
                             events.emit("popup.closed", json!({ "token": pending.token }));
                         }
+                        let was_visible = pending.visible;
                         pending = popup::Pending {
                             token: args["token"].as_str().unwrap_or("").to_string(),
-                            anchor: popup::anchor_to_screen(args, origin, window.scale_factor()),
+                            anchor: popup::anchor_to_screen(args, origin, window.scale_factor() * look.zoom),
                             placement: args["placement"].as_str().unwrap_or("below").to_string(),
                             open: true,
+                            visible: was_visible,
+                            ..Default::default()
                         };
                         popup_kind = args["kind"].as_str().unwrap_or("menu").to_string();
+                        // A menu replacing an open one starts from hidden, so the
+                        // old surface never shows at the new size.
+                        if was_visible {
+                            popup::hide_window(popup_window.hwnd());
+                            pending.visible = false;
+                        }
+                        let mut payload = args.clone();
+                        // The desktop's corner radius in the pop-up page's own CSS
+                        // pixels, so the drawn edge sits on the window's rounding.
+                        payload["radius"] = json!(popup::corner_radius() as f64 / look.zoom);
                         let _ = popup_view.evaluate_script(&format!(
-                            "window.__smpPopup&&window.__smpPopup.render({args})"
+                            "window.__smpPopup&&window.__smpPopup.render({payload})"
                         ));
                         reply(&events, id, true, json!({ "ok": true }));
                     }
                     "popup.close" => {
                         let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                        pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
                         reply(&events, id, true, json!({ "ok": true }));
                     }
                     "popup.key" => {
@@ -1245,11 +1288,31 @@ fn main() {
                         }
                         reply(&events, id, true, json!({ "ok": true }));
                     }
-                    _ => match dispatch(&app, id, &cmd, &v["args"]) {
-                        Some(Ok(data)) => reply(&events, id, true, data),
-                        Some(Err(e)) => reply(&events, id, false, Value::from(e)),
-                        None => {} // a worker thread replies when done
-                    },
+                    _ => {
+                        match dispatch(&app, id, &cmd, &v["args"]) {
+                            Some(Ok(data)) => reply(&events, id, true, data),
+                            Some(Err(e)) => reply(&events, id, false, Value::from(e)),
+                            None => {} // a worker thread replies when done
+                        }
+                        // Zoom, glass strength and the title bar act on the windows.
+                        if cmd == "settings.set" {
+                            let next = window_look(&settings);
+                            if next != look {
+                                if next.zoom != look.zoom {
+                                    for v in [&webview, &popup_view, &toast_view] {
+                                        let _ = v.zoom(next.zoom);
+                                    }
+                                }
+                                if next.native_bar != look.native_bar {
+                                    window.set_decorations(next.native_bar);
+                                }
+                                if next.glass != look.glass || next.native_bar != look.native_bar {
+                                    popup::main_glass(window.hwnd(), next.glass);
+                                }
+                                look = next;
+                            }
+                        }
+                    }
                 }
             }
             Event::UserEvent(UserEvent::PopupIpc(msg)) => {
@@ -1258,8 +1321,8 @@ fn main() {
                 let token = pending.token.clone();
                 match v["cmd"].as_str().unwrap_or("") {
                     // The page measured its surface: size, place, show.
-                    "popup.size" if pending.open => {
-                        let scale = popup_window.scale_factor();
+                    "popup.size" if pending.open && pending.hide_by.is_none() => {
+                        let scale = popup_window.scale_factor() * look.zoom;
                         let w = (args["w"].as_f64().unwrap_or(240.0) * scale).ceil() as i32;
                         let h = (args["h"].as_f64().unwrap_or(120.0) * scale).ceil() as i32;
                         let gap = (4.0 * scale).round() as i32;
@@ -1270,22 +1333,41 @@ fn main() {
                             position: wry::dpi::PhysicalPosition::new(0, 0).into(),
                             size: wry::dpi::PhysicalSize::new(w as u32, h as u32).into(),
                         });
-                        if popup_kind == "dialog" {
-                            popup::show_at_active(popup_window.hwnd(), x, y, w, h);
-                            let _ = popup_view.focus();
-                        } else {
+                        if pending.visible {
+                            // A drill-down sub-menu changed the size: just refit.
                             popup::show_at_no_activate(popup_window.hwnd(), x, y, w, h);
+                        } else {
+                            // Shown at alpha 0 until the page has painted at this
+                            // size, so the edge never shows half drawn.
+                            popup::glass(popup_window.hwnd(), popup::TINT);
+                            popup::set_alpha(popup_window.hwnd(), Some(0));
+                            if popup_kind == "dialog" {
+                                popup::show_at_active(popup_window.hwnd(), x, y, w, h);
+                                let _ = popup_view.focus();
+                            } else {
+                                popup::show_at_no_activate(popup_window.hwnd(), x, y, w, h);
+                            }
+                            pending.visible = true;
+                            pending.reveal_at = Some(Instant::now() + Duration::from_millis(150));
+                            let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.shown()");
                         }
-                        let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.shown()");
+                    }
+                    "popup.painted" => {
+                        if args["token"].as_str() == Some(pending.token.as_str()) && pending.reveal_at.is_some() {
+                            pending.reveal_at = None;
+                            popup::set_alpha(popup_window.hwnd(), None);
+                        }
                     }
                     "popup.pick" => {
                         let mut out = args.clone();
                         out["token"] = Value::from(token);
                         events.emit("popup.picked", out);
                         let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                        pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
                     }
                     "popup.close" => {
                         let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                        pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
                     }
                     // The close animation finished.
                     "popup.hidden" => {
@@ -1294,6 +1376,10 @@ fn main() {
                         let tok = args["token"].as_str().unwrap_or("");
                         if !pending.open || tok == pending.token {
                             popup::hide_window(popup_window.hwnd());
+                            popup::set_alpha(popup_window.hwnd(), None);
+                            pending.visible = false;
+                            pending.hide_by = None;
+                            pending.reveal_at = None;
                             if pending.open {
                                 pending.open = false;
                                 events.emit("popup.closed", json!({ "token": token }));
@@ -1324,7 +1410,7 @@ fn main() {
                 match v["cmd"].as_str().unwrap_or("") {
                     // The toast page measured itself: sit centred above the playback bar.
                     "toast.size" => {
-                        let scale = window.scale_factor();
+                        let scale = window.scale_factor() * look.zoom;
                         let w = (args["w"].as_f64().unwrap_or(260.0) * scale).ceil() as i32;
                         let h = (args["h"].as_f64().unwrap_or(60.0) * scale).ceil() as i32;
                         let o = window.inner_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
@@ -1335,6 +1421,9 @@ fn main() {
                             position: wry::dpi::PhysicalPosition::new(0, 0).into(),
                             size: wry::dpi::PhysicalSize::new(w as u32, h as u32).into(),
                         });
+                        if !toast_window.is_visible() {
+                            popup::glass(toast_window.hwnd(), popup::TINT);
+                        }
                         popup::show_at_no_activate(toast_window.hwnd(), x, y, w, h);
                         let _ = toast_view.evaluate_script("window.__smpToast&&window.__smpToast.shown()");
                     }
@@ -1351,6 +1440,7 @@ fn main() {
                 // Clicking into another app closes menus; dialogs stay.
                 if pending.open && popup_kind != "dialog" {
                     let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                    pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
                 }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. }
@@ -1359,6 +1449,7 @@ fn main() {
                 // Menus and lists close when they lose focus; dialogs stay.
                 if pending.open && popup_kind != "dialog" {
                     let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                    pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
                 }
             }
             Event::WindowEvent { window_id, .. } if window_id == popup_window.id() => {}
@@ -1372,6 +1463,7 @@ fn main() {
                 let _ = toast_view.evaluate_script("window.__smpToast&&window.__smpToast.clear()");
                 if pending.open && popup_kind != "dialog" {
                     let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
+                    pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
                 }
             }
             Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {

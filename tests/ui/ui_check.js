@@ -135,6 +135,76 @@ async page => {
   });
   check("no edge thicker than 2px", thick.length === 0);
   if (thick.length) results["thick edges"] = thick.join(", ");
+  check("count tiles have an edge and no flat fill", await page.evaluate(() => {
+    const t = [...document.querySelectorAll(".stats .stat")];
+    return t.length === 4 && t.every((n) => n.classList.contains("eframe") && getComputedStyle(n).backgroundColor === "rgba(0, 0, 0, 0)");
+  }));
+  check("gap under the heading matches the tile gap", await page.evaluate(() => {
+    const h = document.querySelector(".page-head"), s = document.querySelector(".stats");
+    return !!h && !!s && s.getBoundingClientRect().top - h.getBoundingClientRect().bottom <= 12;
+  }));
+  check("count tiles open their page", await page.evaluate(async () => {
+    document.querySelectorAll(".stats .stat")[1].click();
+    await new Promise((r) => setTimeout(r, 300));
+    const ok = S.page === "artists";
+    nav("home");
+    await new Promise((r) => setTimeout(r, 300));
+    return ok;
+  }));
+  check("tab lines touch the dock top and bottom", await page.evaluate(() => {
+    const dock = document.querySelector("#tabs").getBoundingClientRect();
+    const t = document.querySelectorAll("#tabs .tab")[1];
+    const cs = getComputedStyle(t, "::before");
+    const tr = t.getBoundingClientRect();
+    return cs.content !== "none" && Math.abs(tr.top - dock.top) <= 2.01 && Math.abs(dock.bottom - tr.bottom) <= 2.01
+      && parseFloat(cs.top) === 0 && parseFloat(cs.bottom) === 0;
+  }));
+  check("every tab fits at 1280 wide", await page.evaluate(() => {
+    const d = document.querySelector("#tabs"); return d.scrollWidth <= d.clientWidth + 1;
+  }));
+  check("play bar stars are bigger", await page.evaluate(() => {
+    const s = document.querySelector("#rating .star"); return !!s && s.getBoundingClientRect().width >= 13.5;
+  }));
+  check("play bar buttons are a quarter bigger", await page.evaluate(() => {
+    const b = document.querySelector("#nextBtn").getBoundingClientRect();
+    const love = document.querySelector("#loveBtn").getBoundingClientRect();
+    return b.width >= 37 && love.width >= 33;
+  }));
+  const zoomSets = async (key) => {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(60);
+    return page.evaluate(() => { const z = window.__POSTED.filter((m) => m.cmd === "settings.set" && m.args.key === "appearance.zoom").pop(); return z ? z.args.value : null; });
+  };
+  const zin = await zoomSets("Control+Equal");
+  const zout = await zoomSets("Control+Minus");
+  const zreset = await zoomSets("Control+Digit0");
+  check("Ctrl plus, minus and 0 zoom", zin === 1.1 && zout === 1 && zreset === 1);
+  check("picking a taken bar spot swaps the groups", await page.evaluate(() => {
+    setBarSlot("utils", "left");
+    const l = barLayoutNow();
+    const np = document.querySelector("#playbar .np"), ut = document.querySelector("#playbar .utils");
+    const ok = l.utils === "left" && l.np === "right" && ut.getBoundingClientRect().left < np.getBoundingClientRect().left
+      && Math.abs(ut.getBoundingClientRect().top - np.getBoundingClientRect().top) < 30;
+    setBarSlot("utils", "right");
+    return ok && barLayoutNow().np === "left";
+  }));
+  check("colour presets change the accent", await page.evaluate(() => {
+    setSetting("appearance.colors", Object.assign(colorsNow(), { preset: "peach", from: "#FAB387", to: "#F38BA8" }));
+    const a = getComputedStyle(document.documentElement).getPropertyValue("--blue").trim().toUpperCase();
+    const stop = document.querySelector("#wave-grad stop").getAttribute("stop-color").toUpperCase();
+    setSetting("appearance.colors", Object.assign({}, COLOR_DEFAULT));
+    return a === "#FAB387" && stop === "#FAB387" && getComputedStyle(document.documentElement).getPropertyValue("--blue").trim().toUpperCase() === "#89B4FA";
+  }));
+  check("own title bar shows only when picked", await page.evaluate(() => {
+    const vis = () => getComputedStyle(document.querySelector("#appbar")).display !== "none";
+    const before = vis();
+    setSetting("appearance.titleBar", "app");
+    const on = vis();
+    document.querySelector("#winMax").click();
+    const posted = window.__POSTED.some((m) => m.cmd === "window.maximize");
+    setSetting("appearance.titleBar", "native");
+    return !before && on && posted && !vis();
+  }));
 
   // Songs page
   await page.evaluate(() => nav("songs"));
@@ -286,6 +356,92 @@ async page => {
   check("dialog values reach the action", await page.evaluate(() =>
     window.__POSTED.some((m) => m.cmd === "playlists.create" && m.args.name === "Test list")));
 
+  // Corner sweep: on every page, nothing with its own fill or edge sits in a rounded
+  // corner with a smaller (or no) curve while the rounded parent does not clip it.
+await page.evaluate(() => { window.__cornerProbe = (root) => {
+    const out = [];
+    const painted = (cs) =>
+      (cs.backgroundColor && !/rgba\(0, 0, 0, 0\)|transparent/.test(cs.backgroundColor)) ||
+      cs.backgroundImage !== "none" || parseFloat(cs.borderTopWidth) > 0 ||
+      /inset/.test(cs.boxShadow);
+    const name = (n) => n.tagName.toLowerCase() + (n.id ? "#" + n.id : "") +
+      (n.className && typeof n.className === "string" ? "." + n.className.trim().split(/\s+/).join(".") : "");
+    const corners = [["Top", "Left"], ["Top", "Right"], ["Bottom", "Left"], ["Bottom", "Right"]];
+    for (const e of root.querySelectorAll("*")) {
+      const ecs = getComputedStyle(e);
+      if (ecs.display === "none" || ecs.visibility === "hidden") continue;
+      if (ecs.overflow !== "visible" && ecs.overflowX !== "visible") continue;
+      const er = e.getBoundingClientRect();
+      if (er.width < 8 || er.height < 8) continue;
+      for (const [v, h] of corners) {
+        const R = parseFloat(ecs["border" + v + h + "Radius"]);
+        if (!(R > 3)) continue;
+        const cx = h === "Left" ? er.left : er.right, cy = v === "Top" ? er.top : er.bottom;
+        for (const d of e.querySelectorAll("*")) {
+          const dcs = getComputedStyle(d);
+          if (dcs.display === "none" || dcs.visibility === "hidden" || dcs.opacity === "0" || !painted(dcs)) continue;
+          if (dcs.position === "fixed") continue;
+          const dr = d.getBoundingClientRect();
+          if (dr.width < 4 || dr.height < 4) continue;
+          const dx = h === "Left" ? dr.left - cx : cx - dr.right;
+          const dy = v === "Top" ? dr.top - cy : cy - dr.bottom;
+          if (dx < -0.5 || dy < -0.5 || dx > R / 2 || dy > R / 2) continue;
+          const r = parseFloat(dcs["border" + v + h + "Radius"]) || 0;
+          const need = R - Math.max(dx, dy) - 1.5;
+          if (r < need) out.push(name(e) + " " + v + h + " R" + R + " > " + name(d) + " r" + r);
+        }
+      }
+    }
+    return out;
+}; });
+  check("corner sweep catches a planted square corner", await page.evaluate(() => {
+    const box = document.createElement("div");
+    box.style.cssText = "position:absolute;left:0;top:0;width:80px;height:40px;border-radius:12px";
+    const kid = document.createElement("div");
+    kid.style.cssText = "width:20px;height:20px;background:#45475A";
+    box.appendChild(kid); document.querySelector("#app").appendChild(box);
+    const n = window.__cornerProbe(document.querySelector("#app")).length;
+    box.remove(); return n > 0;
+  }));
+  // Narrow windows: no tab cut off, no two play bar groups touching, play button kept.
+  const narrow = {};
+  for (const w of [1100, 944, 760]) {
+    await page.setViewportSize({ width: w, height: 800 });
+    await page.waitForTimeout(400);
+    narrow[w] = await page.evaluate(() => {
+      const tabs = document.querySelector("#tabs");
+      const tr = tabs.getBoundingClientRect();
+      const allTabs = [...tabs.querySelectorAll(".tab")].every((t) => {
+        const r = t.getBoundingClientRect(); return r.left >= tr.left - 1 && r.right <= tr.right + 1;
+      });
+      const play = document.querySelector("#playBtn, .controls .iconbtn.big");
+      return { tabsFit: tabs.scrollWidth <= tabs.clientWidth + 1 && allTabs, barClear: !barCollides(),
+        play: !!play && play.offsetParent !== null, icons: tabs.classList.contains("icons"),
+        iconsShow: [...tabs.querySelectorAll(".tab .ic")].every((i) => i.getBoundingClientRect().width >= 12),
+        tight: [...document.querySelector("#playbar").classList].filter((c) => c.startsWith("tight")).join("") };
+    });
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForTimeout(400);
+  results["narrow layout"] = JSON.stringify(narrow);
+  check("tabs never cut off when narrow", Object.values(narrow).every((n) => n.tabsFit));
+  check("tab icons stay when the words drop", Object.values(narrow).every((n) => n.iconsShow));
+  check("play bar groups never touch when narrow", Object.values(narrow).every((n) => n.barClear && n.play));
+  check("full width keeps tab words and every extra", await page.evaluate(() =>
+    !document.querySelector("#tabs").classList.contains("icons") &&
+    ![...document.querySelector("#playbar").classList].some((c) => c.startsWith("tight"))));
+
+  const cornerHits = [];
+  for (const pg of ["home", "artists", "genres", "albums", "songs", "likes", "playlists", "folders", "settings"]) {
+    await page.evaluate((p) => nav(p), pg);
+    await page.waitForTimeout(500);
+    const hits = await page.evaluate(() => window.__cornerProbe(document.querySelector("#app")));
+    for (const x of hits) cornerHits.push(pg + ": " + x);
+  }
+  check("no square corner pokes out of a rounded box", cornerHits.length === 0);
+  if (cornerHits.length) errors.push("corners: " + [...new Set(cornerHits)].slice(0, 30).join(" | "));
+  await page.evaluate(() => nav("home"));
+
   // ---- pop-up window page (?popup=1) ----
   const p2 = await page.context().newPage();
   watch(p2, "popup");
@@ -350,14 +506,19 @@ async page => {
   });
   check("popup.size measured the surface", !!sized && sized.w > 100 && sized.h > 100);
 
-  // nested submenu opens in the same window and widens it
+  await p2.screenshot({ path: REPORTS + "ui-popup-menu.png" });
+  // a submenu opens in place with a Back row, so there is only ever one edge
   await p2.click(".menu-item:has-text('Add to playlist')");
   await p2.waitForTimeout(250);
-  check("nested submenu widens the pop-up", await p2.evaluate(() => {
-    const sizes = window.__POSTED.filter((m) => m.cmd === "popup.size").map((m) => m.args.w);
-    return sizes.length > 1 && sizes[sizes.length - 1] > sizes[0];
-  }));
-  await p2.screenshot({ path: REPORTS + "ui-popup-menu.png" });
+  check("submenu opens in place with a Back row", await p2.evaluate(() =>
+    document.querySelectorAll("#popupLayer .pop-surface").length === 1
+    && !!document.querySelector("#popupLayer .menu-item.menu-back")
+    && !!document.querySelector("#popupLayer .menu-item:not(.menu-back)")?.textContent.includes("Liked")));
+  await p2.screenshot({ path: REPORTS + "ui-popup-submenu.png" });
+  await p2.keyboard.press("Escape");
+  await p2.waitForTimeout(150);
+  check("Escape goes back from a submenu first", await p2.evaluate(() =>
+    !document.querySelector("#popupLayer .menu-item.menu-back") && !!document.querySelector("#popupLayer .menu-item")));
   check("menu rows sit evenly inside the edge", await p2.evaluate(() => {
     return [...document.querySelectorAll("#popupLayer .menu")].every((m) => {
       const s = m.getBoundingClientRect();

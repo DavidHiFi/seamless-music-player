@@ -28,7 +28,7 @@
   --grad-90: linear-gradient(90deg, var(--blue), var(--mauve));
   --grad-180: linear-gradient(180deg, var(--blue), var(--mauve));
   --hair: rgba(108, 112, 134, 0.4);
-  --edge: rgba(69, 71, 90, 0.9);
+  --edge: #45475a;
   --edge-width: 2px;
   --edge-2: var(--s1);
   --pop: rgba(24, 24, 37, 0.55);
@@ -162,10 +162,20 @@ img { -webkit-user-drag: none; user-select: none; }
   padding: 6px var(--gutter) 4px;
 }
 
+/* The pages sit in one dock, like the column header: one 2px ring, a 1px
+   line between tabs that runs from the ring's top to its bottom, and the
+   blue to mauve ring on the tab under the mouse. */
 .tabs {
+  position: relative;
   display: flex;
-  gap: 6px;
+  flex: 0 0 auto;
   min-width: 0;
+  max-width: calc(100% - 212px); /* the search box shrinks first, then the tabs scroll */
+  height: 34px;
+  padding: var(--edge-width);
+  border-radius: 12px;
+  background: var(--mantle);
+  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -173,38 +183,59 @@ img { -webkit-user-drag: none; user-select: none; }
 
 .tab {
   position: relative;
-  height: 30px;
+  flex: none;
+  height: 100%;
   padding: 0 13px;
-  border: var(--edge-width) solid transparent;
-  border-radius: 999px;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   color: var(--sub0);
   white-space: nowrap;
-  --tab-edge: linear-gradient(var(--edge), var(--edge));
-  --tab-fill: var(--dock-rest);
-  background: linear-gradient(var(--tab-fill), var(--tab-fill)) padding-box,
-    linear-gradient(var(--mantle), var(--mantle)) padding-box, var(--tab-edge) border-box;
+  border-radius: 0;
+  background: transparent;
   transition: background-color 150ms ease-out, color 150ms ease-out;
 }
+.tab:first-child { border-radius: 10px 0 0 10px; }
+.tab:last-child { border-radius: 0 10px 10px 0; }
+.tab + .tab::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 1px;
+  background: var(--s1); pointer-events: none;
+}
+/* the hover ring sits right on the dock ring, so the edge only changes colour */
+.tab::after {
+  content: ""; position: absolute; z-index: 1;
+  inset: calc(-1 * var(--edge-width)) -1px;
+  border-radius: inherit; padding: var(--edge-width);
+  background: var(--grad);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+          mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+          mask-composite: exclude;
+  opacity: 0; pointer-events: none; transition: opacity 150ms ease-out;
+}
+.tab:first-child::after { left: calc(-1 * var(--edge-width)); border-radius: 12px 0 0 12px; }
+.tab:last-child::after { right: calc(-1 * var(--edge-width)); border-radius: 0 12px 12px 0; }
 .tab .ic { color: var(--ov0); transition: color 150ms ease-out; }
-.tab:hover { color: var(--text); --tab-fill: var(--base); --tab-edge: var(--grad); }
+.tab:hover { color: var(--text); background: var(--hover-fill); }
+.tab:hover::after { opacity: 1; }
 .tab:hover .ic { color: var(--blue); }
-.tab.on { color: var(--text); --tab-edge: var(--grad); }
+.tab.on { color: var(--text); background: var(--base); }
+.tab.on span { background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .tab.on .ic { color: var(--blue); }
 
-.topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.topbar-right { margin-left: auto; display: flex; justify-content: flex-end; align-items: center; gap: 8px; min-width: 0; flex: 1 1 0; }
 
 .search {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 30px;
+  height: 34px;
   width: 360px;
+  min-width: 200px;
   max-width: 44vw;
+  flex: 0 1 360px;
   padding: 0 8px 0 11px;
-  border-radius: 10px;
+  border-radius: 12px;
   background: rgba(24, 24, 37, 0.86);
   box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
   transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
@@ -691,15 +722,20 @@ img { -webkit-user-drag: none; user-select: none; }
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
-  margin-top: 12px;
+  margin-top: 2px;
 }
 .stat {
-  display: flex; flex-direction: column; gap: 2px;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
   padding: 14px 16px;
   border-radius: 12px;
-  background: rgba(24, 24, 37, 0.7);
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms ease-out;
 }
+.stat:hover { background-color: var(--card-hover); }
+.stat:focus-visible { outline: none; }
+.stat:focus-visible::after { opacity: 1; }
 .stat-value {
   background: var(--grad); -webkit-background-clip: text; background-clip: text;
   color: transparent; font-size: 24px; font-weight: 700; line-height: 1.2;
@@ -715,27 +751,7 @@ img { -webkit-user-drag: none; user-select: none; }
 .block--half { flex: 1 1 0; }
 .top-split { display: flex; gap: 20px; align-items: stretch; }
 
-.hero {
-  padding: 20px; border-radius: 14px; background: rgba(24, 24, 37, 0.7);
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
-  cursor: pointer; transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
-  position: relative;
-}
-.hero:hover { background: var(--card-hover); box-shadow: inset 0 0 0 var(--edge-width) var(--blue); }
-.hero-art { width: 96px; height: 96px; border-radius: 8px; object-fit: cover; box-shadow: 0 8px 22px rgba(17, 17, 27, 0.5); display: flex; align-items: center; justify-content: center; color: var(--ov0); }
-.hero-name { margin-top: 16px; font-size: 24px; font-weight: 700; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.hero-sub { margin-top: 6px; color: var(--sub0); font-size: 12px; display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
-.hero .bigplay {
-  position: absolute; z-index: 3; right: 18px; bottom: 18px;
-  width: 50px; height: 50px; border-radius: 50%;
-  background: var(--grad); color: var(--crust);
-  display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 8px 20px rgba(17, 17, 27, 0.5);
-  transition: transform 120ms ease-out;
-}
-.hero .bigplay:hover { transform: scale(1.06); }
-
-.radio-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--sub0); font-size: 12px; }
+.radio-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--sub0); font-size: 12px; margin-top: 12px; margin-bottom: 14px; }
 .radio-line .ic { color: var(--blue); }
 
 /* ---------- folders ---------- */
@@ -760,20 +776,21 @@ img { -webkit-user-drag: none; user-select: none; }
   border-radius: 12px;
   background: rgba(24, 24, 37, 0.55);
   box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
-  transition: box-shadow 150ms ease-out, background-color 150ms ease-out;
 }
-.settings-section:hover { background: rgba(30, 30, 46, 0.72); box-shadow: inset 0 0 0 var(--edge-width) var(--blue); }
 .settings-section > h3 { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
 .settings-section > p.desc { color: var(--ov1); font-size: 12px; margin-bottom: 8px; }
 .srow {
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  min-height: 38px; padding: 5px 8px;
-  border: var(--edge-width) solid var(--edge); border-radius: 9px;
-  background: rgba(17, 17, 27, 0.36);
-  transition: background-color 150ms ease-out, border-color 150ms ease-out;
+  min-height: 40px; padding: 5px 10px;
+  border-radius: 9px;
+  background: transparent;
+  transition: background-color 150ms ease-out;
 }
-.srow:hover { background: rgba(49, 50, 68, 0.5); border-color: var(--blue); }
-.srow + .srow { margin-top: 6px; }
+/* One edge per panel: rows inside a settings panel get a fill and a faint
+   divider, never a second ring of their own. */
+.srow:hover { background: var(--hover-fill); }
+.srow + .srow { margin-top: 2px; box-shadow: 0 -1px 0 rgba(69, 71, 90, 0.45); }
+.srow:hover + .srow, .srow + .srow:hover { box-shadow: none; }
 .srow .slabel { min-width: 0; }
 .srow .slabel .name { font-size: 13px; }
 .srow .slabel .why { color: var(--ov1); font-size: 11px; margin-top: 1px; }
@@ -836,19 +853,38 @@ img { -webkit-user-drag: none; user-select: none; }
 .tog:disabled { opacity: 0.4; pointer-events: none; }
 
 .txtbox {
+  --tx-fill: var(--mantle);
+  --tx-edge: var(--edge);
   height: 30px; min-width: 160px;
-  padding: 0 11px;
+  padding: 0 10px;
   border-radius: 10px;
-  background: rgba(24, 24, 37, 0.55);
+  border: var(--edge-width) solid transparent; outline: none;
+  background: linear-gradient(var(--tx-fill), var(--tx-fill)) padding-box, linear-gradient(var(--tx-edge), var(--tx-edge)) border-box;
   color: var(--text);
-  border: none; outline: none;
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
   caret-color: var(--blue);
-  transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
 }
 .txtbox::placeholder { color: var(--ov0); }
-.txtbox:hover { background: rgba(49, 50, 68, 0.55); }
-.txtbox:focus { background: rgba(17, 17, 27, 0.7); box-shadow: inset 0 0 0 var(--edge-width) var(--blue); }
+.txtbox:hover, .txtbox:focus { background: linear-gradient(var(--tx-fill), var(--tx-fill)) padding-box, var(--grad) border-box; }
+.txtbox:focus { --tx-fill: var(--crust); }
+.txtbox.bad, .txtbox.bad:hover, .txtbox.bad:focus { background: linear-gradient(var(--tx-fill), var(--tx-fill)) padding-box, linear-gradient(var(--red), var(--red)) border-box; }
+
+/* colour settings */
+.swatches { display: flex; gap: 8px; flex-wrap: wrap; }
+.swatch {
+  width: 30px; height: 30px; border-radius: 10px;
+  border: var(--edge-width) solid transparent;
+  background: var(--sw) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
+  transition: transform 120ms ease-out;
+}
+.swatch:hover { background: var(--sw) padding-box, var(--grad) border-box; }
+.swatch.on { background: var(--sw) padding-box, linear-gradient(var(--text), var(--text)) border-box; }
+.hexfield { gap: 8px; }
+.hexchip {
+  width: 22px; height: 22px; border-radius: 7px; flex: none;
+  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
+}
+.txtbox.hexbox { min-width: 0; width: 96px; font-variant-numeric: tabular-nums; text-transform: uppercase; }
+.ssub { color: var(--sub0); font-size: 12px; font-weight: 600; margin: 4px 10px 4px; }
 
 .sliderbox {
   -webkit-appearance: none; appearance: none;
@@ -979,7 +1015,8 @@ img { -webkit-user-drag: none; user-select: none; }
 .menu-item .sub-arrow .ic { width: 12px; height: 12px; }
 .menu-item.danger, .menu-item.danger .ic, .menu-item.danger:hover .ic { color: var(--red); }
 .menu-item.disabled { opacity: 0.4; pointer-events: none; }
-.menu-item.open-sub { background: var(--mantle); }
+.menu-item.menu-back { color: var(--sub1); }
+.menu-item.menu-back .ic { color: var(--blue); }
 .menu-sep { height: 1px; margin: 4px 8px; background: var(--s0); }
 
 .dialog {
@@ -1065,6 +1102,9 @@ img { -webkit-user-drag: none; user-select: none; }
   animation: spin 0.8s linear infinite;
 }
 .spin.small { width: 10px; height: 10px; margin-left: 8px; display: inline-block; vertical-align: middle; }
+/* inside a round icon button the spinner takes the icon's place: same size,
+   dead centre, no side margin */
+.iconbtn .spin, .iconbtn .spin.small { width: 16px; height: 16px; margin: 0; display: block; box-sizing: border-box; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .spin-stepped { animation: spin 0.8s steps(33) infinite; }
 
@@ -1089,16 +1129,6 @@ img { -webkit-user-drag: none; user-select: none; }
 .state-box b { display: block; font-weight: 500; font-size: 13px; }
 .state-box p { color: var(--sub0); font-size: 12px; line-height: 1.6; margin: 6px 0 12px; }
 .state-box.error b { color: var(--red); }
-
-.skeleton {
-  border-radius: 12px;
-  background: linear-gradient(100deg, rgba(49, 50, 68, 0.55) 30%, rgba(69, 71, 90, 0.7) 50%, rgba(49, 50, 68, 0.55) 70%);
-  background-size: 300% 100%;
-  animation: shimmer 1.3s ease-in-out infinite;
-}
-@keyframes shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
-.skel-hero { height: 200px; }
-.skel-row { height: 40px; border-radius: 8px; margin-bottom: 10px; }
 
 /* ---------- playbar ---------- */
 .playbar {
@@ -1147,9 +1177,19 @@ img { -webkit-user-drag: none; user-select: none; }
 .wave:hover .wave-thumb, .wave.dragging .wave-thumb { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 .wave.dragging .wave-thumb { background: var(--mauve); transform: translate(-50%, -50%) scale(1.15); }
 
-.playbar-row { display: flex; align-items: center; gap: 14px; min-height: 56px; }
+/* Three slots: left, middle, right. Settings put each group (song, play
+   controls, volume and extras) in one slot; two groups never share a slot. */
+.playbar-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; column-gap: 14px; min-height: 56px;
+}
+.playbar-row > .slot-left { grid-row: 1; grid-column: 1; justify-self: start; }
+.playbar-row > .slot-middle { grid-row: 1; grid-column: 2; justify-self: center; }
+.playbar-row > .slot-right { grid-row: 1; grid-column: 3; justify-self: end; }
+.playbar-row > .np.slot-middle { width: 300px; }
 
-.np { display: flex; align-items: center; gap: 10px; width: 260px; min-width: 140px; }
+.np { display: flex; align-items: center; gap: 10px; width: 300px; max-width: 100%; min-width: 140px; }
 .np-art {
   flex: none; width: 44px; height: 44px;
   border-radius: 8px; object-fit: cover;
@@ -1164,12 +1204,16 @@ img { -webkit-user-drag: none; user-select: none; }
 .np-title.clickable, .np-artist.clickable { cursor: pointer; }
 .np-title.clickable:hover, .np-artist.clickable:hover { color: var(--blue); }
 .np-artist { margin-top: 1px; color: var(--ov1); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.np .iconbtn { width: 28px; height: 28px; }
+/* heart and stars run about a quarter bigger than before; the bar keeps its height */
+.np .iconbtn { width: 34px; height: 34px; flex: none; }
 .np.idle #loveBtn, .np.idle .rating { display: none; }
-.np .iconbtn .ic { width: 14px; height: 14px; }
+.np .iconbtn .ic { width: 18px; height: 18px; }
 
-.rating { display: flex; align-items: center; gap: 1px; margin-left: 2px; }
-.star { width: 13px; height: 13px; color: var(--ov0); display: inline-flex; cursor: pointer; }
+.rating { display: flex; align-items: center; gap: 2px; margin-left: 2px; flex: none; }
+.star { width: 16px; height: 16px; color: var(--ov0); display: inline-flex; cursor: pointer; }
+.star.sm { width: 11px; height: 11px; }
+/* the play bar stars run a quarter bigger than the old 11px */
+#rating .star { width: 14px; height: 14px; }
 .star .ic { width: 100%; height: 100%; }
 .star.on { color: var(--yellow); }
 .star.on .ic svg { fill: currentColor; }
@@ -1177,13 +1221,17 @@ img { -webkit-user-drag: none; user-select: none; }
 .star.half { color: var(--yellow); opacity: 0.55; }
 
 .controls { display: flex; align-items: center; gap: 6px; }
+.controls .iconbtn, .utils .iconbtn { width: 38px; height: 38px; border-radius: 10px; }
+.controls .iconbtn .ic, .utils .iconbtn .ic { width: 21px; height: 21px; }
+.controls .iconbtn.big { width: 46px; height: 46px; border-radius: 50%; }
+.controls .iconbtn.big .ic { width: 22px; height: 22px; }
 
-.utils { display: flex; align-items: center; gap: 4px; margin-left: auto; }
-.vol { -webkit-appearance: none; appearance: none; width: 76px; height: 4px; border-radius: 999px; background: var(--s0); cursor: pointer; }
-.vol::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 11px; height: 11px; border-radius: 999px; background: var(--text); }
-.vol::-moz-range-thumb { width: 11px; height: 11px; border: none; border-radius: 999px; background: var(--text); }
-.vol-value { min-width: 42px; color: var(--sub0); font-size: 10px; font-variant-numeric: tabular-nums; text-align: right; }
-.iconbtn.speednum { font-size: 10px; font-weight: 600; letter-spacing: 0; }
+.utils { display: flex; align-items: center; gap: 4px; }
+.vol { -webkit-appearance: none; appearance: none; width: 92px; height: 5px; border-radius: 999px; background: var(--s0); cursor: pointer; }
+.vol::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 999px; background: var(--text); }
+.vol::-moz-range-thumb { width: 14px; height: 14px; border: none; border-radius: 999px; background: var(--text); }
+.vol-value { min-width: 46px; color: var(--sub0); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.iconbtn.speednum { font-size: 12px; font-weight: 600; letter-spacing: 0; }
 
 .sleep-badge {
   position: absolute; top: -3px; right: -3px;
@@ -1405,17 +1453,21 @@ body:not(.popup) .popup-layer { display: none; }
 /* the pop-up window still has the last surface's size while a new one is laid out:
    surfaces keep their own size and never shrink to that old viewport */
 .popup-layer > .pop-surface { flex: none; }
-/* The native window rounds at 8 physical px and shaves an edge drawn at the
-   very edge, so corners went thin and uneven (owner bug, 2026-11-25). The
-   page sets --pop-r to that radius in CSS px; surfaces match it and the ring
-   rides 1px inside on a parallel arc. */
+/* The native window rounds at the live corner radius (Rust sends it as
+   --pop-r in CSS px) and its smoothed mask shaves the outermost pixel. So the
+   ring is drawn 3px wide at the very edge, on the same arc: the mask eats one,
+   leaving an even 2px all the way round, corners included. One ring owner:
+   the window has no Windows border of its own (Etcher's proven edge). */
 .popup-layer .pop-surface::before,
 .popup-layer .pop-surface::after,
 body.toastpage .toast::before,
 body.toastpage .toast::after {
-  inset: 1px;
-  border-radius: calc(var(--pop-r, 8px) - 1px);
+  inset: 0;
+  padding: 3px;
+  border-radius: var(--pop-r, 8px);
 }
+/* rows sit 6px in from the edge: their corners follow the outer curve */
+.popup-layer .menu-item { border-radius: max(6px, calc(var(--pop-r, 8px) - 6px)); }
 /* The dialog sets the window size, never the other way round: a 100% box
    measured the old small window and squashed the name box away. */
 .popup-layer .dialog { position: relative; border-radius: var(--pop-r, 8px); max-height: none; max-width: none; box-shadow: none; }
@@ -1501,3 +1553,32 @@ body.toastpage .toast {
   background-color: rgba(24, 24, 37, 0.55);
 }
 body.toastpage .toast.pre { opacity: 0; }
+
+/* ---------- the app's own title bar (Settings, Title bar) ---------- */
+.appbar, .grip { display: none; }
+:root[data-titlebar="app"] .appbar {
+  display: flex; align-items: center; gap: 4px;
+  height: 34px; flex: none;
+  padding: 4px 2px 0 8px;
+}
+.appbar-drag { flex: 1 1 auto; align-self: stretch; display: flex; align-items: center; min-width: 0; cursor: default; }
+.appbar-title { color: var(--sub0); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.winbtn { width: 34px; height: 28px; }
+.winbtn.close:hover { color: var(--red); }
+:root[data-titlebar="app"] .grip { display: block; position: fixed; z-index: 9000; }
+.grip[data-dir="n"] { top: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.grip[data-dir="s"] { bottom: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.grip[data-dir="e"] { right: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.grip[data-dir="w"] { left: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.grip[data-dir="ne"] { top: 0; right: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.grip[data-dir="sw"] { bottom: 0; left: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+.grip[data-dir="nw"] { top: 0; left: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+.grip[data-dir="se"] { bottom: 0; right: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+
+/* ---------- narrow window: drop words and extras before anything is cut ---------- */
+.tabs.icons .tab { padding: 0 11px; }
+.tabs.icons .tab > span:not(.ic) { display: none; }
+.playbar.tight1 .vol-value { display: none; }
+.playbar.tight2 .vol-value, .playbar.tight2 #speedBtn, .playbar.tight2 #sleepBtn { display: none; }
+.playbar.tight3 .vol-value, .playbar.tight3 #speedBtn, .playbar.tight3 #sleepBtn, .playbar.tight3 .np .rating { display: none; }
+.playbar.tight3 .vol { width: 64px; }

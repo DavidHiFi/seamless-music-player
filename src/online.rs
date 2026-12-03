@@ -140,6 +140,17 @@ impl Online {
         }
     }
 
+    /// Start the cover finder once the struct has its shared state.
+    pub fn start_covers(&self) {
+        let inner = Arc::clone(&self.inner);
+        let events = Arc::clone(&self.events);
+        let (tx, rx) = std::sync::mpsc::channel::<CoverAsk>();
+        if COVER_TX.set(Mutex::new(tx)).is_err() {
+            return;
+        }
+        std::thread::Builder::new().name("online-covers".into()).spawn(move || cover_loop(rx, inner, events)).ok();
+    }
+
     fn emit_results(&self) {
         emit(&self.inner, &self.events);
     }
@@ -195,9 +206,94 @@ impl Online {
     }
 }
 
+// Covers for Soulseek results, found by artist and album through the free
+// iTunes search and kept for the session. None means asked and not found.
+struct CoverAsk {
+    key: String,
+    term: String,
+    album: bool,
+}
+static COVERS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static COVER_TX: OnceLock<Mutex<std::sync::mpsc::Sender<CoverAsk>>> = OnceLock::new();
+const COVERS_PER_LIST: usize = 30;
+
+fn covers() -> &'static Mutex<HashMap<String, Option<String>>> {
+    COVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Give each shown result its cover when one is known, and ask for the rest.
+fn attach_covers(list: &mut [Value], album: bool) {
+    let Some(tx) = COVER_TX.get() else { return };
+    let mut cache = covers().lock().unwrap();
+    for it in list.iter_mut().take(COVERS_PER_LIST) {
+        if it.get("artUrl").is_some() {
+            continue;
+        }
+        let artist = it["artist"].as_str().unwrap_or("").trim().to_string();
+        let name = if album { it["title"].as_str() } else { it["album"].as_str().filter(|a| !a.trim().is_empty()).or(it["title"].as_str()) }
+            .unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let by_album = album || !it["album"].as_str().unwrap_or("").trim().is_empty();
+        let key = format!("{}|{}|{}", by_album, net::normalize(&artist, true), net::normalize(&name, true));
+        match cache.get(&key) {
+            Some(Some(url)) => it["artUrl"] = json!(url),
+            Some(None) => {}
+            None => {
+                cache.insert(key.clone(), None);
+                let term = format!("{artist} {name}").trim().to_string();
+                let _ = tx.lock().unwrap().send(CoverAsk { key, term, album: by_album });
+            }
+        }
+    }
+}
+
+fn find_cover(ask: &CoverAsk) -> Option<String> {
+    let v: Value = ureq::get("https://itunes.apple.com/search")
+        .timeout(Duration::from_secs(8))
+        .query("term", &ask.term)
+        .query("media", "music")
+        .query("entity", if ask.album { "album" } else { "song" })
+        .query("limit", "1")
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    let url = v["results"][0]["artworkUrl100"].as_str()?;
+    Some(url.replace("100x100bb", "200x200bb"))
+}
+
+fn cover_loop(rx: std::sync::mpsc::Receiver<CoverAsk>, inner: Arc<Mutex<Inner>>, events: Arc<Events>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut found = 0usize;
+    loop {
+        let next = if found > 0 { rx.recv_timeout(Duration::from_millis(250)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        match next {
+            Ok(ask) => {
+                if let Some(url) = find_cover(&ask) {
+                    covers().lock().unwrap().insert(ask.key, Some(url));
+                    found += 1;
+                    if found >= 6 {
+                        emit(&inner, &events);
+                        found = 0;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                emit(&inner, &events);
+                found = 0;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 fn emit(inner: &Mutex<Inner>, events: &Events) {
     let payload = {
-        let g = inner.lock().unwrap();
+        let mut g = inner.lock().unwrap();
+        attach_covers(&mut g.results.songs, false);
+        attach_covers(&mut g.results.albums, true);
         let r = &g.results;
         json!({
             "query": r.query,
@@ -267,6 +363,7 @@ fn youtube_song(line: &str) -> Option<Value> {
         "lossless": false,
         "quality": "YouTube",
         "youtubeUrl": url,
+        "artUrl": format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
     }))
 }
 
