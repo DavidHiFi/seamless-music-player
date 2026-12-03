@@ -57,8 +57,10 @@ async page => {
       appearance: { fontFamily: "FiraCode Nerd Font", fontWeight: 500, blur: 22 },
       motion: { enabled: true, speed: "normal" },
       behaviour: { gapless: true },
-      online: {}, advanced: {},
+      online: { slskdAddress: "127.0.0.1:5030" }, advanced: { outputDevice: "56eed4b691158c63468c9321506fddd6ccc2684c" },
       eq: { enabled: false, preset: "flat", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+      replaygain: "off", preamp_db: 0, close_to_tray: false, minimize_to_tray: false, start_hidden: false,
+      _startup: false, listenbrainzSaved: true,
     };
     window.ipc = {
       postMessage(msg) {
@@ -87,7 +89,8 @@ async page => {
           case "playlists.tracks": reply(TRACKS.slice(0, 5)); break;
           case "player.state": reply({ trackId: TRACKS[0].id, track: TRACKS[0], playing: true, position: 63, duration: TRACKS[0].duration, volume: 0.64, shuffle: false, loop: "all", sleepTimer: null, speed: 1 }); break;
           case "player.queue": reply({ items: TRACKS.slice(0, 6), index: 0 }); break;
-          case "devices.list": reply([{ id: "d1", name: "Speakers" }, { id: "d2", name: "Headphones" }]); break;
+          case "devices.list": reply([{ id: "d1", name: "Desktop Output (VAIO 1) (VB-Audio Matrix VAIO)", default: true }, { id: "d2", name: "Headphones", default: false }]); break;
+          case "app.startup": reply({ ok: true, on: !!(v.args || {}).on }); break;
           case "app.info": reply({ version: "0.1.0", memoryMb: 42 }); break;
           case "lyrics.get": reply(null); break;
           default: reply({ ok: true });
@@ -438,6 +441,103 @@ async page => {
   await page.evaluate(() => nav("settings"));
   await page.waitForTimeout(400);
   await page.screenshot({ path: REPORTS + "ui-settings.png" });
+  const setLook = await page.evaluate(() => {
+    const ctl = [...document.querySelectorAll(".settings-section :is(.combo, .tog, .btn, .txtbox, .hexchip, .swatch)")];
+    const bad = ctl.filter((c) => { const cs = getComputedStyle(c); return cs.borderTopWidth !== "2px" || cs.borderLeftWidth !== "2px" || cs.boxShadow !== "none"; });
+    const secs = [...document.querySelectorAll(".settings-section")];
+    const secBad = secs.filter((x) => getComputedStyle(x).borderTopWidth !== "2px");
+    const rows = [...document.querySelectorAll(".settings-section .srow")];
+    const curved = rows.filter((r) => { const cs = getComputedStyle(r); return cs.boxShadow !== "none" || parseFloat(cs.borderTopLeftRadius) > 0; });
+    const lefts = [...new Set(secs.map((x) => Math.round(x.getBoundingClientRect().left)))];
+    const bottoms = lefts.map((l) => Math.max(...secs.filter((x) => Math.round(x.getBoundingClientRect().left) === l).map((x) => x.getBoundingClientRect().bottom)));
+    const tallest = Math.max(...secs.map((x) => x.getBoundingClientRect().height));
+    const names = rows.map((r) => (r.querySelector(".name") || {}).textContent || "");
+    const dev = rows.find((r) => /Output device/.test(r.textContent));
+    const lb = document.querySelector('.settings-section input[aria-label="ListenBrainz token"]');
+    const dc = document.querySelector('.settings-section input[aria-label="Discord application ID"]');
+    const dcRow = rows.some((r) => /Show what you play on Discord/.test(r.textContent));
+    const underArrow = [...document.querySelectorAll(".settings-section .combo")].filter((c) => { const rg = document.createRange(); rg.selectNodeContents(c); const t = [...rg.getClientRects()].pop(); const r = c.getBoundingClientRect(); const cs = getComputedStyle(c); if (c.scrollWidth > c.clientWidth) return cs.textOverflow !== "ellipsis" || cs.overflowX !== "hidden" || /flex/.test(cs.display); return t && t.right > r.right - parseFloat(cs.paddingRight) + 1; }).map((c) => c.textContent);
+    const spill = ctl.filter((c) => { const s = c.closest(".settings-section").getBoundingClientRect(), r = c.getBoundingClientRect(); return r.width > 0 && (r.right > s.right - 2 || r.left < s.left + 2); }).map((c) => c.textContent || c.className);
+    return { ctl: ctl.length, bad: bad.map((c) => c.className), secBad: secBad.length, curved: curved.length, cols: lefts.length,
+      gap: Math.abs(bottoms[0] - (bottoms[1] || bottoms[0])), tallest, names,
+      dev: dev ? dev.querySelector(".combo").textContent : "", lbType: lb && lb.type, lbVal: lb && lb.value, lbHint: lb && lb.placeholder, dcBox: !!dc, dcRow, spill, underArrow };
+  });
+  results["settings look"] = JSON.stringify({ ctl: setLook.ctl, bad: setLook.bad, cols: setLook.cols, gap: setLook.gap, tallest: setLook.tallest });
+  check("every settings control has a real 2px edge", setLook.ctl > 30 && setLook.bad.length === 0 && setLook.secBad === 0);
+  check("settings row lines are straight", setLook.curved === 0);
+  check("settings boxes pack into two columns with no hole", setLook.cols === 2 && setLook.gap < setLook.tallest / 2);
+  check("dropdown text never runs under its arrow", setLook.underArrow.length === 0, setLook.underArrow.join(" | "));
+  check("no control runs past its box, even a long device name", setLook.spill.length === 0, setLook.spill.join(" | "));
+  check("output device names the device, never an id", /^System default \(Desktop Output \(VAIO 1\) \(VB-Audio Matrix VAIO\)\)$/.test(setLook.dev), setLook.dev);
+  check("window, tray, loudness and online options are there", ["Start with Windows", "Start hidden", "Close to the tray", "Minimise to the tray",
+    "Even out loudness", "Loudness boost", "Soulseek address", "ListenBrainz token", "Equaliser preset"].every((n) => setLook.names.includes(n)));
+  check("the ListenBrainz token is never shown", setLook.lbType === "password" && setLook.lbVal === "" && /Saved/.test(setLook.lbHint));
+  check("Discord is one switch with no ID box", setLook.dcRow && !setLook.dcBox);
+  const hoverLook = async (sel) => {
+    const rest = await page.evaluate((q) => getComputedStyle(document.querySelector(q)).backgroundImage, sel);
+    await page.hover(sel);
+    await page.waitForTimeout(250);
+    const hov = await page.evaluate((q) => getComputedStyle(document.querySelector(q)).backgroundImage, sel);
+    return { rest, hov };
+  };
+  const firstLayer = (bg) => bg.split(/,\s*linear-gradient/)[0];
+  const ch = await hoverLook(".settings-section .combo");
+  const th = await hoverLook(".settings-section .tog:not(.on)");
+  results["hover look"] = JSON.stringify([ch, th]);
+  check("settings hover turns the edge blue to mauve and keeps the fill",
+    [ch, th].every((h) => h.rest !== h.hov && firstLayer(h.rest) === firstLayer(h.hov) && /137, 180, 250/.test(h.hov) && /203, 166, 247/.test(h.hov)), JSON.stringify(ch));
+  const rowFill = await page.evaluate(() => { const r = document.querySelector(".settings-section .srow"); return getComputedStyle(r).backgroundColor; });
+  check("settings rows have no hover fill", rowFill === "rgba(0, 0, 0, 0)", rowFill);
+  await page.mouse.move(5, 5);
+  await page.evaluate(() => {
+    const t = [...document.querySelectorAll(".settings-section .srow")].find((r) => /Start with Windows/.test(r.textContent));
+    t.querySelector(".tog").click();
+  });
+  await page.waitForTimeout(100);
+  check("start with Windows asks the app to set it", await page.evaluate(() =>
+    window.__POSTED.some((m) => m.cmd === "app.startup" && m.args.on === true)));
+  await page.evaluate(() => {
+    const t = [...document.querySelectorAll(".settings-section .srow")].find((r) => /^Equaliser$/.test((r.querySelector(".name") || {}).textContent));
+    t.querySelector(".tog").click();
+  });
+  await page.waitForTimeout(150);
+  check("the equaliser bands show in place when turned on", await page.evaluate(() => {
+    const b = document.querySelector(".eq-bands");
+    return !!b && !b.hidden && b.querySelectorAll("input").length === 10 && window.__POSTED.some((m) => m.cmd === "eq.set" && m.args.enabled === true);
+  }));
+  await page.screenshot({ path: REPORTS + "ui-settings-eq.png" });
+  check("equaliser preset shows the saved one", await page.evaluate(() => {
+    const r = [...document.querySelectorAll(".settings-section .srow")].find((x) => /Equaliser preset/.test(x.textContent));
+    return !!r && r.querySelector(".combo").textContent.trim() === "Flat";
+  }));
+  check("text box hints fit their box", await page.evaluate(() => [...document.querySelectorAll(".settings-section .txtbox")].every((b) => {
+    if (!b.placeholder || b.value) return true;
+    const c = document.createElement("canvas").getContext("2d"); const cs = getComputedStyle(b);
+    c.font = cs.fontSize + " " + cs.fontFamily;
+    return c.measureText(b.placeholder).width <= b.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) + 1;
+  })));
+  await page.evaluate(() => { const x = [...document.querySelectorAll(".settings-section")]; x[x.length - 1].scrollIntoView({ block: "end" }); });
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: REPORTS + "ui-settings-lower.png" });
+  await page.setViewportSize({ width: 420, height: 800 });
+  await page.waitForTimeout(400);
+  const setNarrow = await page.evaluate(() => {
+    const secs = [...document.querySelectorAll(".settings-section")];
+    const over = [];
+    for (const sx of secs) {
+      const sr = sx.getBoundingClientRect();
+      for (const c of sx.querySelectorAll(".srow > :last-child, .eq-band")) {
+        const r = c.getBoundingClientRect();
+        if (r.width && (r.right > sr.right + 0.5 || r.left < sr.left - 0.5)) over.push(c.className || c.tagName);
+      }
+    }
+    const lefts = new Set(secs.map((x) => Math.round(x.getBoundingClientRect().left)));
+    return { over, cols: lefts.size, wide: document.documentElement.scrollWidth > window.innerWidth + 1 };
+  });
+  await page.screenshot({ path: REPORTS + "ui-settings-narrow.png", fullPage: false });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForTimeout(300);
+  check("settings fit a phone width", setNarrow.cols === 1 && setNarrow.over.length === 0 && !setNarrow.wide, JSON.stringify(setNarrow));
 
   // context menu posts popup.open and popup.picked runs the action
   await page.evaluate(() => { nav("songs"); });

@@ -17,3 +17,6 @@ it holds the decisions, the folder ownership, the IPC contract and the speed gat
 - A library refresh must keep unchanged song rows and only move them; never rebuild the list, it flashes blank.
 - Every like, rating, playlist or queue action shows a toast naming the song and what happened (Spotify style), through `setLove`, `setRating` and `addToPlaylist`.
 - Never touch the installed Dopamine Enhanced or its data folder; read copies only.
+- Settings boxes flow in two CSS columns (one under 1040px wide) so no box leaves a hole. Rows have no fill, radius or hover; rows are split by a straight 1px line. Every control uses a real 2px border (padding-box over border-box), never a masked ring or inset shadow.
+- Every setting on the page writes a real backend field; never show a switch that does nothing. Secrets (the ListenBrainz token) are never sent to the page or shown, only "Saved".
+- The output device shows "System default (name)" when the saved id matches no device; never show a raw id.

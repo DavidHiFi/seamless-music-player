@@ -19,6 +19,7 @@ mod scrobble;
 mod selftest;
 mod settings;
 mod smtc;
+mod startup;
 mod winanim;
 
 use library::Library;
@@ -529,6 +530,7 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                 "globalSpeed": global_speed,
                 "systemOn": winanim::system_on(),
             });
+            v["_startup"] = json!(startup::is_on());
             Some(Ok(v))
         }
         "settings.set" => {
@@ -543,6 +545,10 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             });
             apply_setting_side_effects(app, &key, &now);
             Some(Ok(json!({ "ok": known })))
+        }
+        "app.startup" => {
+            let on = arg("on").as_bool().unwrap_or(false);
+            Some(startup::set(on).map(|_| json!({ "ok": true, "on": startup::is_on() })))
         }
         "devices.list" => Some(Ok(app.player.list_devices())),
         "devices.set" => {
@@ -581,12 +587,13 @@ fn resolve_play_source(app: &App, args: &Value) -> Vec<i64> {
 }
 
 /// Settings changes the backend must act on right away.
-fn apply_setting_side_effects(app: &App, key: &str, _s: &settings::Settings) {
+fn apply_setting_side_effects(app: &App, key: &str, s: &settings::Settings) {
     match key {
-        "discord_enabled" | "discord_application_id" => {
+        "replaygain" | "preamp_db" => app.player.engine.set_replaygain(&s.replaygain, s.preamp_db),
+        "discord_enabled" => {
             let config = app.settings.settings.lock().unwrap().clone();
             let mut d = app.discord.lock().unwrap();
-            d.configure(config.discord_enabled, &config.discord_application_id);
+            d.configure(config.discord_enabled);
             d.update(&app.player.state_json());
         }
         _ => {}
@@ -864,10 +871,7 @@ fn main() {
     smtc::register_worker(&smtc);
     let discord = {
         let config = settings.settings.lock().unwrap();
-        Arc::new(Mutex::new(discord::Discord::new(
-            config.discord_enabled,
-            &config.discord_application_id,
-        )))
+        Arc::new(Mutex::new(discord::Discord::new(config.discord_enabled)))
     };
     {
         let smtc = Arc::clone(&smtc);
@@ -1490,6 +1494,11 @@ fn main() {
                 }
             }
             Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
+                // The Windows bar's own minimise button: off to the tray when asked.
+                if window.is_minimized() && window.is_visible() && settings.settings.lock().unwrap().minimize_to_tray {
+                    let _ = webview.evaluate_script("window.__smpHidden&&window.__smpHidden(true)");
+                    window.set_visible(false);
+                }
                 rect_dirty = true;
                 let _ = webview.set_bounds(wry::Rect {
                     position: wry::dpi::PhysicalPosition::new(0, 0).into(),

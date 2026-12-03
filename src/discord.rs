@@ -1,12 +1,14 @@
-//! Discord rich presence for the current track.
+//! Discord rich presence for the current track. It uses the owner's own
+//! registered app, so there is nothing to type in: the switch alone turns it on.
 
-use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FALLBACK_ICON: &str = "https://raw.githubusercontent.com/DavidHiFi/seamless-music-player/800d5b6b2f1034e4a82e828525771894d27660f4/assets/icon-preview.png";
-const DOPAMINE_ID: &str = "826521040275636325";
+/// The owner's "Seamless Workshop" Discord app (a public id, not a secret).
+const APP_ID: &str = "1573117909683798127";
 const RETRY: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(30);
 
@@ -22,7 +24,7 @@ pub struct Discord {
 }
 
 impl Discord {
-    pub fn new(enabled: bool, application_id: &str) -> Self {
+    pub fn new(enabled: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("smp-discord".into())
@@ -96,20 +98,29 @@ impl Discord {
                     let Some(connection) = client.as_mut() else {
                         continue;
                     };
-                    let mut presence = activity::Activity::new()
-                        .activity_type(activity::ActivityType::Listening)
-                        .details(title)
-                        .state(&artists)
-                        .assets(
-                            activity::Assets::new()
-                                .large_image(cover)
-                                .large_text("Seamless Music Player"),
-                        );
+                    let album = track["album"].as_str().unwrap_or("").trim();
+                    let mut presence = json!({
+                        "type": 2,
+                        "status_display_type": 2,
+                        "details": clip(title),
+                        "state": clip(&artists),
+                        "assets": {
+                            "large_image": cover,
+                            "large_text": clip(if album.is_empty() { "Seamless Music Player" } else { album }),
+                            "small_image": "logo",
+                            "small_text": "Seamless Music Player",
+                        },
+                    });
                     if duration > elapsed {
-                        presence =
-                            presence.timestamps(activity::Timestamps::new().start(start).end(end));
+                        presence["timestamps"] = json!({ "start": start, "end": end });
                     }
-                    if connection.set_activity(presence).is_ok() {
+                    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string();
+                    let payload = json!({
+                        "cmd": "SET_ACTIVITY",
+                        "args": { "pid": std::process::id(), "activity": presence },
+                        "nonce": nonce,
+                    });
+                    if connection.send(payload, 1).is_ok() && connection.recv().is_ok() {
                         sent = Some((signature, Instant::now(), start));
                     } else {
                         client = None;
@@ -119,16 +130,13 @@ impl Discord {
                 disconnect(&mut client);
             });
         let mut discord = Self { active: false, tx };
-        discord.configure(enabled, application_id);
+        discord.configure(enabled);
         discord
     }
 
-    pub fn configure(&mut self, enabled: bool, application_id: &str) {
-        self.active = enabled
-            && application_id != DOPAMINE_ID
-            && (17..=20).contains(&application_id.len())
-            && application_id.bytes().all(|byte| byte.is_ascii_digit());
-        let id = if self.active { application_id } else { "" };
+    pub fn configure(&mut self, enabled: bool) {
+        self.active = enabled;
+        let id = if enabled { APP_ID } else { "" };
         let _ = self.tx.send(Command::Configure(id.to_string()));
     }
 
@@ -141,6 +149,15 @@ impl Discord {
     pub fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown);
     }
+}
+
+/// Discord drops a status whose text is over 128 characters or under 2.
+fn clip(text: &str) -> String {
+    let mut s: String = text.chars().take(128).collect();
+    while s.chars().count() < 2 {
+        s.push(' ');
+    }
+    s
 }
 
 fn connect(id: &str) -> Option<DiscordIpcClient> {

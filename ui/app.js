@@ -1881,8 +1881,9 @@ function mkToggle(get, set) {
 function mkCombo(options, get, set, width) {
   const c = el("button", "combo");
   c.style.minWidth = (width || 150) + "px";
-  const label = () => { const g = get(); const o = options.find((o) => o.value === g); c.textContent = o ? o.label : g; };
+  const label = () => { const g = get(); const o = options.find((o) => o.value === g); c.textContent = o ? o.label : (options[0] ? options[0].label : ""); c.title = c.textContent; };
   label();
+  c.refresh = label;
   c.addEventListener("click", () => {
     showListbox(c, options.map((o) => o.label), c.textContent, (picked) => {
       const o = options.find((o) => o.label === picked);
@@ -1892,15 +1893,28 @@ function mkCombo(options, get, set, width) {
   });
   return c;
 }
-function mkSlider(min, max, step, get, set, suffix) {
+function mkSlider(min, max, step, get, set, suffix, fmt) {
+  const show = fmt || ((v) => v + (suffix || ""));
   const s = el("input", "sliderbox");
   s.type = "range"; s.min = min; s.max = max; s.step = step; s.value = get();
-  const out = el("span", "r-meta", get() + (suffix || ""));
-  s.addEventListener("input", () => { out.textContent = s.value + (suffix || ""); });
+  const out = el("span", "r-meta", esc(show(get())));
+  s.addEventListener("input", () => { out.textContent = show(parseFloat(s.value)); });
   s.addEventListener("change", () => set(parseFloat(s.value)));
   const wrap = el("span", "sctl");
   wrap.append(s, out);
   return wrap;
+}
+function mkText(value, placeholder, onSave, opts) {
+  const box = el("input", "txtbox" + ((opts && opts.cls) ? " " + opts.cls : ""));
+  box.type = (opts && opts.type) || "text";
+  box.value = value || "";
+  box.placeholder = placeholder || "";
+  box.spellcheck = false;
+  box.autocomplete = "off";
+  if (opts && opts.label) box.setAttribute("aria-label", opts.label);
+  box.addEventListener("change", () => onSave(box.value.trim(), box));
+  box.addEventListener("keydown", (e) => { if (e.key === "Enter") box.blur(); });
+  return box;
 }
 function srow(name, why, ctl) {
   const r = el("div", "srow");
@@ -1910,38 +1924,55 @@ function srow(name, why, ctl) {
   r.append(l, ctl);
   return r;
 }
+const EQ_BANDS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+const EQ_PRESETS = [
+  ["Flat", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
+  ["Bass boost", [6, 5, 4, 2, 0, 0, 0, 0, 0, 0]],
+  ["Treble boost", [0, 0, 0, 0, 0, 1, 2, 4, 5, 6]],
+  ["Vocal", [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1]],
+  ["Loudness", [5, 4, 2, 0, -1, -1, 0, 2, 4, 5]],
+  ["Warm", [3, 3, 2, 1, 0, 0, -1, -1, -2, -2]],
+];
 async function screenSettings(root, token) {
   if (!S.settings) S.settings = (await IPC.call("settings.get")) || {};
+  if (token !== S.renderToken) return;
+  const [devices, info] = await Promise.all([
+    IPC.call("devices.list").catch(() => []),
+    IPC.call("app.info").catch(() => null),
+  ]);
   if (token !== S.renderToken) return;
   const st = S.settings;
   const wrap = el("div", "settings-wrap");
   wrap.appendChild(pageHead("Settings", "Everything stays on this computer"));
   const sec = (title, desc) => {
-    const s = el("div", "settings-section");
+    const s = el("section", "settings-section");
     s.appendChild(el("h3", "", esc(title)));
     if (desc) s.appendChild(el("p", "desc", esc(desc)));
     wrap.appendChild(s);
     return s;
   };
+  const ap0 = st.appearance || {};
+  const b = st.behaviour || {};
 
   /* appearance */
   const ap = sec("Appearance", "Dark only, the way the app is meant to look.");
   ap.appendChild(srow("Font", "Used across the whole app", mkCombo(
     ["FiraCode Nerd Font", "Fira Code", "Segoe UI", "Consolas", "Cascadia Code"].map((f) => ({ label: f, value: f })),
-    () => (st.appearance || {}).fontFamily || "FiraCode Nerd Font",
-    (v) => setSetting("appearance.fontFamily", v))));
+    () => ap0.fontFamily || "FiraCode Nerd Font",
+    (v) => setSetting("appearance.fontFamily", v), 196)));
   ap.appendChild(srow("Font weight", "How thick the letters are", mkCombo(
-    [400, 500, 600, 700].map((w) => ({ label: String(w), value: w })),
-    () => (st.appearance || {}).fontWeight || 500,
-    (v) => setSetting("appearance.fontWeight", v), 100)));
+    [[400, "Regular"], [500, "Medium"], [600, "Semi bold"], [700, "Bold"]].map(([w, l]) => ({ label: l, value: w })),
+    () => Number((st.appearance || {}).fontWeight) || 500,
+    (v) => setSetting("appearance.fontWeight", v), 196)));
   ap.appendChild(srow("Blur amount", "How strong the frosted glass is", mkSlider(16, 30, 1,
-    () => (st.appearance || {}).blur || 22, (v) => setSetting("appearance.blur", v), " px")));
+    () => ap0.blur || 22, (v) => setSetting("appearance.blur", v), " px")));
   ap.appendChild(srow("Zoom", "Ctrl with plus, minus or 0", mkSlider(50, 200, 10,
     () => Math.round(zoomNow() * 100), (v) => setZoom(v / 100), "%")));
   ap.appendChild(srow("Title bar", "Windows bar or the app's own bar", mkCombo(
     [{ label: "Windows title bar", value: "native" }, { label: "App's own bar", value: "app" }],
     () => ((st.appearance || {}).titleBar === "app" ? "app" : "native"),
-    (v) => setSetting("appearance.titleBar", v), 170)));
+    (v) => setSetting("appearance.titleBar", v), 196)));
+  ap.appendChild(srow("Show artwork", "Cover art in lists and rows", mkToggle(() => b.showArtwork !== false, (v) => setSetting("behaviour.showArtwork", v))));
 
   /* colours */
   const co = sec("Colours", "The accent on edges, hovers and highlights. Pick a preset or set your own.");
@@ -1949,7 +1980,7 @@ async function screenSettings(root, token) {
   const advanced = [];
   const paintPresets = () => {
     const c = colorsNow();
-    presetRow.querySelectorAll(".swatch").forEach((b) => b.classList.toggle("on", b.dataset.preset === c.preset));
+    presetRow.querySelectorAll(".swatch").forEach((x) => x.classList.toggle("on", x.dataset.preset === c.preset));
     advanced.forEach((f) => f());
   };
   const saveColors = (patch) => {
@@ -1957,13 +1988,13 @@ async function screenSettings(root, token) {
     paintPresets();
   };
   COLOR_PRESETS.forEach(([id, label, from, to]) => {
-    const b = el("button", "swatch");
-    b.dataset.preset = id;
-    b.title = label;
-    b.setAttribute("aria-label", label);
-    b.style.setProperty("--sw", `linear-gradient(135deg, ${from}, ${to})`);
-    b.addEventListener("click", () => saveColors({ preset: id, from, to }));
-    presetRow.appendChild(b);
+    const x = el("button", "swatch");
+    x.dataset.preset = id;
+    x.title = label;
+    x.setAttribute("aria-label", label);
+    x.style.setProperty("--sw", `linear-gradient(135deg, ${from}, ${to})`);
+    x.addEventListener("click", () => saveColors({ preset: id, from, to }));
+    presetRow.appendChild(x);
   });
   co.appendChild(srow("Preset", "Blue to mauve is the default", presetRow));
   const hexField = (key, label) => {
@@ -1973,7 +2004,7 @@ async function screenSettings(root, token) {
     box.maxLength = 7;
     box.spellcheck = false;
     box.setAttribute("aria-label", label);
-    const paint = () => { const v = colorsNow()[key]; box.value = v.toUpperCase(); chip.style.background = v; box.classList.remove("bad"); };
+    const paint = () => { const v = colorsNow()[key]; box.value = v.toUpperCase(); chip.style.setProperty("--chip", v); box.classList.remove("bad"); };
     paint();
     advanced.push(paint);
     box.addEventListener("change", () => {
@@ -1985,8 +2016,7 @@ async function screenSettings(root, token) {
     w.append(chip, box);
     return w;
   };
-  co.appendChild(el("div", "sdiv"));
-  co.appendChild(el("div", "ssub", "Advanced"));
+  co.appendChild(el("div", "ssub", "Your own colours"));
   co.appendChild(srow("Gradient start", "The first colour of every edge and hover", hexField("from", "Gradient start colour")));
   co.appendChild(srow("Gradient end", "The second colour of every edge and hover", hexField("to", "Gradient end colour")));
   co.appendChild(srow("Fill", "The dark colour behind docks and fields", hexField("fill", "Fill colour")));
@@ -1995,7 +2025,7 @@ async function screenSettings(root, token) {
   co.appendChild(srow("Glass strength", "How much the window frosts what sits behind it", glassSl));
   const reset = el("button", "btn small", "Reset colours");
   reset.addEventListener("click", () => saveColors(Object.assign({}, COLOR_DEFAULT)));
-  co.appendChild(srow("Reset", "Back to blue to mauve and the default glass", reset));
+  co.appendChild(srow("Start again", "Back to blue to mauve and the default glass", reset));
   paintPresets();
 
   /* playbar layout */
@@ -2005,9 +2035,9 @@ async function screenSettings(root, token) {
   [["np", "Song info", "Artwork, title, heart and stars"], ["controls", "Play controls", "Shuffle, back, play, next and loop"], ["utils", "Volume and extras", "Sleep, speed, volume, queue and mini player"]].forEach(([g, name, why]) => {
     const c = mkCombo(spots, () => barLayoutNow()[g], (v) => {
       setBarSlot(g, v);
-      barCombos.forEach(([og, oc]) => { const o = spots.find((x) => x.value === barLayoutNow()[og]); oc.textContent = o ? o.label : ""; });
-    }, 110);
-    barCombos.push([g, c]);
+      barCombos.forEach((oc) => oc.refresh());
+    }, 120);
+    barCombos.push(c);
     pl.appendChild(srow(name, why, c));
   });
 
@@ -2019,101 +2049,144 @@ async function screenSettings(root, token) {
   mo.appendChild(srow("Speed", "Follows the speed the rest of your apps use", mkCombo(
     [["follow", "Follow the global speed"], ["veryquick", "Very quick"], ["quick", "Quick"], ["normal", "Normal"], ["relaxed", "Relaxed"], ["slow", "Slow"]]
       .map(([v, l]) => ({ label: l, value: v })),
-    () => m.speed || "follow", (v) => setSetting("motion.speed", v))));
-  mo.appendChild(el("div", "sdiv"));
-  [["windows", "Main window"], ["menus", "Menus and context menus"], ["tooltips", "Tooltips"], ["toasts", "Toasts"], ["dialogs", "Dialogs"], ["panels", "Side panels and drawers"], ["pages", "Page changes"]].forEach(([k, label]) => {
+    () => m.speed || "follow", (v) => setSetting("motion.speed", v), 200)));
+  mo.appendChild(el("div", "ssub", "Where it plays"));
+  [["windows", "Main window"], ["menus", "Menus and right-click menus"], ["tooltips", "Tooltips"], ["toasts", "Pop-up messages"], ["dialogs", "Dialogs"], ["panels", "Side panels and drawers"], ["pages", "Page changes"]].forEach(([k, label]) => {
     mo.appendChild(srow(label, "", mkToggle(
       () => (m.surfaces || {})[k] !== false, (v) => {
         const s = Object.assign({}, m.surfaces || {}); s[k] = v;
+        m.surfaces = s;
         setSetting("motion.surfaces", s);
       })));
   });
 
-  /* behaviour */
-  const be = sec("Behaviour", "");
-  const b = st.behaviour || {};
-  be.appendChild(srow("Enqueue by default", "Double click adds to the queue instead of playing now", mkToggle(() => b.enqueueByDefault, (v) => setSetting("behaviour.enqueueByDefault", v))));
-  be.appendChild(srow("Gapless", "No silence between songs in an album", mkToggle(() => b.gapless !== false, (v) => setSetting("behaviour.gapless", v))));
-  be.appendChild(srow("Fade when playing or pausing", "Ease the volume in and out when you start or pause", mkToggle(() => !!b.playbackFades, (v) => setSetting("behaviour.playbackFades", v))));
-  be.appendChild(srow("Crossfade", "Blend the end of one song into the next", mkSlider(0, 12, 1, () => b.crossfade || 0, (v) => setSetting("behaviour.crossfade", v), " s")));
-  be.appendChild(srow("Show artwork", "Cover art in lists and rows", mkToggle(() => b.showArtwork !== false, (v) => setSetting("behaviour.showArtwork", v))));
-  be.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
-  be.appendChild(srow("Send listens to Last.fm", "Uses the saved Last.fm session", mkToggle(() => b.scrobbleLastfm ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleLastfm", v))));
-  be.appendChild(srow("Send listens to ListenBrainz", "Uses the saved ListenBrainz token", mkToggle(() => b.scrobbleListenbrainz ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleListenbrainz", v))));
-  be.appendChild(srow("Show listening activity on Discord", "Shows the song on your profile", mkToggle(() => st.discord_enabled, (v) => setSetting("discord_enabled", v))));
-  const discordId = el("input", "txtbox");
-  discordId.inputMode = "numeric";
-  discordId.maxLength = 20;
-  discordId.pattern = "[0-9]{17,20}";
-  discordId.value = st.discord_application_id || "";
-  discordId.setAttribute("aria-label", "Discord application ID");
-  discordId.addEventListener("change", () => {
-    discordId.value = discordId.value.trim();
-    if (discordId.reportValidity()) setSetting("discord_application_id", discordId.value);
+  /* playback */
+  const pb = sec("Playback", "How songs start, end and flow into each other.");
+  pb.appendChild(srow("Gapless", "No silence between songs in an album", mkToggle(() => b.gapless !== false, (v) => setSetting("behaviour.gapless", v))));
+  pb.appendChild(srow("Crossfade", "Blend the end of one song into the next", mkSlider(0, 12, 1, () => b.crossfade || 0, (v) => setSetting("behaviour.crossfade", v), "", (v) => (v ? v + " s" : "Off"))));
+  pb.appendChild(srow("Fade when playing or pausing", "Ease the volume in and out when you start or pause", mkToggle(() => !!b.playbackFades, (v) => setSetting("behaviour.playbackFades", v))));
+  pb.appendChild(srow("Even out loudness", "Uses the loudness saved in each file", mkCombo(
+    [{ label: "Off", value: "off" }, { label: "Per song", value: "track" }, { label: "Per album", value: "album" }],
+    () => (["track", "album"].includes(st.replaygain) ? st.replaygain : "off"),
+    (v) => setSetting("replaygain", v), 120)));
+  pb.appendChild(srow("Loudness boost", "Raise or lower every song after evening out", mkSlider(-15, 15, 1,
+    () => st.preamp_db || 0, (v) => setSetting("preamp_db", v), "", (v) => (v > 0 ? "+" : "") + v + " dB")));
+  pb.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
+  pb.appendChild(srow("Add to queue on double click", "Instead of playing the song straight away", mkToggle(() => b.enqueueByDefault, (v) => setSetting("behaviour.enqueueByDefault", v))));
+
+  /* sound */
+  const so = sec("Sound", "Where the sound goes and how it is shaped.");
+  const devList = Array.isArray(devices) ? devices : [];
+  const sysDefault = devList.find((d) => d.default);
+  const devOpts = [{ label: sysDefault ? "System default (" + sysDefault.name + ")" : "System default", value: "" }]
+    .concat(devList.map((d) => ({ label: d.name, value: d.id })));
+  so.appendChild(srow("Output device", "Follows Windows unless you pick one", mkCombo(devOpts,
+    () => { const cur = (st.advanced || {}).outputDevice; return devList.some((d) => d.id === cur) ? cur : ""; },
+    (v) => {
+      setSetting("advanced.outputDevice", v);
+      const d = devList.find((x) => x.id === v);
+      IPC.call("devices.set", { id: v, name: d ? d.name : null });
+    }, 260)));
+  const eq = st.eq || (st.eq = {});
+  const gains = (Array.isArray(eq.gains) && eq.gains.length === 10) ? eq.gains.slice() : new Array(10).fill(0);
+  const eqSend = (enabled, preset) => {
+    eq.enabled = enabled; eq.preset = preset; eq.gains = gains.slice();
+    IPC.call("eq.set", { enabled, preset, gains: gains.slice() });
+  };
+  const bandBox = el("div", "eq-bands");
+  const bandInputs = [];
+  EQ_BANDS.forEach((label, i) => {
+    const cell = el("div", "eq-band");
+    const s = el("input", "sliderbox");
+    s.type = "range"; s.min = -12; s.max = 12; s.step = 1; s.value = gains[i] || 0;
+    s.setAttribute("aria-label", label + " hertz");
+    const out = el("span", "eq-val", (gains[i] > 0 ? "+" : "") + (gains[i] || 0));
+    s.addEventListener("input", () => { const v = parseFloat(s.value); out.textContent = (v > 0 ? "+" : "") + v; });
+    s.addEventListener("change", () => {
+      gains[i] = parseFloat(s.value);
+      eqSend(true, "Custom");
+      presetCombo.refresh();
+    });
+    bandInputs.push([s, out]);
+    cell.append(el("span", "eq-hz", esc(label)), s, out);
+    bandBox.appendChild(cell);
   });
-  be.appendChild(srow("Discord application ID", "Use the ID registered for this music player", discordId));
+  const presetCombo = mkCombo(
+    EQ_PRESETS.map(([n]) => ({ label: n, value: n })).concat([{ label: "Your own", value: "Custom" }]),
+    () => { const m = EQ_PRESETS.find(([n]) => n.toLowerCase() === String(eq.preset || "").toLowerCase()); return m ? m[0] : "Custom"; },
+    (v) => {
+      const p = EQ_PRESETS.find(([n]) => n === v);
+      if (!p) return;
+      p[1].forEach((g, i) => { gains[i] = g; bandInputs[i][0].value = g; bandInputs[i][1].textContent = (g > 0 ? "+" : "") + g; });
+      eqSend(true, v);
+    }, 150);
+  const presetRowEl = srow("Equaliser preset", "Pick a shape, or drag the bands below", presetCombo);
+  const showEq = (on) => { presetRowEl.hidden = !on; bandBox.hidden = !on; };
+  so.appendChild(srow("Equaliser", "Ten bands, from deep bass to shimmer", mkToggle(() => !!eq.enabled, (v) => {
+    eqSend(v, eq.preset || "Flat");
+    showEq(v);
+  })));
+  so.append(presetRowEl, bandBox);
+  showEq(!!eq.enabled);
+
+  /* window and tray */
+  const wi = sec("Window and tray", "What happens when you close, minimise or start the computer.");
+  wi.appendChild(srow("Start with Windows", "Opens quietly in the tray when you sign in", mkToggle(() => !!st._startup, (v) => {
+    st._startup = v;
+    IPC.call("app.startup", { on: v }).catch(() => { st._startup = !v; toast("error", "Could not change start up", "Windows said no. Try again in a moment."); renderPage(); });
+  })));
+  wi.appendChild(srow("Start hidden", "Open in the tray instead of on screen", mkToggle(() => !!st.start_hidden, (v) => setSetting("start_hidden", v))));
+  wi.appendChild(srow("Close to the tray", "The close button hides the window and music keeps playing", mkToggle(() => !!st.close_to_tray, (v) => setSetting("close_to_tray", v))));
+  wi.appendChild(srow("Minimise to the tray", "Minimising hides the window instead of leaving it on the taskbar", mkToggle(() => !!st.minimize_to_tray, (v) => setSetting("minimize_to_tray", v))));
+
+  /* listening and sharing */
+  const sh = sec("Listening history and Discord", "Share what you play. Nothing is sent until you turn it on.");
+  sh.appendChild(srow("Send listens to Last.fm", "Uses the saved Last.fm session", mkToggle(() => b.scrobbleLastfm ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleLastfm", v))));
+  sh.appendChild(srow("Send listens to ListenBrainz", "Uses the token below", mkToggle(() => b.scrobbleListenbrainz ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleListenbrainz", v))));
+  const lbBox = mkText("", st.listenbrainzSaved ? "Saved. Paste to replace" : "Paste your ListenBrainz token", (v, box) => {
+    if (!v) return;
+    IPC.call("settings.set", { key: "listenbrainz_token", value: v });
+    st.listenbrainzSaved = true;
+    box.value = "";
+    box.placeholder = "Saved. Paste to replace";
+    toast("ok", "ListenBrainz token saved", "Listens go to your profile from the next song.");
+  }, { type: "password", label: "ListenBrainz token", cls: "wide" });
+  sh.appendChild(srow("ListenBrainz token", "From your ListenBrainz profile page", lbBox));
+  sh.appendChild(el("div", "ssub", "Discord"));
+  sh.appendChild(srow("Show what you play on Discord", "The song, artist, cover and time left, on your profile", mkToggle(() => st.discord_enabled, (v) => setSetting("discord_enabled", v))));
 
   /* online */
   const on = sec("Online", "Search further than your library and bring songs in.");
   const o = st.online || {};
   on.appendChild(srow("Soulseek search", "Needs slskd running on this computer", mkToggle(() => o.slskd !== false, (v) => setSetting("online.slskd", v))));
+  on.appendChild(srow("Soulseek address", "Where slskd listens", mkText(o.slskdAddress || "127.0.0.1:5030", "127.0.0.1:5030", (v, box) => {
+    if (!/^[\w.-]+(:\d{1,5})?$|^https?:\/\/\S+$/.test(v)) { box.classList.add("bad"); return; }
+    box.classList.remove("bad");
+    setSetting("online.slskdAddress", v);
+  }, { label: "Soulseek address", cls: "wide" })));
   on.appendChild(srow("Video search", "Stream or download from video sites", mkToggle(() => o.youtube !== false, (v) => setSetting("online.youtube", v))));
   on.appendChild(srow("Downloads folder", "Where downloads land", (() => {
     const w = el("span", "sctl");
     const t = el("span", "folder-path", esc(o.downloadsFolder || "Music\\Seamless Music Player\\Downloads"));
+    t.title = o.downloadsFolder || "";
     const pick = el("button", "btn small", "Change");
     pick.addEventListener("click", async () => {
       const res = await IPC.call("library.addFolder", {});
-      if (res && res.path) { setSetting("online.downloadsFolder", res.path); t.textContent = res.path; }
+      if (res && res.path) { setSetting("online.downloadsFolder", res.path); t.textContent = res.path; t.title = res.path; }
     });
     w.append(t, pick);
     return w;
   })()));
 
-  /* advanced */
-  const adv = sec("Advanced", "");
-  const devices = await IPC.call("devices.list");
-  if (token !== S.renderToken) return;
-  const a = st.advanced || {};
-  adv.appendChild(srow("Output device", "", mkCombo(
-    (devices || []).map((d) => ({ label: d.name, value: d.id })),
-    () => a.outputDevice || (devices && devices[0] && devices[0].id),
-    (v) => { setSetting("advanced.outputDevice", v); IPC.call("devices.set", { id: v }); }, 220)));
-  const eq = st.eq || {};
-  adv.appendChild(srow("Equaliser", "Ten bands, from deep to shimmer", mkToggle(() => eq.enabled, (v) => {
-    setSetting("eq.enabled", v);
-    IPC.call("eq.set", { enabled: v, preset: eq.preset || "flat", gains: eq.gains || new Array(10).fill(0) });
-    renderPage();
-  })));
-  if (eq.enabled) {
-    const bandRow = el("div", "srow");
-    bandRow.style.flexWrap = "wrap";
-    const bands = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
-    const gains = eq.gains || new Array(10).fill(0);
-    bands.forEach((label, i) => {
-      const cell = el("div");
-      cell.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:4px;font-size:10px;color:var(--ov1)";
-      const s = el("input", "sliderbox");
-      s.style.width = "76px";
-      s.type = "range"; s.min = -12; s.max = 12; s.step = 1; s.value = gains[i] || 0;
-      const out = el("span", "", (gains[i] || 0) + " dB");
-      s.addEventListener("change", () => {
-        gains[i] = parseFloat(s.value);
-        out.textContent = gains[i] + " dB";
-        IPC.call("eq.set", { enabled: true, preset: eq.preset || "custom", gains });
-      });
-      cell.append(s, out, el("span", "", label));
-      bandRow.appendChild(cell);
-    });
-    adv.appendChild(bandRow);
-  }
-  const info = await IPC.call("app.info");
-  if (token !== S.renderToken) return;
-  adv.appendChild(srow("About", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "", (() => {
+  /* about */
+  const ab = sec("About", "");
+  ab.appendChild(srow("Seamless Music Player", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "", (() => {
     const w = el("span", "sctl");
     const rescan = el("button", "btn small", "Rescan library");
     rescan.addEventListener("click", async () => { await IPC.call("library.rescan", {}); toast("ok", "Rescan started", "New songs show up as they are found."); });
-    w.appendChild(rescan);
+    const folders = el("button", "btn small", "Music folders");
+    folders.addEventListener("click", () => nav("folders"));
+    w.append(folders, rescan);
     return w;
   })()));
   root.appendChild(wrap);

@@ -1,6 +1,6 @@
 [package]
 name = "seamless-music-player"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Seamless Music Player: a fast Windows music player with a library, gapless playback, crossfade, EQ, lyrics, scrobbling, Discord status and online search, for Windows."

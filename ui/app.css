@@ -285,22 +285,8 @@ img { -webkit-user-drag: none; user-select: none; }
 .search-input:focus-visible { box-shadow: none; border-radius: 0; }
 .search-input::placeholder { color: var(--ov0); }
 
-/* gradient ring for buttons and combos */
-.btn::before, .combo::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: var(--edge-width);
-  background: var(--grad);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-          mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-          mask-composite: exclude;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 150ms ease-out;
-}
+/* Buttons and combos: a real 2px edge on two background layers, grey at
+   rest and blue to mauve on hover. The fill never changes (owner, 2026-12-03). */
 
 /* ---------- icons ---------- */
 .ic {
@@ -402,25 +388,24 @@ img { -webkit-user-drag: none; user-select: none; }
 .chip.on .count { background: rgba(17, 17, 27, 0.25); }
 
 .btn {
+  --b-fill: var(--base);
   position: relative;
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
   display: inline-flex; align-items: center; gap: 6px;
   height: 30px; padding: 0 14px;
   border-radius: 9px;
-  background: rgba(24, 24, 37, 0.7);
+  border: var(--edge-width) solid transparent;
+  background: linear-gradient(var(--b-fill), var(--b-fill)) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
   color: var(--text);
   font-size: 12px;
   white-space: nowrap;
-  transition: background-color 150ms ease-out, box-shadow 150ms ease-out, color 150ms ease-out;
+  transition: color 150ms ease-out;
 }
-.btn:hover { background: var(--card-hover); color: var(--text); }
-.btn:hover::before { opacity: 1; }
+.btn:hover { background: linear-gradient(var(--b-fill), var(--b-fill)) padding-box, var(--grad) border-box; color: var(--text); }
 .btn.primary {
   border: var(--edge-width) solid transparent;
   background: var(--grad) padding-box, linear-gradient(135deg, #b4befe, #f5c2e7) border-box;
   color: var(--crust); font-weight: 600; box-shadow: none;
 }
-.btn.primary::before { display: none; }
 .btn.primary:hover { box-shadow: var(--glow); filter: brightness(1.08); }
 .btn.small { height: 26px; padding: 0 11px; font-size: 11px; color: var(--sub0); }
 .btn.small:hover { color: var(--text); }
@@ -764,34 +749,49 @@ img { -webkit-user-drag: none; user-select: none; }
 .folder-tools { margin-left: auto; display: flex; gap: 4px; }
 
 /* ---------- settings ---------- */
-.settings-wrap { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.settings-wrap > .page-head { grid-column: 1 / -1; }
+/* Two packed columns: each box sits under the one before it, so a short box
+   never leaves an empty hole beside a tall one (owner, 2026-12-03). */
+.settings-wrap { width: 100%; columns: 2; column-gap: 14px; }
+.settings-wrap > .page-head { column-span: all; margin-bottom: 14px; }
 .settings-section {
   min-width: 0;
-  padding: 16px 18px;
+  display: block;
+  break-inside: avoid;
+  margin: 0 0 14px;
+  padding: 14px 16px 10px;
   border-radius: 12px;
+  border: var(--edge-width) solid var(--edge);
   background: rgba(24, 24, 37, 0.55);
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
+  background-clip: padding-box;
 }
 .settings-section > h3 { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
 .settings-section > p.desc { color: var(--ov1); font-size: 12px; margin-bottom: 8px; }
+/* One edge per panel: rows sit flat on the panel with a straight 1px line
+   between them. No row fill, no rounded divider that curls at the ends. */
 .srow {
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  min-height: 40px; padding: 5px 10px;
-  border-radius: 9px;
-  background: transparent;
-  transition: background-color 150ms ease-out;
+  min-height: 44px; padding: 6px 2px;
 }
-/* One edge per panel: rows inside a settings panel get a fill and a faint
-   divider, never a second ring of their own. */
-.srow:hover { background: var(--hover-fill); }
-.srow + .srow { margin-top: 2px; box-shadow: 0 -1px 0 rgba(69, 71, 90, 0.45); }
-.srow:hover + .srow, .srow + .srow:hover { box-shadow: none; }
-.srow .slabel { min-width: 0; }
+.srow + .srow { border-top: 1px solid rgba(69, 71, 90, 0.45); }
+.srow[hidden] { display: none; }
+.srow .slabel { min-width: 0; flex: 1 1 auto; }
 .srow .slabel .name { font-size: 13px; }
 .srow .slabel .why { color: var(--ov1); font-size: 11px; margin-top: 1px; }
 .srow .sctl { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
 .sdiv { height: 1px; background: rgba(69, 71, 90, 0.6); margin: 6px 0; }
+.srow .sctl .folder-path { max-width: 260px; }
+.srow .sctl > .r-meta { min-width: 44px; text-align: right; }
+.txtbox.wide { width: 240px; }
+.eq-bands {
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 12px;
+  padding: 10px 2px 12px;
+  border-top: 1px solid rgba(69, 71, 90, 0.45);
+}
+.eq-bands[hidden] { display: none; }
+.eq-band { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; }
+.eq-band .sliderbox { width: 100%; }
+.eq-hz { color: var(--sub0); font-size: 11px; }
+.eq-val { color: var(--ov1); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 .seg {
   display: inline-flex; gap: 2px; padding: 2px;
@@ -806,38 +806,36 @@ img { -webkit-user-drag: none; user-select: none; }
 .seg button.on { background: var(--grad); color: var(--crust); font-weight: 600; }
 
 .combo {
+  --c-fill: var(--mantle);
   position: relative;
   height: 30px; min-width: 150px;
   padding: 0 30px 0 12px;
   border-radius: 10px;
-  background: rgba(24, 24, 37, 0.55);
+  border: var(--edge-width) solid transparent;
+  background: linear-gradient(var(--c-fill), var(--c-fill)) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
   color: var(--text);
-  display: inline-flex; align-items: center;
+  display: inline-block; line-height: calc(30px - 2 * var(--edge-width)); text-align: left;
   font-size: 12px;
   white-space: nowrap;
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
+  max-width: 260px; overflow: hidden; text-overflow: ellipsis;
   cursor: pointer;
-  transition: background-color 150ms ease-out;
 }
-.combo:hover { background: rgba(49, 50, 68, 0.55); }
+.combo:hover, .combo.open { background: linear-gradient(var(--c-fill), var(--c-fill)) padding-box, var(--grad) border-box; }
 .combo::after {
   content: ""; position: absolute; right: 10px; top: 50%;
   width: 7px; height: 7px;
   border-right: 1.6px solid var(--blue); border-bottom: 1.6px solid var(--blue);
   transform: translateY(-70%) rotate(45deg);
 }
-.combo.open { background: rgba(17, 17, 27, 0.7); }
-.combo.open::before { opacity: 1; }
 
 .tog {
   position: relative; flex: none;
   width: 40px; height: 20px; border-radius: 999px;
-  border: var(--edge-width) solid var(--edge);
-  background: rgba(17, 17, 27, 0.7);
-  transition: background-color 150ms ease-out, border-color 150ms ease-out;
+  border: var(--edge-width) solid transparent;
+  background: linear-gradient(var(--crust), var(--crust)) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
   cursor: pointer;
 }
-.tog:hover { background: rgba(49, 50, 68, 0.7); }
+.tog:hover { background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box; }
 .tog::after {
   content: ""; position: absolute; top: 2px; left: 2px;
   width: 14px; height: 14px; border-radius: 999px;
@@ -876,11 +874,12 @@ img { -webkit-user-drag: none; user-select: none; }
 .swatch.on { background: var(--sw) padding-box, linear-gradient(var(--text), var(--text)) border-box; }
 .hexfield { gap: 8px; }
 .hexchip {
-  width: 22px; height: 22px; border-radius: 7px; flex: none;
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
+  width: 24px; height: 24px; border-radius: 8px; flex: none;
+  border: var(--edge-width) solid transparent;
+  background: linear-gradient(var(--chip, var(--base)), var(--chip, var(--base))) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
 }
 .txtbox.hexbox { min-width: 0; width: 96px; font-variant-numeric: tabular-nums; text-transform: uppercase; }
-.ssub { color: var(--sub0); font-size: 12px; font-weight: 600; margin: 4px 10px 4px; }
+.ssub { color: var(--sub0); font-size: 12px; font-weight: 600; margin: 10px 2px 2px; }
 
 .sliderbox {
   -webkit-appearance: none; appearance: none;
@@ -1514,9 +1513,10 @@ body.toastpage .toast::after {
 @keyframes ppout-side { to { opacity: 0; transform: translateX(-8px); } }
 
 /* ---------- narrow width ---------- */
+@media (max-width: 1040px) {
+  .settings-wrap { columns: 1; }
+}
 @media (max-width: 760px) {
-  .settings-wrap { grid-template-columns: minmax(0, 1fr); }
-  .settings-wrap > .page-head { grid-column: auto; }
   .srow { gap: 10px; }
 }
 
@@ -1534,6 +1534,12 @@ body.toastpage .toast::after {
   .banner { flex-direction: column; align-items: flex-start; gap: 12px; }
   .tbl-row .c-rate, .tbl-row .c-plays, .tbl-row .c-album, .tbl-row .c-date { display: none; }
   .tbl-head .c-rate, .tbl-head .c-plays, .tbl-head .c-album, .tbl-head .c-date { display: none; }
+  /* Settings rows: the control drops under its label and keeps to the row. */
+  .srow { flex-wrap: wrap; }
+  .srow > .combo, .srow > .txtbox, .srow > .sctl { margin-left: auto; max-width: 100%; min-width: 0 !important; }
+  .srow > .combo { overflow: hidden; text-overflow: ellipsis; }
+  .srow .sctl .folder-path { max-width: 160px; }
+  .eq-bands { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* While the main window fades in or out it is layered, so the glass is off for
