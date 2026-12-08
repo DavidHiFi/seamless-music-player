@@ -1008,6 +1008,7 @@ async function screenSongs(root, token) {
     const kids = layer.children;
     if (kids.length !== nodes.length || nodes.some((n, k) => kids[k] !== n)) layer.replaceChildren(...nodes);
     built = next;
+    markKbd();
   };
   let raf = 0;
   scroll.addEventListener("scroll", () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); });
@@ -1158,6 +1159,75 @@ function markSelection() {
   document.querySelectorAll("#page .tbl-row[data-id]").forEach((r) => {
     r.classList.toggle("sel", S.selection.has(Number(r.dataset.id)));
   });
+}
+/* ---------- keyboard row cursor (songs table and song lists) ----------
+   Up and Down move a cursor row that wears the blue to mauve edge, Home, End,
+   Page Up and Page Down jump, Enter and Space play it. On the songs table the
+   cursor row is also the selection, and Shift extends it. */
+const KB = { key: "", idx: -1 };
+function markKbd() {
+  document.querySelectorAll("#page .tbl-row.kbd, #page .row.kbd").forEach((r) => r.classList.remove("kbd"));
+  if (KB.idx < 0) return;
+  const r = document.querySelector("#page .tbl-scroll")
+    ? document.querySelector(`#page .tbl-row[data-i="${KB.idx}"]`)
+    : document.querySelectorAll("#page .row[data-id]")[KB.idx];
+  if (r) r.classList.add("kbd");
+}
+function kbdKey(e) {
+  if (!["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter", " "].includes(e.key)) return;
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  if (popupTokenNow != null || S.mini || S.np || S.queueOpen || (S.online && S.online.open)) return;
+  const t = e.target, tag = t && t.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+  const act = e.key === "Enter" || e.key === " ";
+  if (act && tag === "BUTTON") return;
+  const scroll = document.querySelector("#page .tbl-scroll");
+  const rows = scroll ? null : [...document.querySelectorAll("#page .row[data-id]")];
+  const total = scroll ? S.songs.total : rows.length;
+  if (!total) return;
+  const pk = S.page + "|" + JSON.stringify(S.params || {});
+  if (KB.key !== pk) { KB.key = pk; KB.idx = -1; }
+  let i = KB.idx;
+  if (i < 0 && scroll && S.anchor != null) i = S.anchor;
+  if (act) {
+    if (i < 0 || KB.idx < 0) return;
+    if (scroll) {
+      e.preventDefault();
+      if (enqueueByDefault()) { const s = S.songs.cache.get(i); if (s) addToQueue([s.id]); }
+      else playFromList(null, i);
+    } else if (rows[i] && rows[i].classList.contains("kbd")) {
+      e.preventDefault();
+      rows[i].dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    }
+    return;
+  }
+  const step = scroll ? Math.max(1, Math.floor((scroll.clientHeight || 300) / ROW_H) - 1) : 8;
+  const from = Math.max(i, 0);
+  if (e.key === "ArrowDown") i = i < 0 ? 0 : Math.min(total - 1, i + 1);
+  else if (e.key === "ArrowUp") i = i < 0 ? 0 : Math.max(0, i - 1);
+  else if (e.key === "Home") i = 0;
+  else if (e.key === "End") i = total - 1;
+  else if (e.key === "PageDown") i = Math.min(total - 1, from + step);
+  else i = Math.max(0, from - step);
+  e.preventDefault();
+  KB.idx = i;
+  if (scroll) {
+    const top = i * ROW_H, st = scroll.scrollTop, vh = scroll.clientHeight || 600;
+    if (top < st) scroll.scrollTop = top;
+    else if (top + ROW_H > st + vh) scroll.scrollTop = top + ROW_H - vh;
+    const s = S.songs.cache.get(i);
+    if (s) {
+      if (e.shiftKey && S.anchor != null) {
+        const a = Math.min(S.anchor, i), b = Math.max(S.anchor, i);
+        S.selection.clear();
+        for (let k = a; k <= b; k++) { const x = S.songs.cache.get(k); if (x) S.selection.add(x.id); }
+      } else { S.selection.clear(); S.selection.add(s.id); S.anchor = i; }
+      markSelection();
+    }
+  } else if (rows[i]) {
+    rows[i].scrollIntoView({ block: "nearest" });
+  }
+  markKbd();
 }
 /* Plays a list from one song. With no list it plays the songs table in its
    current order: the table only holds the rows seen so far, so when rows are
@@ -2717,6 +2787,7 @@ function wireControls() {
       else popupClose();
     }
   });
+  document.addEventListener("keydown", kbdKey);
   document.addEventListener("mousedown", (e) => {
     if (popupTokenNow != null) popupClose();
     if (S.online.open && !e.target.closest("#onlinePanel") && !e.target.closest("#searchBox")) { S.online.open = false; closePop($("#onlinePanel"), "right"); const u = document.querySelector(".online-underlay"); if (u) closePop(u, "right", true); }

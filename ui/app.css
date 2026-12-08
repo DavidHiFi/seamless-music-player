@@ -489,6 +489,7 @@ img { -webkit-user-drag: none; user-select: none; }
 .row.sel::before { background: var(--row-sel); }
 .row.sel::after { background: var(--edge-2); opacity: 1; }
 .row.sel:hover::after { background: var(--grad); }
+.row.kbd::after { background: var(--grad); opacity: 1; }
 .row.playing .r-name { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .row.playing .r-num { color: var(--blue); }
 
@@ -646,6 +647,8 @@ img { -webkit-user-drag: none; user-select: none; }
 .tbl-row.sel > div:first-child::before { background: var(--row-sel); }
 .tbl-row.sel > div:first-child::after { background: var(--edge-2); opacity: 1; }
 .tbl-row.sel:hover > div:first-child::after { background: var(--grad); }
+/* keyboard cursor: the same 2px blue to mauve edge as hover, no fill change */
+.tbl-row.kbd > div:first-child::after { background: var(--grad); opacity: 1; }
 .tbl-row .c-num { color: var(--ov0); }
 .tbl-row .c-title { color: var(--text); }
 .tbl-row .art-mini { width: 22px; height: 22px; border-radius: 4px; object-fit: cover; background: var(--s0); flex: none; }
