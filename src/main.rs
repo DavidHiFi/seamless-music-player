@@ -687,6 +687,43 @@ type Proxy = tao::event_loop::EventLoopProxy<UserEvent>;
 /// window itself: the longest close (240 ms at "slow") plus slack.
 const POPUP_HIDE_GRACE: Duration = Duration::from_millis(420);
 
+/// Up to three toasts show at once, each in its own glass window.
+const TOAST_SLOTS: usize = 3;
+
+struct ToastSlot {
+    win: Window,
+    view: WebView,
+    w: i32,
+    h: i32,
+    /// Higher is newer; the newest sits at the bottom of the stack.
+    seq: u64,
+    /// Bumped on every new toast, so a replaced toast's messages are ignored.
+    gen: u64,
+    key: String,
+    live: bool,
+    sized: bool,
+}
+
+/// Where each measured toast sits: centred on the main window, the newest
+/// 116 px above its bottom edge, older ones stacked above with an 8 px gap.
+fn toast_places(window: &Window, zoom: f64, toasts: &[ToastSlot]) -> Vec<Option<(i32, i32)>> {
+    let scale = window.scale_factor() * zoom;
+    let o = window.inner_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
+    let s = window.inner_size();
+    let mut order: Vec<usize> = (0..toasts.len()).filter(|&i| toasts[i].live && toasts[i].sized).collect();
+    order.sort_by(|a, b| toasts[*b].seq.cmp(&toasts[*a].seq));
+    let gap = (8.0 * scale).round() as i32;
+    let mut bottom = o.1 + s.height as i32 - (116.0 * scale).round() as i32;
+    let mut out = vec![None; toasts.len()];
+    for i in order {
+        let t = &toasts[i];
+        let y = bottom - t.h;
+        out[i] = Some((o.0 + (s.width as i32 - t.w) / 2, y));
+        bottom = y - gap;
+    }
+    out
+}
+
 /// What the window itself shows from the Appearance settings: page zoom,
 /// glass strength (0 to 100) and whether the native Windows title bar is on.
 #[derive(Clone, Copy, PartialEq)]
@@ -1027,44 +1064,55 @@ fn main() {
     let mut pending = popup::Pending::default();
     let mut popup_kind = String::new();
 
-    // The toast window: same glass, never takes focus, sits above the
-    // playback bar in the middle of the main window.
-    let toast_window = WindowBuilder::new()
-        .with_title("Seamless Music Player Toast")
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_visible(false)
-        .with_resizable(false)
-        .with_focused(false)
-        .with_inner_size(PhysicalSize::new(260u32, 60u32))
-        .with_skip_taskbar(true)
-        .with_owner_window(window.hwnd())
-        .with_undecorated_shadow(false)
-        .build(&event_loop)
-        .expect("toast window");
-    popup::make_no_activate(toast_window.hwnd());
-    popup::glass(toast_window.hwnd(), popup::TINT);
-    popup::strip_frame(toast_window.hwnd());
-    let toast_ipc = event_loop.create_proxy();
-    let toast_view = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_url("smp://app/index.html?toast=1")
-        .with_transparent(true)
-        .with_devtools(false)
-        .with_default_context_menus(false)
-        .with_hotkeys_zoom(false)
-        .with_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>| {
-            serve_uri(req.uri().path())
-        })
-        .with_ipc_handler(move |req| {
-            let _ = toast_ipc.send_event(UserEvent::ToastIpc(req.into_body()));
-        })
-        .with_navigation_handler(move |url| app_nav_ok(&url))
-        .build(&toast_window)
-        .expect("toast webview");
+    // The toast windows: one glass window per toast, so nothing but the
+    // toast itself is ever glass (no sheet between two stacked toasts).
+    // Never takes focus; the stack sits above the playback bar in the
+    // middle of the main window, newest at the bottom.
+    let mut toasts: Vec<ToastSlot> = Vec::new();
+    for slot in 0..TOAST_SLOTS {
+        let win = WindowBuilder::new()
+            .with_title("Seamless Music Player Toast")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_resizable(false)
+            .with_focused(false)
+            .with_inner_size(PhysicalSize::new(260u32, 60u32))
+            .with_skip_taskbar(true)
+            .with_owner_window(window.hwnd())
+            .with_undecorated_shadow(false)
+            .build(&event_loop)
+            .expect("toast window");
+        popup::make_no_activate(win.hwnd());
+        popup::glass(win.hwnd(), popup::TINT);
+        popup::strip_frame(win.hwnd());
+        let toast_ipc = event_loop.create_proxy();
+        let view = WebViewBuilder::new_with_web_context(&mut ctx)
+            .with_url(format!("smp://app/index.html?toast=1&slot={slot}"))
+            .with_transparent(true)
+            .with_devtools(false)
+            .with_default_context_menus(false)
+            .with_hotkeys_zoom(false)
+            .with_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>| {
+                serve_uri(req.uri().path())
+            })
+            .with_ipc_handler(move |req| {
+                let _ = toast_ipc.send_event(UserEvent::ToastIpc(req.into_body()));
+            })
+            .with_navigation_handler(move |url| app_nav_ok(&url))
+            .build(&win)
+            .expect("toast webview");
+        toasts.push(ToastSlot { win, view, w: 0, h: 0, seq: 0, gen: 0, key: String::new(), live: false, sized: false });
+    }
+    let mut toast_seq: u64 = 0;
 
-    for v in [&webview, &popup_view, &toast_view] {
+    for v in [&webview, &popup_view].into_iter().chain(toasts.iter().map(|s| &s.view)) {
         let _ = v.zoom(look.zoom);
     }
+    // After a resize the main window's glass is set again once the size
+    // settles, so no part of it keeps the old size's sheet.
+    let mut glass_at: Option<Instant> = None;
+    let mut glass_size: (u32, u32) = (0, 0);
 
     let mut tray: Option<TrayIcon> = None;
     let item_show = MenuItem::with_id("show", "Show", true, None);
@@ -1094,7 +1142,13 @@ fn main() {
     event_loop.run(move |event, _, cf| {
         let now = Instant::now();
         let mut wake = now + Duration::from_millis(1000);
-        for t in [pending.reveal_at, pending.hide_by].into_iter().flatten() {
+        if glass_at.is_some_and(|t| now >= t) {
+            glass_at = None;
+            if window.is_visible() && !window.is_minimized() {
+                popup::main_glass(window.hwnd(), look.glass);
+            }
+        }
+        for t in [pending.reveal_at, pending.hide_by, glass_at].into_iter().flatten() {
             wake = wake.min(t.max(now));
         }
         *cf = ControlFlow::WaitUntil(wake);
@@ -1298,7 +1352,22 @@ fn main() {
                             // which is the desktop's live corner radius.
                             let mut args = v["args"].clone();
                             args["radius"] = json!(popup::corner_radius() as f64 / look.zoom);
-                            let _ = toast_view.evaluate_script(&format!(
+                            // Same key: that toast is replaced in place. Else a free
+                            // window, else the oldest one is reused.
+                            let key = args["key"].as_str().unwrap_or("").to_string();
+                            let i = toasts.iter().position(|s| s.live && !key.is_empty() && s.key == key)
+                                .or_else(|| toasts.iter().position(|s| !s.live))
+                                .unwrap_or_else(|| {
+                                    (0..toasts.len()).min_by_key(|&i| toasts[i].seq).unwrap_or(0)
+                                });
+                            toast_seq += 1;
+                            let s = &mut toasts[i];
+                            s.seq = toast_seq;
+                            s.gen += 1;
+                            s.key = key;
+                            s.live = true;
+                            args["gen"] = json!(s.gen);
+                            let _ = s.view.evaluate_script(&format!(
                                 "window.__smpToast&&window.__smpToast.add({args})"
                             ));
                         }
@@ -1315,7 +1384,7 @@ fn main() {
                             let next = window_look(&settings);
                             if next != look {
                                 if next.zoom != look.zoom {
-                                    for v in [&webview, &popup_view, &toast_view] {
+                                    for v in [&webview, &popup_view].into_iter().chain(toasts.iter().map(|s| &s.view)) {
                                         let _ = v.zoom(next.zoom);
                                     }
                                 }
@@ -1423,42 +1492,67 @@ fn main() {
             Event::UserEvent(UserEvent::ToastIpc(msg)) => {
                 let v: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
                 let args = &v["args"];
+                let slot = args["slot"].as_u64().unwrap_or(0) as usize;
+                // A message from a toast that has since been replaced is ignored.
+                let current = toasts.get(slot).is_some_and(|s| args["gen"].as_u64() == Some(s.gen));
                 match v["cmd"].as_str().unwrap_or("") {
-                    // The toast page measured itself: sit centred above the playback bar.
-                    "toast.size" => {
+                    // The toast page measured itself: take its place in the stack.
+                    "toast.size" if current => {
                         let scale = window.scale_factor() * look.zoom;
                         let w = (args["w"].as_f64().unwrap_or(260.0) * scale).ceil() as i32;
                         let h = (args["h"].as_f64().unwrap_or(60.0) * scale).ceil() as i32;
-                        let o = window.inner_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
-                        let s = window.inner_size();
-                        let x = o.0 + (s.width as i32 - w) / 2;
-                        let y = o.1 + s.height as i32 - h - (116.0 * scale).round() as i32;
-                        let _ = toast_view.set_bounds(wry::Rect {
+                        toasts[slot].w = w;
+                        toasts[slot].h = h;
+                        toasts[slot].sized = true;
+                        let _ = toasts[slot].view.set_bounds(wry::Rect {
                             position: wry::dpi::PhysicalPosition::new(0, 0).into(),
                             size: wry::dpi::PhysicalSize::new(w as u32, h as u32).into(),
                         });
+                        let places = toast_places(&window, look.zoom, &toasts);
+                        for (i, p) in places.iter().enumerate() {
+                            if let Some((x, y)) = p {
+                                if i != slot && toasts[i].win.is_visible() {
+                                    popup::move_no_activate(toasts[i].win.hwnd(), *x, *y);
+                                }
+                            }
+                        }
+                        let (x, y) = places[slot].unwrap_or((0, 0));
                         // The whole window fades with the words, so its glass
                         // never shows as an empty box first.
                         let open_ms = args["fade"].as_u64().unwrap_or(0) as u32;
-                        let hw = toast_window.hwnd();
-                        if !toast_window.is_visible() {
+                        let hw = toasts[slot].win.hwnd();
+                        if !toasts[slot].win.is_visible() {
                             popup::glass(hw, popup::TINT);
                             popup::fade(hw, 0, 0);
                             popup::show_at_no_activate(hw, x, y, w, h);
                             popup::fade(hw, 255, open_ms);
                         } else {
                             popup::show_at_no_activate(hw, x, y, w, h);
-                            if popup::fade_level() < 255 {
+                            if popup::fade_level(hw) < 255 {
                                 popup::fade(hw, 255, open_ms);
                             }
                         }
-                        let _ = toast_view.evaluate_script("window.__smpToast&&window.__smpToast.shown()");
+                        let _ = toasts[slot].view.evaluate_script("window.__smpToast&&window.__smpToast.shown()");
                     }
-                    // The last toast started to close: the window fades out with it.
-                    "toast.fade" => popup::fade(toast_window.hwnd(), 0, args["ms"].as_u64().unwrap_or(0) as u32),
-                    "toast.hidden" => {
-                        popup::hide_window(toast_window.hwnd());
-                        popup::fade(toast_window.hwnd(), 0, 0);
+                    // The toast started to close: its window fades out with it.
+                    "toast.fade" if current => {
+                        popup::fade(toasts[slot].win.hwnd(), 0, args["ms"].as_u64().unwrap_or(0) as u32)
+                    }
+                    "toast.hidden" if current => {
+                        let hw = toasts[slot].win.hwnd();
+                        popup::hide_window(hw);
+                        popup::fade(hw, 0, 0);
+                        toasts[slot].live = false;
+                        toasts[slot].sized = false;
+                        // The toasts above slide down into the gap.
+                        let places = toast_places(&window, look.zoom, &toasts);
+                        for (i, p) in places.iter().enumerate() {
+                            if let Some((x, y)) = p {
+                                if toasts[i].win.is_visible() {
+                                    popup::move_no_activate(toasts[i].win.hwnd(), *x, *y);
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1485,14 +1579,16 @@ fn main() {
                 }
             }
             Event::WindowEvent { window_id, .. } if window_id == popup_window.id() => {}
-            Event::WindowEvent { window_id, .. } if window_id == toast_window.id() => {}
+            Event::WindowEvent { window_id, .. } if toasts.iter().any(|s| s.win.id() == window_id) => {}
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 log_close("window-close-message");
                 close_requested(&settings, &window, &webview, &anim_proxy, cf, &mut tray, &player, false);
             }
             Event::WindowEvent { event: WindowEvent::Moved(_), .. } => {
                 rect_dirty = true;
-                let _ = toast_view.evaluate_script("window.__smpToast&&window.__smpToast.clear()");
+                for s in &toasts {
+                    let _ = s.view.evaluate_script("window.__smpToast&&window.__smpToast.clear()");
+                }
                 if pending.open && popup_kind != "dialog" {
                     let _ = popup_view.evaluate_script("window.__smpPopup&&window.__smpPopup.hide()");
                     pending.hide_by.get_or_insert(Instant::now() + POPUP_HIDE_GRACE);
@@ -1505,6 +1601,12 @@ fn main() {
                     window.set_visible(false);
                 }
                 rect_dirty = true;
+                // Only a real size change rebuilds the glass, so the frame
+                // redraw that rebuild asks for cannot start another one.
+                if glass_size != (size.width, size.height) {
+                    glass_size = (size.width, size.height);
+                    glass_at = Some(Instant::now() + Duration::from_millis(250));
+                }
                 let _ = webview.set_bounds(wry::Rect {
                     position: wry::dpi::PhysicalPosition::new(0, 0).into(),
                     size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),

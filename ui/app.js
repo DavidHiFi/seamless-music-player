@@ -2833,10 +2833,13 @@ function wireControls() {
    hide() -> close animation -> popup.hidden, click -> popup.pick, Esc -> popup.close. */
 const CHECK_HTML = `<span class="ic chk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS.check}</svg></span>`;
 
-/* ---------- toast window page (?toast=1) ----------
-   add(args) -> measure -> toast.size -> the window shows -> shown() -> fade in.
-   After 3.4 s it fades out, and toast.hidden hides the window. clear() drops it
-   at once (the main window moved). Up to three stack, newest at the bottom. */
+/* ---------- toast window page (?toast=1&slot=N) ----------
+   Each toast has its own glass window, so nothing between two stacked toasts
+   is glass. add(args) -> measure -> toast.size -> the window shows -> shown()
+   -> fade in. After 3.4 s it fades out, and toast.hidden hides the window.
+   A new add replaces the toast in place. clear() drops it at once (the main
+   window moved). Every message carries the slot and the toast's gen, so Rust
+   ignores a replaced toast's late messages. Rust stacks the windows. */
 function bootToast() {
   document.body.classList.add("popup", "toastpage");
   /* Until the first toast brings the desktop's live radius, Windows' own 8. */
@@ -2847,27 +2850,36 @@ function bootToast() {
   });
   hydrateIcons(document);
   const box = $("#toasts");
-  const T = { shown: false, timers: new Set() };
-  const post = (cmd, args) => IPC.post({ id: 0, cmd, args: args || {} });
+  const slot = Number(new URLSearchParams(location.search).get("slot")) || 0;
+  const T = { shown: false, gen: 0, timers: new Set() };
+  const post = (cmd, args) => IPC.post({ id: 0, cmd, args: Object.assign({ slot, gen: T.gen }, args || {}) });
   function setMotion(m) {
     const r = document.documentElement;
     r.dataset.motion = m && m.on === false ? "off" : "on";
     r.dataset.speed = m && m.speed && m.speed !== "normal" ? m.speed : "";
   }
   function sendSize() {
-    const r = box.getBoundingClientRect();
     const t = box.querySelector(".toast");
-    post("toast.size", { w: Math.ceil(r.width), h: Math.ceil(r.height), fade: t ? readDur(t, "--dur-open") : 0 });
+    if (!t) return;
+    const r = t.getBoundingClientRect();
+    post("toast.size", { w: Math.ceil(r.width), h: Math.ceil(r.height), fade: readDur(t, "--dur-open") });
+    /* The window rounds the size up: the toast then fills it to the last
+       pixel, so no strip of bare glass shows past its edge. */
+    t.classList.add("fit");
   }
   function later(fn, ms) {
     const t = setTimeout(() => { T.timers.delete(t); fn(); }, ms);
     T.timers.add(t);
   }
+  function stop() {
+    T.timers.forEach(clearTimeout); T.timers.clear();
+    box.innerHTML = "";
+  }
   function drop(t) {
     if (!t.isConnected) return;
     t.remove();
-    if (!box.children.length) { T.shown = false; post("toast.hidden"); }
-    else sendSize();
+    T.shown = false;
+    post("toast.hidden");
   }
   function close(t) {
     if (!t.isConnected || t.classList.contains("closing")) return;
@@ -2875,8 +2887,8 @@ function bootToast() {
     if (!dur) { drop(t); return; }
     t.classList.remove("anim-in-top");
     t.classList.add("closing", "anim-out-top");
-    /* The last one going: fade the window too, so no empty glass lingers. */
-    if (!box.querySelector(".toast:not(.closing)")) post("toast.fade", { ms: dur });
+    /* The window fades with it, so no empty glass lingers. */
+    post("toast.fade", { ms: dur });
     later(() => drop(t), dur + 20);
   }
   function reveal(t) {
@@ -2885,17 +2897,14 @@ function bootToast() {
   }
   function add(a) {
     a = a || {};
+    stop();
+    T.gen = Number(a.gen) || T.gen + 1;
     setMotion(a.motion);
     // The window rounds at the desktop's corner radius: the ring follows it.
     if (Number(a.radius) > 0) document.documentElement.style.setProperty("--pop-r", Number(a.radius).toFixed(2) + "px");
     const t = toastNode(a.kind, a.title, a.text, a.art, a.ic);
     t.classList.add("pre");
-    if (a.key) {
-      t.dataset.key = a.key;
-      box.querySelectorAll(".toast[data-key]").forEach((o) => { if (o.dataset.key === a.key) o.remove(); });
-    }
     box.appendChild(t);
-    while (box.children.length > 3) box.removeChild(box.firstChild);
     requestAnimationFrame(sendSize);
     if (T.shown) reveal(t);
     later(() => close(t), 3400);
@@ -2905,9 +2914,10 @@ function bootToast() {
     box.querySelectorAll(".toast.pre").forEach(reveal);
   }
   function clear() {
-    T.timers.forEach(clearTimeout); T.timers.clear();
-    box.innerHTML = "";
-    if (T.shown) { T.shown = false; post("toast.hidden"); }
+    const had = !!box.children.length || T.shown;
+    stop();
+    T.shown = false;
+    if (had) post("toast.hidden");
   }
   window.__smpToast = { add, shown, clear };
 }

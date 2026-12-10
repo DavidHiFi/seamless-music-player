@@ -171,19 +171,7 @@ impl Player {
 
     /// The id that should come after the current one, honouring loop modes.
     fn next_id_after(&self, index: usize, loop_mode: &str, queue: &[i64]) -> Option<i64> {
-        if queue.is_empty() {
-            return None;
-        }
-        if loop_mode == "one" {
-            return queue.get(index).copied();
-        }
-        if index + 1 < queue.len() {
-            return queue.get(index + 1).copied();
-        }
-        if loop_mode == "all" {
-            return queue.first().copied();
-        }
-        None
+        next_index_after(index, loop_mode, queue.len()).and_then(|i| queue.get(i).copied())
     }
 
     /// Keep the engine's preloaded next track in step with the queue.
@@ -458,6 +446,22 @@ impl Player {
         t | 1
     }
 
+    /// Loop one with no seamless hand-over ready: start the same song again.
+    fn replay_current(&self) {
+        self.bump();
+        let mut st = self.state.lock().unwrap();
+        match st.track_id {
+            Some(id) => {
+                st.playing = true;
+                self.start_track(&mut st, id, 0.0);
+            }
+            None => return,
+        }
+        drop(st);
+        self.refresh_next();
+        self.push_state();
+    }
+
     pub fn set_loop(&self, mode: &str) -> Result<Value, String> {
         if !matches!(mode, "off" | "all" | "one") {
             return Err("loop must be off, all or one".into());
@@ -612,6 +616,21 @@ impl Player {
     }
 }
 
+/// The queue place that comes after `index`: the same place for loop one,
+/// the top after the last song for loop all, nothing past the end otherwise.
+fn next_index_after(index: usize, loop_mode: &str, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if loop_mode == "one" {
+        return (index < len).then_some(index);
+    }
+    if index + 1 < len {
+        return Some(index + 1);
+    }
+    (loop_mode == "all").then_some(0)
+}
+
 /// Position, engine events, viz bars, sleep timer and the periodic save.
 /// One thread, sleeping between ticks: at most 33 ms of work per wake and
 /// nothing at all while paused and the visualizer is hidden.
@@ -636,7 +655,14 @@ fn ticker_loop(p: Arc<Player>) {
                     p.count_leaving(prev, f64::MAX);
                     let mut st = p.state.lock().unwrap();
                     if let Some(next) = *p.next_id.lock().unwrap() {
-                        st.index = (st.index + 1).min(st.queue.len().saturating_sub(1));
+                        // Loop one stays on the same place in the queue and
+                        // loop all wraps to the top; only a plain step moves on.
+                        // The old "+1" walked off a looped song after one repeat.
+                        let planned = next_index_after(st.index, &st.loop_mode, st.queue.len());
+                        st.index = match planned {
+                            Some(i) if st.queue.get(i) == Some(&next) => i,
+                            _ => st.queue.iter().position(|&q| q == next).unwrap_or(st.index),
+                        };
                         st.track_id = Some(next);
                         st.track = p.lib.track_by_id(next);
                     }
@@ -656,7 +682,12 @@ fn ticker_loop(p: Arc<Player>) {
                     } else {
                         p.count_leaving(id, 0.0);
                     }
-                    p.next();
+                    let again = natural && p.state.lock().unwrap().loop_mode == "one";
+                    if again {
+                        p.replay_current();
+                    } else {
+                        p.next();
+                    }
                 }
                 crate::audio::engine::EngineEv::Device { name, rate, ok } => {
                     if !ok {
@@ -773,6 +804,20 @@ pub fn selftest(path: &Path, secs: f64) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_one_never_walks_off_the_song() {
+        // Ten repeats in a row stay on the same place in the queue.
+        let mut i = 1;
+        for _ in 0..10 {
+            i = next_index_after(i, "one", 5).unwrap();
+        }
+        assert_eq!(i, 1);
+        assert_eq!(next_index_after(4, "all", 5), Some(0));
+        assert_eq!(next_index_after(4, "off", 5), None);
+        assert_eq!(next_index_after(2, "off", 5), Some(3));
+        assert_eq!(next_index_after(0, "one", 0), None);
+    }
 
     #[test]
     fn selftest_when_library_present() {

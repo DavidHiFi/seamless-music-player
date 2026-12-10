@@ -107,6 +107,25 @@ img { -webkit-user-drag: none; user-select: none; }
 
 :focus { outline: none; }
 :focus-visible { box-shadow: inset 0 0 0 var(--edge-width) rgba(137, 180, 250, 0.75); border-radius: 8px; }
+/* The main area scrolls, so its focus frame cannot be a child of it: a
+   fixed layer pinned over it draws the house blue to mauve edge instead of
+   the flat blue ring (owner, 2026-12-10). */
+#page:focus-visible { box-shadow: none; anchor-name: --page-focus; }
+body:has(#page:focus-visible)::after {
+  content: "";
+  position: fixed;
+  position-anchor: --page-focus;
+  top: anchor(top); left: anchor(left); right: anchor(right); bottom: anchor(bottom);
+  border-radius: 8px;
+  padding: var(--edge-width);
+  background: var(--grad);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+          mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+          mask-composite: exclude;
+  pointer-events: none;
+  z-index: 5;
+}
 
 /* ---------- scrollbars: blue to mauve gradient thumb ---------- */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -310,7 +329,22 @@ img { -webkit-user-drag: none; user-select: none; }
 .iconbtn.big:hover { box-shadow: var(--glow); filter: brightness(1.06); }
 .iconbtn.tiny { width: 26px; height: 26px; border-radius: 7px; }
 .iconbtn.tiny .ic { width: 14px; height: 14px; }
-.iconbtn.on { color: var(--blue); background: rgba(137, 180, 250, 0.12); }
+/* Shuffle and loop when on: the 2px blue to mauve edge shows it, the fill
+   stays as it was (owner, 2026-12-10). */
+.iconbtn.on { color: var(--blue); }
+.iconbtn.on::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: var(--edge-width);
+  background: var(--grad);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+          mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+          mask-composite: exclude;
+  pointer-events: none;
+}
 .iconbtn.on-half { color: var(--blue); }
 .iconbtn:disabled { opacity: 0.4; pointer-events: none; }
 .iconbtn.love-on { color: var(--red); }
@@ -1468,22 +1502,16 @@ body:not(.popup) .popup-layer { display: none; }
    leaving an even 2px all the way round, corners included. One ring owner:
    the window has no Windows border of its own (Etcher's proven edge). */
 .popup-layer .pop-surface::before,
-.popup-layer .pop-surface::after {
+.popup-layer .pop-surface::after,
+body.toastpage .toast::before,
+body.toastpage .toast::after {
   inset: 0;
   padding: 3px;
   border-radius: var(--pop-r, 8px);
 }
-/* The toast keeps a 1px glass margin (its transparent border) so the
-   window's smoothed corner only ever touches glass. The ring inside it is
-   2px on an arc 1px tighter than the window's, the same width round every
-   corner as along the sides. The old ring sat on a smaller radius than the
-   window, and the window's curve shaved it thin (owner, 2026-12-03). */
-body.toastpage .toast::before,
-body.toastpage .toast::after {
-  inset: 0;
-  padding: var(--edge-width);
-  border-radius: max(0px, calc(var(--pop-r, 8px) - 1px));
-}
+/* The toast is its own window, sized to it, so the same ring sits at the
+   window's very edge. The old 1px glass margin outside the ring showed as
+   fill poking past the edge (owner, 2026-12-10). */
 /* rows sit 6px in from the edge: their corners follow the outer curve */
 .popup-layer .menu-item { border-radius: max(6px, calc(var(--pop-r, 8px) - 6px)); }
 /* The dialog sets the window size, never the other way round: a 100% box
@@ -1573,11 +1601,11 @@ body.toastpage #toasts {
 body.toastpage .toast {
   width: 260px; max-width: none;
   border-radius: var(--pop-r, 8px);
-  border: 1px solid transparent; /* the fill stops 1px short, like the ring */
-  background-clip: padding-box;
+  border: 0;
   background-color: rgba(24, 24, 37, 0.55);
 }
 body.toastpage .toast.pre { opacity: 0; }
+body.toastpage .toast.fit { min-width: 100vw; min-height: 100vh; }
 
 /* ---------- the app's own title bar (Settings, Title bar) ---------- */
 .appbar, .grip { display: none; }

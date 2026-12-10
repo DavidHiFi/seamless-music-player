@@ -108,24 +108,66 @@ pub fn main_glass(hwnd: isize, strength: u32) {
     // Mocha base as the caption colour (0x00BBGGRR), so no light strip shows.
     dwm_set(h, DWMWA_CAPTION_COLOR, &0x002E_1E1Eu32);
     accent(h, 0, 0, 0);
+    unsafe {
+        use windows::Win32::Graphics::Dwm::{DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND};
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+        let off = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE, fEnable: false.into(), ..Default::default() };
+        let _ = DwmEnableBlurBehindWindow(h, &off);
+        let rgn = CreateRectRgn(0, 0, -1, -1);
+        let on = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: true.into(),
+            hRgnBlur: rgn,
+            fTransitionOnMaximized: false.into(),
+        };
+        let _ = DwmEnableBlurBehindWindow(h, &on);
+        let _ = DeleteObject(rgn);
+    }
     let a = (strength.clamp(20, 100) * 255 / 100) as u32;
     accent(h, 4, 2, (a << 24) | 0x002E_1E1E);
+    // Paint the window's own surface clear (black reads as clear under the
+    // glass). Windows starts that surface with a light fill and keeps it at
+    // the old size after a resize, which showed as a lighter block over
+    // part of the page (owner, 2026-12-10). The page covers the whole
+    // window, so this paints straight through it rather than being clipped.
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{FillRect, GetDCEx, GetStockObject, ReleaseDC, BLACK_BRUSH, DCX_CACHE, HBRUSH};
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let mut rc = RECT::default();
+        if GetClientRect(h, &mut rc).is_ok() {
+            let dc = GetDCEx(h, None, DCX_CACHE);
+            if !dc.is_invalid() {
+                FillRect(dc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                ReleaseDC(h, dc);
+            }
+        }
+    }
 }
 
-static FADE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FADE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// One fade state per window (generation, level), so each toast window
+/// fades on its own.
+type FadeState = std::sync::Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32)>;
+
+fn fade_state(hwnd: isize) -> FadeState {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static M: OnceLock<Mutex<HashMap<isize, FadeState>>> = OnceLock::new();
+    M.get_or_init(Default::default).lock().unwrap().entry(hwnd).or_default().clone()
+}
 
 /// Fades a whole window, glass included, to `to` (0 or 255) over `ms`,
-/// turning round from wherever the last fade got to. Used by the toast, so
-/// its glass sheet never shows empty before the words or after them.
+/// turning round from wherever the last fade got to. Used by the toasts, so
+/// their glass sheet never shows empty before the words or after them.
 pub fn fade(hwnd: isize, to: u8, ms: u32) {
     use std::sync::atomic::Ordering;
-    let gen = FADE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let from = FADE_LEVEL.load(Ordering::SeqCst) as f32;
+    let st = fade_state(hwnd);
+    let gen = st.0.fetch_add(1, Ordering::SeqCst) + 1;
+    let from = st.1.load(Ordering::SeqCst) as f32;
     let to_f = to as f32;
     let span = ((to_f - from).abs() / 255.0 * ms as f32).max(0.0);
     if span < 1.0 {
-        FADE_LEVEL.store(to as u32, Ordering::SeqCst);
+        st.1.store(to as u32, Ordering::SeqCst);
         set_alpha(hwnd, Some(to));
         return;
     }
@@ -133,13 +175,13 @@ pub fn fade(hwnd: isize, to: u8, ms: u32) {
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
         loop {
-            if FADE_GEN.load(Ordering::SeqCst) != gen {
+            if st.0.load(Ordering::SeqCst) != gen {
                 return;
             }
             let t = (t0.elapsed().as_secs_f32() * 1000.0 / span).min(1.0);
             let k = if to > 0 { 1.0 - (1.0 - t).powi(3) } else { t * t * t };
             let a = from + (to_f - from) * k;
-            FADE_LEVEL.store(a.round() as u32, Ordering::SeqCst);
+            st.1.store(a.round() as u32, Ordering::SeqCst);
             set_alpha(hwnd, Some(a.round() as u8));
             if t >= 1.0 {
                 return;
@@ -149,9 +191,17 @@ pub fn fade(hwnd: isize, to: u8, ms: u32) {
     });
 }
 
-/// Where the last `fade` got to, 0 to 255.
-pub fn fade_level() -> u8 {
-    FADE_LEVEL.load(std::sync::atomic::Ordering::SeqCst) as u8
+/// Where the last `fade` of this window got to, 0 to 255.
+pub fn fade_level(hwnd: isize) -> u8 {
+    fade_state(hwnd).1.load(std::sync::atomic::Ordering::SeqCst) as u8
+}
+
+/// Moves a shown window without showing, sizing or activating anything else.
+pub fn move_no_activate(hwnd: isize, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+    unsafe {
+        let _ = SetWindowPos(HWND(hwnd as *mut c_void), None, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+    }
 }
 
 /// Window alpha through the layered style: Some(a) fades, None drops the
