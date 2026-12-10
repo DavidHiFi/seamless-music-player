@@ -74,8 +74,8 @@
   --dur-close: 0ms;
 }
 :root[data-still~="pages"] .page-anim { animation: none; }
-:root[data-still~="tooltips"] [data-tip]:hover::after,
-:root[data-motion="off"] [data-tip]:hover::after { animation: none; }
+:root[data-still~="tooltips"] .tip,
+:root[data-motion="off"] .tip { animation: none !important; }
 
 /* ---------- base ---------- */
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -226,6 +226,7 @@ img { -webkit-user-drag: none; user-select: none; }
 .topbar-right { margin-left: auto; display: flex; justify-content: flex-end; align-items: center; gap: 8px; min-width: 0; flex: 1 1 0; }
 
 .search {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -234,35 +235,22 @@ img { -webkit-user-drag: none; user-select: none; }
   min-width: 200px;
   max-width: 44vw;
   flex: 0 1 360px;
-  padding: 0 8px 0 11px;
+  padding: 0 6px 0 9px;
   border-radius: 12px;
-  background: rgba(24, 24, 37, 0.86);
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge);
-  transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
+  /* A real 2px edge: the fill stops at the edge's inner line (padding-box), the
+     edge layer sits under it (border-box). The old faint masked ring over an
+     inset shadow drew a doubled, dim edge. Hover and typing change the edge
+     only; the fill never changes. */
+  border: var(--edge-width) solid transparent;
+  background: linear-gradient(var(--mantle), var(--mantle)) padding-box,
+              linear-gradient(var(--edge), var(--edge)) border-box;
+  transition: box-shadow 150ms ease-out;
 }
-.search::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 2px;
-  background: var(--grad);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-          mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-          mask-composite: exclude;
-  opacity: 0.28;
-  pointer-events: none;
-  transition: opacity 150ms ease-out;
-}
-.search { position: relative; }
-.search:hover { background: rgba(49, 50, 68, 0.86); }
-.search:hover::before { opacity: 0.85; }
+.search:hover,
 .search:focus-within, .search.has-text {
-  background: rgba(17, 17, 27, 0.9);
-  box-shadow: inset 0 0 0 var(--edge-width) var(--edge), var(--glow);
+  background: linear-gradient(var(--mantle), var(--mantle)) padding-box, var(--grad) border-box;
 }
-.search:focus-within::before, .search.has-text::before { opacity: 1; }
+.search:focus-within, .search.has-text { box-shadow: var(--glow); }
 
 .search-ic { color: var(--ov2); display: inline-flex; }
 .search:focus-within .search-ic, .search.has-text .search-ic {
@@ -475,7 +463,7 @@ img { -webkit-user-drag: none; user-select: none; }
   pointer-events: none;
   transition: opacity 150ms ease-out, background-color 150ms ease-out;
 }
-.row::before { z-index: -1; background: transparent; }
+.row::before { z-index: -1; background: transparent; inset: var(--edge-width); border-radius: 6px; }
 .row::after {
   padding: 2px; background: transparent; opacity: 0;
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -597,11 +585,15 @@ img { -webkit-user-drag: none; user-select: none; }
    gradient label. */
 .tbl-head .sortable { outline: none; box-shadow: none; }
 .tbl-head .sortable::after {
-  content: ""; position: absolute; left: 8px; right: 12px; bottom: 0; height: 2px;
+  content: ""; position: absolute; left: 0; right: 1px; bottom: 0; height: 2px;
   border-radius: 1px; background: var(--grad-90);
   opacity: 0; pointer-events: none;
   transition: opacity 120ms ease-out;
 }
+/* The line runs the full column, divider to divider (owner, 2026-12-10).
+   The end columns stop 8px in, clear of the header's rounded inner edge. */
+.tbl-head > .sortable:first-child::after { left: 8px; }
+.tbl-head > .sortable:last-child::after { right: 8px; }
 .tbl-head .sortable:is(:hover:not(:has(.col-resizer:hover)), :focus-visible)::after { opacity: 1; }
 .tbl-head .sortable:is(:hover:not(:has(.col-resizer:hover)), :focus-visible) .h-label,
 .tbl-head .sort .h-label {
@@ -634,7 +626,7 @@ img { -webkit-user-drag: none; user-select: none; }
   content: ""; position: absolute; inset: 0; border-radius: 6px; pointer-events: none;
   transition: opacity 150ms ease-out, background-color 150ms ease-out;
 }
-.tbl-row > div:first-child::before { z-index: -1; background: transparent; }
+.tbl-row > div:first-child::before { z-index: -1; background: transparent; inset: var(--edge-width); border-radius: 4px; }
 .tbl-row > div:first-child::after {
   padding: 2px; background: transparent; opacity: 0;
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -841,12 +833,12 @@ img { -webkit-user-drag: none; user-select: none; }
 .tog:hover { background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box; }
 .tog::after {
   content: ""; position: absolute; top: 2px; left: 2px;
-  width: 14px; height: 14px; border-radius: 999px;
+  width: 12px; height: 12px; border-radius: 999px;
   background: var(--sub0);
   transition: transform 150ms ease-out, background-color 150ms ease-out, box-shadow 150ms ease-out;
 }
 .tog.on { border-color: transparent; background: var(--grad-90) padding-box, linear-gradient(90deg, #b4befe, #f5c2e7) border-box; }
-.tog.on::after { transform: translateX(18px); background: var(--text); box-shadow: 0 0 8px -2px rgba(203, 166, 247, 0.7); }
+.tog.on::after { transform: translateX(20px); background: var(--text); }
 .tog:disabled { opacity: 0.4; pointer-events: none; }
 
 .txtbox {
@@ -1044,28 +1036,33 @@ img { -webkit-user-drag: none; user-select: none; }
 
 /* pick lists and popovers render in the pop-up window; styles live at the bottom */
 
-/* ---------- tooltips ---------- */
-[data-tip] { position: relative; }
-[data-tip]:hover::after {
-  content: attr(data-tip);
-  position: absolute; z-index: 400;
-  top: calc(100% + 6px); left: 50%; transform: translateX(-50%);
-  padding: 4px 9px;
-  border-radius: 7px;
-  background: var(--panel-solid);
+/* ---------- tooltips ----------
+   One styled tip replaces the stock Windows tooltip (grey, square, 1px edge).
+   app.js moves every title attribute into data-tip and draws this box: opaque
+   Mocha, the house 2px edge, a pill corner, fill clipped inside the edge. */
+.tip {
+  position: fixed; z-index: 900; left: 0; top: 0;
+  box-sizing: border-box;
+  max-width: min(320px, calc(100vw - 12px));
+  min-height: 26px;
+  padding: 2px 11px;
+  border: var(--edge-width) solid var(--edge);
+  border-radius: 13px;
+  background: var(--base);
+  background-clip: padding-box;
   color: var(--text);
-  font-size: 11px; font-weight: 400; line-height: 16px;
-  white-space: nowrap;
+  font-family: inherit; font-size: 12px; font-weight: 400; line-height: 18px;
+  white-space: pre-line; overflow-wrap: anywhere;
   pointer-events: none;
   box-shadow: var(--shadow);
-  animation: tip-in calc(var(--dur-open) * 0.75) ease-out;
 }
-[data-tip].tip-left:hover::after { top: 50%; left: auto; right: calc(100% + 6px); transform: translateY(-50%); }
-[data-tip].tip-right:hover::after { top: 50%; left: calc(100% + 6px); transform: translateY(-50%); }
-[data-tip].tip-top:hover::after { top: auto; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); }
-@keyframes tip-in { from { opacity: 0; transform: translate(-50%, 3px); } }
-[data-tip].tip-left:hover::after { animation: tip-in-l calc(var(--dur-open) * 0.75) ease-out; }
-@keyframes tip-in-l { from { opacity: 0; transform: translateY(-50%); } }
+.tip[hidden] { display: none; }
+.tip.show { animation: tip-in var(--dur-open) ease-out both; }
+.tip.show[data-side="above"] { animation-name: tip-in-up; }
+.tip.closing { animation: tip-out var(--dur-close) ease-in both; }
+@keyframes tip-in    { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes tip-in-up { from { opacity: 0; transform: translateY(4px); } }
+@keyframes tip-out   { to { opacity: 0; } }
 
 /* ---------- toasts ---------- */
 .toasts {
@@ -1232,7 +1229,17 @@ img { -webkit-user-drag: none; user-select: none; }
 .vol { -webkit-appearance: none; appearance: none; width: 92px; height: 5px; border-radius: 999px; background: var(--s0); cursor: pointer; }
 .vol::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 999px; background: var(--text); }
 .vol::-moz-range-thumb { width: 14px; height: 14px; border: none; border-radius: 999px; background: var(--text); }
-.vol-value { min-width: 46px; color: var(--sub0); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.vol-value {
+  width: 52px; height: 24px; padding: 0 4px;
+  border-radius: 7px;
+  border: var(--edge-width) solid transparent;
+  background: linear-gradient(var(--card-rest), var(--card-rest)) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
+  color: var(--sub0); font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; text-align: center;
+  outline: none; cursor: text;
+  transition: color 150ms ease-out;
+}
+.vol-value:hover, .vol-value:focus { background: linear-gradient(var(--card-rest), var(--card-rest)) padding-box, var(--grad) border-box; color: var(--text); }
+.vol-value::selection { background: rgba(137, 180, 250, 0.35); color: var(--text); }
 .iconbtn.speednum { font-size: 12px; font-weight: 600; letter-spacing: 0; }
 
 .sleep-badge {
@@ -1596,7 +1603,8 @@ body.toastpage .toast.pre { opacity: 0; }
 /* ---------- narrow window: drop words and extras before anything is cut ---------- */
 .tabs.icons .tab { padding: 0 11px; }
 .tabs.icons .tab > span:not(.ic) { display: none; }
-.playbar.tight1 .vol-value { display: none; }
-.playbar.tight2 .vol-value, .playbar.tight2 #speedBtn, .playbar.tight2 #sleepBtn { display: none; }
+/* the volume box is how you type a volume, so it goes last */
+.playbar.tight1 #speedBtn, .playbar.tight1 #sleepBtn { display: none; }
+.playbar.tight2 #speedBtn, .playbar.tight2 #sleepBtn, .playbar.tight2 .np .rating { display: none; }
 .playbar.tight3 .vol-value, .playbar.tight3 #speedBtn, .playbar.tight3 #sleepBtn, .playbar.tight3 .np .rating { display: none; }
 .playbar.tight3 .vol { width: 64px; }

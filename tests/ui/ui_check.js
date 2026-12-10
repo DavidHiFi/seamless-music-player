@@ -865,6 +865,149 @@ await page.evaluate(() => { window.__cornerProbe = (root) => {
 
   await p2.close();
 
+  // ---- edges hold their fill: nothing pokes past a rounded edge (owner, 2026-12-10) ----
+  // 1. a fill under a solid rounded edge must stop at the edge (background-clip
+  //    padding-box), or it shows as a fringe round the curve;
+  // 2. no filled child or ::before/::after reaches past its parent's edged box;
+  // 3. no square filled corner sits outside the parent's inner curve.
+  const edgeAudit = () => {
+    const out = [];
+    const px = (v) => parseFloat(v) || 0;
+    const clear = (c) => !c || c === "transparent" || /rgba\([^)]*,\s*0\)$/.test(c);
+    const filled = (cs) => cs.backgroundImage !== "none" || !clear(cs.backgroundColor);
+    const name = (el, pse) => {
+      let n = el.tagName.toLowerCase();
+      if (el.id) n += "#" + el.id;
+      if (typeof el.className === "string" && el.className.trim()) n += "." + el.className.trim().split(/\s+/).slice(0, 2).join(".");
+      return n + (pse || "");
+    };
+    const edged = (cs) => {
+      const bw = px(cs.borderTopWidth);
+      if (bw > 0 && cs.borderTopStyle !== "none" && (!clear(cs.borderTopColor) || cs.backgroundImage.includes("gradient"))) return bw;
+      const m = /inset 0px 0px 0px (\d+(?:\.\d+)?)px/.exec(cs.boxShadow) || /(\d+(?:\.\d+)?)px inset/.exec(cs.boxShadow);
+      return m ? px(m[1]) : 0;
+    };
+    const inside = (x, y, r, rad) => {
+      // is (x, y) inside rect r with corner radius rad?
+      if (x < r.left - 0.5 || x > r.right + 0.5 || y < r.top - 0.5 || y > r.bottom + 0.5) return false;
+      const cx = x < r.left + rad ? r.left + rad : x > r.right - rad ? r.right - rad : x;
+      const cy = y < r.top + rad ? r.top + rad : y > r.bottom - rad ? r.bottom - rad : y;
+      return Math.hypot(x - cx, y - cy) <= rad + 0.75;
+    };
+    for (const el of document.querySelectorAll("body *")) {
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || px(cs.opacity) === 0) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const bw = edged(cs), rad = px(cs.borderTopLeftRadius);
+      if (!bw || !rad) continue;
+      const solidBorder = px(cs.borderTopWidth) > 0 && !clear(cs.borderTopColor);
+      const clip = cs.backgroundClip.split(",")[0].trim();
+      if (solidBorder && filled(cs) && clip === "border-box") out.push("fill runs under the edge: " + name(el));
+      if (cs.overflow !== "visible") continue;
+      const inner = { left: r.left + bw, top: r.top + bw, right: r.right - bw, bottom: r.bottom - bw };
+      const innerRad = Math.max(0, Math.min(rad, r.width / 2, r.height / 2) - bw);
+      const kids = [...el.children].map((k) => ({ k, pse: "", cs: getComputedStyle(k), r: k.getBoundingClientRect() }));
+      for (const pse of ["::before", "::after"]) {
+        const p = getComputedStyle(el, pse);
+        if (p.content === "none" || p.position !== "absolute" || p.display === "none") continue;
+        const L = px(p.left), T = px(p.top), W = px(p.width), H = px(p.height);
+        if (!W || !H || p.left === "auto" || p.top === "auto") continue;
+        const ox = r.left + px(cs.borderLeftWidth), oy = r.top + px(cs.borderTopWidth);
+        kids.push({ k: el, pse, cs: p, r: { left: ox + L, top: oy + T, right: ox + L + W, bottom: oy + T + H, width: W, height: H } });
+      }
+      for (const { k, pse, cs: kc, r: kr } of kids) {
+        if (!pse && (kc.display === "none" || kc.position === "fixed" || kr.width < 1 || kr.height < 1)) continue;
+        if (px(kc.opacity) === 0 && !pse) continue;
+        const kidFill = filled(kc) || k.tagName === "IMG" && !pse;
+        if (!kidFill) continue;
+        // a pseudo that is itself the edge layer (same box as the parent) is fine
+        if (pse && Math.abs(kr.left - r.left) < 1 && Math.abs(kr.right - r.right) < 1 && Math.abs(kr.top - r.top) < 1 && Math.abs(kr.bottom - r.bottom) < 1) continue;
+        if (kr.left < r.left - 0.5 || kr.top < r.top - 0.5 || kr.right > r.right + 0.5 || kr.bottom > r.bottom + 0.5) {
+          out.push("pokes past the edge: " + name(k, pse) + " in " + name(el));
+          continue;
+        }
+        const kRad = Math.min(px(kc.borderTopLeftRadius), kr.width / 2, kr.height / 2);
+        const d = kRad * (1 - Math.SQRT1_2);
+        const corners = [[kr.left + d, kr.top + d], [kr.right - d, kr.top + d], [kr.left + d, kr.bottom - d], [kr.right - d, kr.bottom - d]];
+        if (corners.some(([x, y]) => !inside(x, y, inner, innerRad))) out.push("corner sits on the curve: " + name(k, pse) + " in " + name(el));
+      }
+    }
+    return [...new Set(out)];
+  };
+  const edgeFindings = {};
+  for (const pg of ["home", "songs", "albums", "likes", "settings"]) {
+    await page.evaluate((n) => nav(n), pg);
+    await page.waitForTimeout(500);
+    const f = await page.evaluate(edgeAudit);
+    if (f.length) edgeFindings[pg] = f.slice(0, 40);
+  }
+  results.edgeFindings = edgeFindings;
+  check("nothing pokes past a rounded edge", Object.keys(edgeFindings).length === 0);
+
+  // ---- tooltips: no stock Windows tooltip, the styled tip shows instead ----
+  await page.evaluate(() => nav("songs"));
+  await page.waitForTimeout(400);
+  check("no title attribute left anywhere", await page.evaluate(() => document.querySelectorAll("[title]").length === 0));
+  const tipBtn = await page.evaluate(() => {
+    const b = [...document.querySelectorAll("[data-tip]")].find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.top > 0 && r.top < innerHeight - 40; });
+    if (!b) return null;
+    b.setAttribute("data-audit-tip", "1");
+    return b.dataset.tip;
+  });
+  if (tipBtn) {
+    await page.hover("[data-audit-tip]");
+    await page.waitForTimeout(900);
+    const tipLook = await page.evaluate(() => {
+      const t = document.querySelector(".tip");
+      if (!t || t.hidden) return null;
+      const cs = getComputedStyle(t), r = t.getBoundingClientRect();
+      return { text: t.textContent, edge: cs.borderTopWidth + " " + cs.borderTopColor, fill: cs.backgroundColor, clip: cs.backgroundClip,
+        rad: cs.borderTopLeftRadius, h: r.height, inView: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight };
+    });
+    results.tipLook = tipLook;
+    check("styled tip shows on hover", !!tipLook && tipLook.text === tipBtn);
+    check("tip has the house edge and opaque fill", !!tipLook && tipLook.edge === "2px rgb(69, 71, 90)" && tipLook.fill === "rgb(30, 30, 46)" && tipLook.clip === "padding-box" && tipLook.inView);
+    const tb = await page.evaluate(() => { const r = document.querySelector(".tip").getBoundingClientRect(); return { x: r.left - 12, y: r.top - 12, width: r.width + 24, height: r.height + 24 }; });
+    await page.screenshot({ path: REPORTS + "ui-tooltip.png", clip: tb });
+    await page.mouse.move(2, 2);
+    await page.waitForTimeout(400);
+    check("tip goes away when the pointer leaves", await page.evaluate(() => { const t = document.querySelector(".tip"); return !t || t.hidden; }));
+  } else check("styled tip shows on hover", false);
+
+  // ---- toggle knob: 2px clear on every side, off and on ----
+  await page.evaluate(() => nav("settings"));
+  await page.waitForTimeout(500);
+  const knob = await page.evaluate(() => {
+    const t = document.querySelector(".settings-section .tog");
+    if (!t) return null;
+    const still = document.createElement("style");
+    still.textContent = ".tog::after { transition: none !important; }";
+    document.head.appendChild(still);
+    const res = {}, was = t.classList.contains("on");
+    for (const on of [false, true]) {
+      t.classList.toggle("on", on);
+      t.style.transition = "none";
+      const kp = getComputedStyle(t, "::after");
+      const cs = getComputedStyle(t);
+      const bw = parseFloat(cs.borderTopWidth);
+      const iw = t.clientWidth, ih = t.clientHeight;
+      const W = parseFloat(kp.width), H = parseFloat(kp.height), L = parseFloat(kp.left), T = parseFloat(kp.top);
+      const m = /matrix\(([^)]+)\)/.exec(kp.transform);
+      const tx = m ? parseFloat(m[1].split(",")[4]) : 0;
+      res[on ? "on" : "off"] = { left: L + tx, right: iw - (L + tx + W), top: T, bottom: ih - (T + H) };
+    }
+    t.classList.toggle("on", was);
+    still.remove();
+    t.style.transition = "";
+    return res;
+  });
+  results.knob = knob;
+  check("toggle knob is centred with an even gap", !!knob && ["on", "off"].every((k) => {
+    const g = knob[k];
+    return Math.abs(g.top - g.bottom) < 0.5 && g.top >= 1.5 && (k === "off" ? Math.abs(g.left - g.top) < 0.5 : Math.abs(g.right - g.top) < 0.5);
+  }));
+
   // ---- toast window page (?toast=1): a song toast leads with its edged cover ----
   const p3 = await page.context().newPage();
   watch(p3, "toast");

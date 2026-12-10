@@ -551,7 +551,7 @@ function applyBarLayout() {
   queueFit();
 }
 // Narrow windows: tabs drop their words before anything is cut off, and the play
-// bar drops extras (volume number, then speed and sleep, then stars) before two
+// bar drops extras (speed and sleep, then stars, then the volume box) before two
 // groups touch. Each pass starts from the full layout and measures, so it never sticks.
 const BAR_TIGHT = ["", "tight1", "tight2", "tight3"];
 function barCollides() {
@@ -2303,7 +2303,7 @@ function updatePlaybar() {
   setIf($("#volBtn"), icon(p.volume === 0 ? "mute" : "volume"));
   const volumePercent = Math.round((p.volume || 0) * 100);
   if (document.activeElement !== $("#volSlider")) $("#volSlider").value = volumePercent;
-  txtIf($("#volValue"), volumePercent + "%");
+  if (document.activeElement !== $("#volValue")) $("#volValue").value = volumePercent + "%";
   $("#volSlider").setAttribute("aria-valuetext", volumePercent + "%");
   $("#volSlider").title = "Volume, " + volumePercent + "%";
   txtIf($("#posCur"), fmtTime(p.position));
@@ -2677,7 +2677,7 @@ function wireEvents() {
         d.pct = p.pct;
         d.label = p.label || "";
         d.state = p.state;
-        if (p.state === "done") toast("ok", "Download finished", "It is in your Downloads folder.");
+        if (p.state === "done") toast("ok", "Added to your songs", "It is in Songs now, ready to like and rate.");
         else if (p.state === "error") { toast("error", "Download failed", p.label || "The source stopped answering."); S.downloads.delete(rid); }
         break;
       }
@@ -2714,19 +2714,49 @@ function wireControls() {
     $("#rating").innerHTML = ratingStars(next, true);
     setRating([t.id], next);
   });
-  $("#volSlider").addEventListener("input", (e) => {
-    S.lastVol = S.lastVol == null ? S.player.volume : S.lastVol;
-    const percent = Number(e.target.value);
-    S.player.volume = percent / 100;
-    $("#volValue").textContent = percent + "%";
-    e.target.setAttribute("aria-valuetext", percent + "%");
-    e.target.title = "Volume, " + percent + "%";
-    $("#volBtn").innerHTML = icon(percent === 0 ? "mute" : "volume");
-    IPC.call("player.volume", { value: percent / 100 });
+  // Volume runs 0 to 100%. The slider moves in 1% steps; the wheel and arrow
+  // keys move to the next 5% mark; the box takes any whole number typed in.
+  const setVolume = (percent) => {
+    const v = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    if (v > 0) S.lastVol = v / 100;
+    S.player.volume = v / 100;
+    const sl = $("#volSlider");
+    sl.value = v;
+    sl.setAttribute("aria-valuetext", v + "%");
+    sl.title = "Volume, " + v + "%";
+    if (document.activeElement !== $("#volValue")) $("#volValue").value = v + "%";
+    $("#volBtn").innerHTML = icon(v === 0 ? "mute" : "volume");
+    IPC.call("player.volume", { value: v / 100 });
+    return v;
+  };
+  const volNow = () => Math.round((S.player.volume || 0) * 100);
+  const volStep = (up) => setVolume(up ? Math.floor(volNow() / 5) * 5 + 5 : Math.ceil(volNow() / 5) * 5 - 5);
+  $("#volSlider").addEventListener("input", (e) => setVolume(e.target.value));
+  $("#volSlider").addEventListener("keydown", (e) => {
+    const up = e.key === "ArrowUp" || e.key === "ArrowRight" || e.key === "PageUp";
+    const down = e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "PageDown";
+    if (up || down) { e.preventDefault(); volStep(up); }
+  });
+  const volBox = $("#volValue");
+  const volWheel = (e) => { e.preventDefault(); if (e.deltaY) volStep(e.deltaY < 0); if (document.activeElement === volBox) volBox.value = String(volNow()); };
+  $("#volSlider").addEventListener("wheel", volWheel, { passive: false });
+  volBox.addEventListener("wheel", volWheel, { passive: false });
+  volBox.addEventListener("focus", () => { volBox.value = String(volNow()); volBox.select(); });
+  volBox.addEventListener("input", () => { const d = volBox.value.replace(/[^0-9]/g, "").slice(0, 3); if (d !== volBox.value) volBox.value = d; });
+  volBox.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); volBox.blur(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); volBox._cancel = true; volBox.blur(); }
+    else if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); volStep(e.key === "ArrowUp"); volBox.value = String(volNow()); volBox.select(); }
+  });
+  volBox.addEventListener("blur", () => {
+    const typed = volBox.value.trim();
+    if (!volBox._cancel && typed !== "" && !isNaN(Number(typed))) setVolume(typed);
+    volBox._cancel = false;
+    volBox.value = volNow() + "%";
   });
   $("#volBtn").addEventListener("click", () => {
-    if (S.player.volume === 0) IPC.call("player.volume", { value: S.lastVol == null ? 0.64 : S.lastVol });
-    else { S.lastVol = S.player.volume; IPC.call("player.volume", { value: 0 }); }
+    if (S.player.volume === 0) setVolume(Math.round((S.lastVol == null ? 0.64 : S.lastVol) * 100));
+    else setVolume(0);
   });
   $("#sleepBtn").addEventListener("click", (e) => { const r = e.currentTarget.getBoundingClientRect(); sleepMenu(r.left, r.top - 8); });
   $("#speedBtn").addEventListener("click", (e) => { const r = e.currentTarget.getBoundingClientRect(); speedMenu(r.left, r.top - 8); });
@@ -3198,6 +3228,101 @@ async function boot() {
   markTabs();
   renderPage();
 }
+/* ---------- tooltips ----------
+   WebView2 draws title attributes as the stock Windows tooltip (grey, square,
+   1px edge). Every title, now and later, moves into data-tip and one styled
+   tip draws it instead, in the main window and in every pop-up window. */
+(function tooltips() {
+  const SHOW_MS = 450, GAP = 8, PAD = 6;
+  let tip = null, target = null, timer = 0, outTimer = 0, shown = false;
+  function adopt(el) {
+    const t = el.getAttribute("title");
+    if (t) el.dataset.tip = t; else delete el.dataset.tip;
+    el.removeAttribute("title");
+    if (el === target && shown) { if (t) fill(el); else hide(true); }
+  }
+  function sweep(node) {
+    if (node.nodeType !== 1) return;
+    if (node.hasAttribute("title")) adopt(node);
+    node.querySelectorAll("[title]").forEach(adopt);
+  }
+  new MutationObserver((list) => {
+    for (const m of list) {
+      if (m.type === "attributes") { if (m.target.hasAttribute("title")) adopt(m.target); }
+      else m.addedNodes.forEach(sweep);
+    }
+  }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["title"] });
+  sweep(document.body || document.documentElement);
+
+  function still() {
+    const r = document.documentElement;
+    return r.dataset.motion === "off" || (r.dataset.still || "").split(" ").includes("tooltips");
+  }
+  function closeMs() {
+    const n = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--dur-close"), 10);
+    return Number.isFinite(n) ? n : 120;
+  }
+  function box() {
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.className = "tip"; tip.hidden = true;
+      tip.setAttribute("role", "tooltip");
+      document.body.appendChild(tip);
+    }
+    return tip;
+  }
+  function fill(el) {
+    const t = box();
+    t.textContent = el.dataset.tip;
+    t.style.left = "0px"; t.style.top = "0px";
+    const r = el.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight;
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    let top = r.bottom + GAP, side = "below";
+    if (top + h > vh - PAD) { top = r.top - GAP - h; side = "above"; }
+    top = Math.max(PAD, Math.min(vh - h - PAD, top));
+    const left = Math.max(PAD, Math.min(vw - w - PAD, r.left + r.width / 2 - w / 2));
+    t.style.left = Math.round(left) + "px"; t.style.top = Math.round(top) + "px";
+    t.dataset.side = side;
+  }
+  function show(el) {
+    if (!el.isConnected || !el.dataset.tip) return;
+    const t = box();
+    clearTimeout(outTimer);
+    t.classList.remove("closing", "show");
+    t.hidden = false;
+    fill(el);
+    void t.offsetWidth;
+    t.classList.add("show");
+    shown = true;
+  }
+  function hide(now) {
+    clearTimeout(timer); timer = 0;
+    target = null;
+    if (!tip || tip.hidden) { shown = false; return; }
+    shown = false;
+    clearTimeout(outTimer);
+    tip.classList.remove("show");
+    if (now || still()) { tip.hidden = true; return; }
+    tip.classList.add("closing");
+    outTimer = setTimeout(() => { tip.hidden = true; tip.classList.remove("closing"); }, closeMs());
+  }
+  document.addEventListener("pointerover", (e) => {
+    const el = e.target.closest && e.target.closest("[data-tip]");
+    if (el === target) return;
+    const moving = shown;
+    hide(true);
+    if (!el || !el.dataset.tip) return;
+    target = el;
+    timer = setTimeout(() => { timer = 0; if (target === el) show(el); }, moving ? 0 : SHOW_MS);
+  }, true);
+  document.addEventListener("pointerout", (e) => {
+    if (target && !(e.relatedTarget && target.contains(e.relatedTarget))) hide(false);
+  }, true);
+  ["pointerdown", "wheel", "keydown"].forEach((k) => document.addEventListener(k, () => hide(true), true));
+  document.addEventListener("scroll", () => hide(true), true);
+  window.addEventListener("blur", () => hide(true));
+})();
+
 if (POPUP_MODE || TOAST_MODE) {
   const b = POPUP_MODE ? bootPopup : bootToast;
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", b);

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const MAX_VOLUME: f64 = 10.0;
+pub const MAX_VOLUME: f64 = 1.0;
 
 /// The app data folder. The SMP_DATA_DIR env var overrides it, which the
 /// --selftest flag and cargo tests use to keep the owner's data untouched.
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_is_limited_to_ten_times() {
+    fn volume_is_limited_to_one_hundred_percent() {
         let mut s = Settings::default();
         assert!(s.set_key("volume", json!(12.0)));
         assert_eq!(s.volume, MAX_VOLUME);

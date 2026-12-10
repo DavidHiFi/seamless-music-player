@@ -907,6 +907,30 @@ impl Library {
         }
     }
 
+    /// Add or refresh these files now, without waiting for a folder scan.
+    pub fn add_files(&self, paths: &[PathBuf]) {
+        let mut changed = false;
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let id: Option<i64> = {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT id FROM tracks WHERE lower(path) = lower(?1)",
+                    params![path.to_string_lossy()],
+                    |r| r.get(0),
+                )
+                .ok()
+            };
+            self.upsert_track(path, file_mtime(path), id);
+            changed = true;
+        }
+        if changed {
+            self.events.emit("library.changed", json!({}));
+        }
+    }
+
     /// Read the tags of one file and insert or update its row.
     fn upsert_track(&self, path: &Path, mtime: i64, id: Option<i64>) {
         let meta = read_tags(path);

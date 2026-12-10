@@ -898,7 +898,12 @@ fn main() {
         smtc,
         discord,
         scrobbler: Scrobbler::new(Arc::clone(&settings)),
-        online: Arc::new(Online::new(Arc::clone(&events), Arc::clone(&settings))),
+        online: Arc::new(Online::new(
+            Arc::clone(&events),
+            Arc::clone(&settings),
+            Arc::clone(&lib),
+            watcher.clone(),
+        )),
         watcher,
     });
     app.online.start_covers();

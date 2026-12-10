@@ -20,3 +20,6 @@ it holds the decisions, the folder ownership, the IPC contract and the speed gat
 - Settings boxes flow in two CSS columns (one under 1040px wide) so no box leaves a hole. Rows have no fill, radius or hover; rows are split by a straight 1px line. Every control uses a real 2px border (padding-box over border-box), never a masked ring or inset shadow.
 - Every setting on the page writes a real backend field; never show a switch that does nothing. Secrets (the ListenBrainz token) are never sent to the page or shown, only "Saved".
 - The output device shows "System default (name)" when the saved id matches no device; never show a raw id.
+- Tooltips go through the one styled `.tip` (app.js `tooltips()`); never leave a `title` attribute, WebView2 draws it as a stock grey tooltip.
+- No fill, knob, glow or line pokes past an edge: inner fills sit at `inset` equal to the edge width with a smaller radius, the toggle knob keeps an even 2px gap, header hover lines run divider to divider. The harness edge audit must find nothing.
+- Downloads save into the library's `Downloads` folder and are added to Songs the moment they finish; a download folder outside the library is added to the library.

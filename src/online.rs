@@ -6,6 +6,7 @@
 //! Downloads folder. The slskd login is read from its own config at run
 //! time and never copied anywhere.
 
+use crate::library::{Library, WatcherCmd};
 use crate::net;
 use crate::settings::SettingsFile;
 use crate::Events;
@@ -106,6 +107,8 @@ pub struct Online {
     inner: Arc<Mutex<Inner>>,
     run: Arc<AtomicU64>,
     poller: Arc<AtomicBool>,
+    lib: Arc<Library>,
+    watcher: Mutex<std::sync::mpsc::Sender<WatcherCmd>>,
 }
 
 struct Inner {
@@ -116,8 +119,15 @@ struct Inner {
 }
 
 impl Online {
-    pub fn new(events: Arc<Events>, settings: Arc<SettingsFile>) -> Self {
+    pub fn new(
+        events: Arc<Events>,
+        settings: Arc<SettingsFile>,
+        lib: Arc<Library>,
+        watcher: std::sync::mpsc::Sender<WatcherCmd>,
+    ) -> Self {
         Online {
+            lib,
+            watcher: Mutex::new(watcher),
             events,
             settings,
             slskd: net::Slskd::new(),
@@ -790,16 +800,29 @@ impl Online {
         Ok(rid.to_string())
     }
 
-    /// Where finished downloads go: the setting, else next to the library.
+    /// Where finished downloads go: the setting, else a Downloads folder in
+    /// the first library folder. The library folders live in the library
+    /// database, not the settings file; reading the settings list sent every
+    /// download to the app's own folder, which nothing watched, so new songs
+    /// never showed (owner bug, 2026-12-10). The target is always made part
+    /// of the library, or a rescan would drop the new rows again.
     fn downloads_target(&self) -> PathBuf {
-        if let Some(f) = self.settings.settings.lock().unwrap().downloads_folder.clone() {
-            return PathBuf::from(f);
+        let chosen = self.settings.settings.lock().unwrap().downloads_folder.clone();
+        let folders = self.lib.folders_paths();
+        let target = match (chosen, folders.first()) {
+            (Some(f), _) if !f.trim().is_empty() => PathBuf::from(f),
+            (_, Some(first)) => Path::new(first).join("Downloads"),
+            _ => crate::settings::app_dir().join("Downloads"),
+        };
+        let inside = folders.iter().any(|f| path_is_under(&target, Path::new(f)));
+        if !inside {
+            let t = target.to_string_lossy().to_string();
+            let _ = std::fs::create_dir_all(&target);
+            if self.lib.add_folder(&t).is_ok() {
+                let _ = self.watcher.lock().unwrap().send(WatcherCmd::Add(t));
+            }
         }
-        let folders = self.settings.settings.lock().unwrap().folders.clone();
-        if let Some(first) = folders.first() {
-            return Path::new(first).join("Downloads");
-        }
-        crate::settings::app_dir().join("Downloads")
+        target
     }
 
     fn ensure_poller(&self) {
@@ -808,8 +831,9 @@ impl Online {
             let events = Arc::clone(&self.events);
             let slskd = net::Slskd::new();
             let poller = Arc::clone(&self.poller);
+            let lib = Arc::clone(&self.lib);
             std::thread::Builder::new().name("online-jobs".into()).spawn(move || {
-                job_loop(inner, events, slskd, poller);
+                job_loop(inner, events, slskd, poller, lib);
             }).ok();
         }
     }
@@ -821,10 +845,12 @@ fn job_loop(
     events: Arc<Events>,
     slskd: net::Slskd,
     poller: Arc<AtomicBool>,
+    lib: Arc<Library>,
 ) {
     loop {
         std::thread::sleep(Duration::from_millis(POLL_MS));
         let mut progress: Vec<Value> = Vec::new();
+        let mut kept: Vec<PathBuf> = Vec::new();
         {
             let mut g = inner.lock().unwrap();
             let now = now_ms();
@@ -845,12 +871,20 @@ fn job_loop(
                 }
                 if !j.active {
                     done_keys.push(key.clone());
+                    if j.mode == "keep" && !j.failed {
+                        kept.extend(j.paths.iter().map(PathBuf::from));
+                    }
                 }
                 progress.push(j.to_json());
             }
             for key in &done_keys {
                 g.jobs.remove(key);
             }
+        }
+        // A kept download joins the library at once, before the page hears
+        // it finished, so the song is there to like and rate straight away.
+        if !kept.is_empty() {
+            lib.add_files(&kept);
         }
         for p in progress {
             events.emit("download.progress", p);
@@ -1151,4 +1185,17 @@ fn finish(j: &mut Job, paths: &[PathBuf]) {
         moved.push(dest.to_string_lossy().to_string());
     }
     j.paths = moved;
+}
+
+/// True when `path` is `root` or sits somewhere inside it (case-insensitive).
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| {
+        let mut s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+        while s.ends_with('\\') {
+            s.pop();
+        }
+        s
+    };
+    let (p, r) = (norm(path), norm(root));
+    !r.is_empty() && (p == r || p.starts_with(&(r + "\\")))
 }

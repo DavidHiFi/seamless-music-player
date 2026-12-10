@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 /// Gain state shared between the player (writers) and the device callback.
 pub struct Shared {
     pub ring: RwLock<Arc<Ring>>,
-    pub volume: AtomicU32,     // f32 bits, 0..10
+    pub volume: AtomicU32,     // f32 bits, 0..1
     pub fade_target: AtomicU32, // f32 bits, 0 or 1
     pub fade_cur: AtomicU32,   // f32 bits, ramps toward the target
     pub fade_step: AtomicU32,  // f32 bits, per-frame gain change
@@ -245,16 +245,16 @@ mod tests {
     }
 
     #[test]
-    fn volume_above_unity_reaches_output_samples() {
+    fn volume_scales_output_samples() {
         let shared = Shared::new(48_000, 1, 16);
         shared.ring.read().unwrap().write(&[0.05, 0.2]);
         shared.fade_cur.store(1.0f32.to_bits(), Ordering::Relaxed);
         shared.fade_target.store(1.0f32.to_bits(), Ordering::Relaxed);
         shared.fade_step.store(0.0f32.to_bits(), Ordering::Relaxed);
-        shared.volume.store(10.0f32.to_bits(), Ordering::Relaxed);
+        shared.volume.store(0.5f32.to_bits(), Ordering::Relaxed);
 
         let mut data = [0.0f32; 2];
         fill(&shared, &mut data, &mut Vec::new());
-        assert_eq!(data, [0.5, 2.0]);
+        assert_eq!(data, [0.025, 0.1]);
     }
 }
