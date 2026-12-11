@@ -121,6 +121,16 @@ pub fn maybe_import(app: &crate::App) {
     let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
     let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
 
+    // A failed import leaves no done marker, so the next launch tries again
+    // instead of the old library being skipped for good.
+    if let Err(e) = &report {
+        crate::notice(
+            "Your old library did not come across",
+            &format!("The import from Dopamine stopped: {e}. It will try again next time the player starts."),
+        );
+        return;
+    }
+
     // The done marker: counts only, never secrets.
     let (ti, to, li, lo, pi, po) = match &report {
         Ok(r) => (
@@ -616,7 +626,13 @@ fn import_settings_from_config(cfg: &Path, out: &mut Map<String, Value>) {
     set("crossfade_seconds", json!(crossfade));
     set("eq_enabled", json!(v["audioEqualizerEnabled"].as_bool().unwrap_or(false)));
     let preset = v["audioEqualizerPreset"].as_str().unwrap_or("flat").to_string();
-    set("eq_preset", json!(format!("{}{}", preset[..1].to_uppercase(), &preset[1..])));
+    // Capitalise by character: an empty or non-ASCII name panicked on [..1].
+    let mut chars = preset.chars();
+    let preset = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Flat".to_string(),
+    };
+    set("eq_preset", json!(preset));
     if let Some(gains) = v["audioEqualizerGains"].as_str() {
         let g: Vec<f64> = gains
             .split(';')

@@ -16,7 +16,8 @@ pub struct Viz {
     window: Vec<f32>,
     input: Vec<f32>,
     spectrum: Vec<realfft::num_complex::Complex<f32>>,
-    scratch: Vec<f32>,
+    frame: Vec<f32>,
+    scratch: Vec<realfft::num_complex::Complex<f32>>,
     bins: Vec<(usize, usize)>,
     pub bars: [f32; BARS],
 }
@@ -41,12 +42,18 @@ impl Viz {
             let b1 = (((f1 / nyq) * FFT_SIZE as f32 / 2.0) as usize).max(b0 + 1);
             bins.push((b0.min(FFT_SIZE / 2 - 1), b1.min(FFT_SIZE / 2)));
         }
+        // The output buffer must be FFT_SIZE/2 + 1 long. An empty one made every
+        // analyse fail, so the bars never moved.
+        let spectrum = fft.make_output_vec();
+        let scratch = fft.make_scratch_vec();
+        let frame = fft.make_input_vec();
         Viz {
             fft,
             window,
             input: Vec::with_capacity(FFT_SIZE),
-            spectrum: Vec::new(),
-            scratch: Vec::new(),
+            spectrum,
+            frame,
+            scratch,
             bins,
             bars: [0.0; BARS],
         }
@@ -55,25 +62,29 @@ impl Viz {
     /// Feed mono mixdown samples; when a frame is full it is analysed and
     /// the bars update. Returns true when a new bar set is ready.
     pub fn feed(&mut self, stereo: &[f32]) -> bool {
-        if self.input.len() >= FFT_SIZE {
-            self.input.clear();
-        }
+        // Every sample is used: a frame that fills mid-chunk is analysed and
+        // the rest of the chunk starts the next one.
+        let mut ready = false;
         for pair in stereo.chunks(2) {
             self.input.push((pair[0] + pair.get(1).copied().unwrap_or(0.0)) * 0.5);
             if self.input.len() == FFT_SIZE {
-                return self.analyse();
+                ready |= self.analyse();
+                self.input.clear();
             }
         }
-        false
+        ready
     }
 
     fn analyse(&mut self) -> bool {
-        let mut frame = std::mem::take(&mut self.input);
-        self.input = Vec::with_capacity(FFT_SIZE);
-        for (s, w) in frame.iter_mut().zip(&self.window) {
-            *s *= w;
+        // Fixed buffers made once in new(): no memory is asked for per frame.
+        for ((d, s), w) in self.frame.iter_mut().zip(&self.input).zip(&self.window) {
+            *d = s * w;
         }
-        if self.fft.process(&mut frame, &mut self.spectrum).is_err() {
+        if self
+            .fft
+            .process_with_scratch(&mut self.frame, &mut self.spectrum, &mut self.scratch)
+            .is_err()
+        {
             return false;
         }
         for (i, &(b0, b1)) in self.bins.iter().enumerate() {

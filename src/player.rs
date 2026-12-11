@@ -5,7 +5,7 @@
 
 use crate::audio::decode::Decoder;
 use crate::audio::dsp::{Dsp, to_stereo};
-use crate::audio::engine::Engine;
+use crate::audio::engine::{DeviceStatus, Engine};
 use crate::audio::output;
 use crate::audio::resample::Resampler;
 use crate::library::Library;
@@ -13,6 +13,7 @@ use crate::settings::{SettingsFile, MAX_VOLUME};
 use crate::Events;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +29,11 @@ pub struct PlayerState {
     pub shuffle: bool,
     pub loop_mode: String,
     pub sleep_timer: Option<f64>,
+    /// Stop when the song playing now ends.
+    pub sleep_eos: bool,
+    /// Wall clock (unix seconds) when a minutes timer stops playback.
+    pub sleep_ends_at: Option<f64>,
+    pub speed: f64,
     pub queue: Vec<i64>,
     pub index: usize,
 }
@@ -44,6 +50,9 @@ impl Default for PlayerState {
             shuffle: false,
             loop_mode: "off".into(),
             sleep_timer: None,
+            sleep_eos: false,
+            sleep_ends_at: None,
+            speed: 1.0,
             queue: Vec::new(),
             index: 0,
         }
@@ -61,7 +70,18 @@ impl PlayerState {
             "volume": self.volume,
             "shuffle": self.shuffle,
             "loop": self.loop_mode,
-            "sleepTimer": self.sleep_timer,
+            // The page reads minutes, endOfSong and endsAt; a bare number
+            // left its badge and menu ticks blank.
+            "sleepTimer": if self.sleep_timer.map(|m| m > 0.0).unwrap_or(false) || self.sleep_eos {
+                json!({
+                    "minutes": self.sleep_timer,
+                    "endOfSong": self.sleep_eos,
+                    "endsAt": self.sleep_ends_at,
+                })
+            } else {
+                Value::Null
+            },
+            "speed": self.speed,
         })
     }
 }
@@ -83,6 +103,10 @@ pub struct Player {
     /// The track id preloaded into the engine as the next one.
     next_id: Mutex<Option<i64>>,
     pub viz_visible: AtomicBool,
+    /// The page shows the visualiser.
+    viz_wanted: AtomicBool,
+    /// The main window is on screen (not hidden to the tray or minimised).
+    window_seen: AtomicBool,
     pub viz_shown: AtomicBool,
     generation: AtomicU64,
 }
@@ -96,7 +120,10 @@ impl Player {
             state.volume = s.volume.clamp(0.0, MAX_VOLUME);
             state.shuffle = s.shuffle;
             state.loop_mode = s.loop_mode.clone();
-            state.sleep_timer = s.sleep_timer_minutes;
+            // A sleep timer belongs to one listening session; it never
+            // comes back armed after a restart.
+            state.sleep_timer = None;
+            state.speed = if s.speed.is_finite() { s.speed.clamp(0.5, 2.0) } else { 1.0 };
             state.queue = s.last_queue.clone();
             state.index = s.last_index.min(state.queue.len().saturating_sub(1));
             if let Some(id) = s.last_track {
@@ -113,13 +140,7 @@ impl Player {
             }
         }
         engine.set_volume(state.volume as f32);
-        let sleep = Sleep {
-            deadline: state
-                .sleep_timer
-                .filter(|m| *m > 0.0)
-                .map(|m| Instant::now() + Duration::from_secs_f64(m * 60.0)),
-            end_of_song: false,
-        };
+        let sleep = Sleep { deadline: None, end_of_song: false };
         let player = Arc::new(Player {
             events,
             lib,
@@ -130,6 +151,8 @@ impl Player {
             sleep: Mutex::new(sleep),
             next_id: Mutex::new(None),
             viz_visible: AtomicBool::new(false),
+            viz_wanted: AtomicBool::new(false),
+            window_seen: AtomicBool::new(true),
             viz_shown: AtomicBool::new(false),
             generation: AtomicU64::new(0),
         });
@@ -229,6 +252,18 @@ impl Player {
         self.count_leaving(st.track_id, st.position);
         st.queue = track_ids.to_vec();
         st.index = start.min(track_ids.len().saturating_sub(1));
+        // With shuffle on, a new list plays in shuffled order from the song
+        // picked; turning shuffle off goes back to the list as given.
+        {
+            let mut order = self.order_before_shuffle.lock().unwrap();
+            if st.shuffle && st.queue.len() > 1 {
+                *order = st.queue.clone();
+                st.queue = self.shuffled(&st.queue, st.index);
+                st.index = 0;
+            } else {
+                order.clear();
+            }
+        }
         st.playing = true;
         st.position = 0.0;
         if let Some(id) = st.queue.get(st.index).copied() {
@@ -238,13 +273,6 @@ impl Player {
             st.track = None;
             st.duration = 0.0;
         }
-        *self.sleep.lock().unwrap() = Sleep {
-            deadline: st
-                .sleep_timer
-                .filter(|m| *m > 0.0)
-                .map(|m| Instant::now() + Duration::from_secs_f64(m * 60.0)),
-            end_of_song: false,
-        };
         drop(st);
         self.refresh_next();
         self.push_state();
@@ -277,7 +305,6 @@ impl Player {
         if first.exists() {
             self.engine.play(&first, 0.0);
         }
-        *self.sleep.lock().unwrap() = Sleep { deadline: None, end_of_song: false };
         drop(st);
         self.push_state();
         Ok(json!({ "ok": true }))
@@ -414,19 +441,31 @@ impl Player {
                 if order.is_empty() && st.queue.len() > 1 {
                     *order = st.queue.clone();
                 }
-                let cur = st.queue.get(st.index).copied();
-                let mut rng = self.rng();
-                let mut q = st.queue.clone();
-                for i in (1..q.len()).rev() {
-                    let j = (rng % (i as u64 + 1)) as usize;
-                    q.swap(i, j);
-                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                }
-                st.queue = q;
-                st.index = cur.and_then(|c| st.queue.iter().position(|&x| x == c)).unwrap_or(0);
+                // The song playing now stays on top; the rest follow in a new order.
+                st.queue = self.shuffled(&st.queue, st.index);
+                st.index = 0;
             } else if !order.is_empty() {
                 let cur = st.queue.get(st.index).copied();
-                st.queue = order.clone();
+                // Back to the list as it was, minus songs removed while
+                // shuffled, plus songs added since (in the order they sit).
+                let mut left: HashMap<i64, usize> = HashMap::new();
+                for &id in &st.queue {
+                    *left.entry(id).or_default() += 1;
+                }
+                let mut back: Vec<i64> = Vec::with_capacity(st.queue.len());
+                for &id in order.iter() {
+                    if let Some(n) = left.get_mut(&id).filter(|n| **n > 0) {
+                        *n -= 1;
+                        back.push(id);
+                    }
+                }
+                for &id in &st.queue {
+                    if let Some(n) = left.get_mut(&id).filter(|n| **n > 0) {
+                        *n -= 1;
+                        back.push(id);
+                    }
+                }
+                st.queue = back;
                 *order = Vec::new();
                 st.index = cur.and_then(|c| st.queue.iter().position(|&x| x == c)).unwrap_or(0);
             }
@@ -435,6 +474,24 @@ impl Player {
         self.refresh_next();
         self.push_state();
         Ok(json!({ "ok": true }))
+    }
+
+    /// The queue in a random order with the song at `keep` moved to the top.
+    fn shuffled(&self, queue: &[i64], keep: usize) -> Vec<i64> {
+        let mut q = queue.to_vec();
+        if q.is_empty() {
+            return q;
+        }
+        let first = q.remove(keep.min(q.len() - 1));
+        let mut rng = self.rng();
+        for i in (1..q.len()).rev() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // The high bits: an LCG's low bits repeat in short cycles.
+            let j = ((rng >> 33) % (i as u64 + 1)) as usize;
+            q.swap(i, j);
+        }
+        q.insert(0, first);
+        q
     }
 
     /// A tiny xorshift from the clock: enough for a shuffle, no crate.
@@ -476,6 +533,19 @@ impl Player {
         Ok(json!({ "ok": true }))
     }
 
+    /// Playback speed, 0.5 to 2, kept across restarts.
+    pub fn set_speed(&self, rate: f64) -> Result<Value, String> {
+        if !rate.is_finite() {
+            return Err("speed must be a number".into());
+        }
+        let rate = rate.clamp(0.5, 2.0);
+        self.settings.update(|s| s.speed = rate);
+        self.state.lock().unwrap().speed = rate;
+        self.engine.set_speed(rate);
+        self.push_state();
+        Ok(json!({ "ok": true, "speed": rate }))
+    }
+
     pub fn queue_json(&self) -> Value {
         let st = self.state.lock().unwrap();
         json!({ "items": self.lib.tracks_by_ids(&st.queue), "index": st.index })
@@ -499,17 +569,48 @@ impl Player {
     }
 
     pub fn queue_remove(&self, indexes: &[usize]) -> Result<Value, String> {
+        let mut restart = false;
         {
             let mut st = self.state.lock().unwrap();
             let mut idx: Vec<usize> = indexes.to_vec();
             idx.sort_unstable();
             idx.dedup();
-            for i in idx.into_iter().rev() {
-                if i < st.queue.len() {
-                    st.queue.remove(i);
+            idx.retain(|&i| i < st.queue.len());
+            let cur = st.index;
+            let removed_current = st.track_id.is_some() && idx.contains(&cur);
+            // Songs taken out above the playing one shift it up; the old
+            // clamp left the index pointing one song too far down.
+            let above = idx.iter().filter(|&&i| i < cur).count();
+            for &i in idx.iter().rev() {
+                st.queue.remove(i);
+            }
+            st.index = cur.saturating_sub(above).min(st.queue.len().saturating_sub(1));
+            if removed_current {
+                if st.queue.is_empty() {
+                    st.playing = false;
+                    st.position = 0.0;
+                    st.track_id = None;
+                    st.track = None;
+                    st.duration = 0.0;
+                    self.engine.pause();
+                    self.engine.set_next(None);
+                } else {
+                    // The playing song left the queue: the one after it starts.
+                    restart = true;
                 }
             }
-            st.index = st.index.min(st.queue.len().saturating_sub(1));
+        }
+        if restart {
+            self.bump();
+            let mut st = self.state.lock().unwrap();
+            if let Some(id) = st.queue.get(st.index).copied() {
+                let was_playing = st.playing;
+                st.position = 0.0;
+                self.start_track(&mut st, id, 0.0);
+                if !was_playing {
+                    self.engine.pause();
+                }
+            }
         }
         self.refresh_next();
         self.push_state();
@@ -522,12 +623,18 @@ impl Player {
             if from < st.queue.len() && to < st.queue.len() && from != to {
                 let id = st.queue.remove(from);
                 st.queue.insert(to, id);
-                // Re-find the playing track so the index follows it.
-                if let Some(cur) = st.track_id {
-                    if let Some(p) = st.queue.iter().position(|&x| x == cur) {
-                        st.index = p;
-                    }
-                }
+                // Follow the playing slot by position, so a song that sits in
+                // the queue twice does not send the index to its other copy.
+                let cur = st.index;
+                st.index = if from == cur {
+                    to
+                } else if from < cur && to >= cur {
+                    cur - 1
+                } else if from > cur && to <= cur {
+                    cur + 1
+                } else {
+                    cur
+                };
                 st.index = st.index.min(st.queue.len().saturating_sub(1));
             }
         }
@@ -537,19 +644,43 @@ impl Player {
     }
 
     pub fn sleep_timer(&self, minutes: Option<f64>, end_of_song: bool) -> Result<Value, String> {
-        self.settings.update(|s| s.sleep_timer_minutes = minutes);
+        let minutes = minutes.filter(|m| m.is_finite() && *m > 0.0).map(|m| m.min(24.0 * 60.0));
+        // Old builds saved the timer and re-armed it at every launch.
+        self.settings.update(|s| s.sleep_timer_minutes = None);
         {
             let mut st = self.state.lock().unwrap();
             st.sleep_timer = minutes;
+            st.sleep_eos = end_of_song && minutes.is_none();
+            st.sleep_ends_at = minutes.map(|m| crate::library::now_secs() as f64 + m * 60.0);
         }
         let mut sl = self.sleep.lock().unwrap();
-        sl.end_of_song = end_of_song;
-        sl.deadline = minutes
-            .filter(|m| *m > 0.0)
-            .map(|m| Instant::now() + Duration::from_secs_f64(m * 60.0));
+        sl.end_of_song = end_of_song && minutes.is_none();
+        sl.deadline = minutes.map(|m| Instant::now() + Duration::from_secs_f64(m * 60.0));
         drop(sl);
         self.push_state();
         Ok(json!({ "ok": true }))
+    }
+
+    /// The timer fired or was cancelled: forget it everywhere.
+    fn clear_sleep(&self) {
+        *self.sleep.lock().unwrap() = Sleep { deadline: None, end_of_song: false };
+        let mut st = self.state.lock().unwrap();
+        st.sleep_timer = None;
+        st.sleep_eos = false;
+        st.sleep_ends_at = None;
+    }
+
+    /// True once when "stop at the end of this song" should act now.
+    fn take_end_of_song(&self) -> bool {
+        let mut sl = self.sleep.lock().unwrap();
+        if sl.end_of_song {
+            sl.end_of_song = false;
+            drop(sl);
+            self.clear_sleep();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn eq_get(&self) -> Value {
@@ -561,40 +692,80 @@ impl Player {
         if gains.len() != 10 {
             return Err("eq needs 10 gains".into());
         }
-        let g = gains.to_vec();
+        // The same limits the sound uses, so the sliders show what plays.
+        let g: Vec<f64> = gains
+            .iter()
+            .map(|v| if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 })
+            .collect();
         let preset = preset.to_string();
-        self.settings.update(|s| {
+        // The sound changes first, so a slow or failed save never delays it.
+        self.engine.set_eq(enabled, &g);
+        let saved = self.settings.try_update(|s| {
             s.eq_enabled = enabled;
             s.eq_preset = preset;
             s.eq_gains = g;
         });
-        self.engine.set_eq(enabled, gains);
-        Ok(json!({ "ok": true }))
+        match saved {
+            Ok((_, s)) => Ok(json!({
+                "ok": true,
+                "enabled": s.eq_enabled,
+                "preset": s.eq_preset,
+                "gains": s.eq_gains,
+            })),
+            Err(e) => {
+                eprintln!("eq save failed: {e}");
+                Err("The new sound plays, but it could not be saved.".into())
+            }
+        }
     }
 
     /// The 10 EQ bands, 31 Hz to 16 kHz, the classic ten.
     pub const EQ_BANDS: [f64; 10] =
         [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
-    /// Output devices, (id, name) pairs with the default first.
+    /// Output devices with their Windows names, the default first. `active`
+    /// marks the one playing now.
     pub fn list_devices(&self) -> Value {
         let devs = output::list_devices();
+        let now = self.engine.device();
         let items: Vec<Value> = devs
             .into_iter()
-            .map(|(name, default)| json!({ "id": name, "name": name, "default": default }))
+            .map(|(name, default)| {
+                let active = now.ok && now.name == name;
+                json!({ "id": name, "name": name, "default": default, "active": active })
+            })
             .collect();
         json!(items)
     }
 
+    /// The device playing now, in the shape the page reads.
+    pub fn device_status(&self) -> Value {
+        let id = self.settings.settings.lock().unwrap().device_id.clone().unwrap_or_default();
+        device_json(&self.engine.device(), &id)
+    }
+
+    /// Switch the output device and wait (up to 6 s) until the sound really
+    /// plays there, keeping the spot in the song and play or pause. A blank
+    /// id follows the Windows default. Blocks, so call it off the UI thread.
     pub fn set_device(&self, id: &str, name: Option<&str>) -> Result<Value, String> {
-        let id = id.to_string();
-        let name = name.map(String::from);
-        self.settings.update(|s| {
-            s.device_id = Some(id);
-            s.device_name = name;
+        let id = id.trim().to_string();
+        let name = if id.is_empty() { None } else { name.map(str::trim).filter(|n| !n.is_empty()).map(String::from) };
+        let saved = self.settings.try_update(|s| {
+            s.device_id = if id.is_empty() { None } else { Some(id.clone()) };
+            s.device_name = name.clone().or_else(|| s.device_id.clone());
         });
-        self.engine.reopen();
-        Ok(json!({ "ok": true }))
+        let Some(st) = self.engine.reopen_wait(Duration::from_secs(6)) else {
+            return Err("The sound did not switch in time. Try again in a moment.".into());
+        };
+        if !st.ok {
+            eprintln!("device open failed: {:?}", st.error);
+            return Err("No sound device could be opened. Check one is plugged in and turned on.".into());
+        }
+        if let Err(e) = saved {
+            eprintln!("device save failed: {e}");
+            return Err(format!("Playing on {}, but the choice could not be saved.", st.name));
+        }
+        Ok(device_json(&st, &id))
     }
 
     /// Remember the queue and position for the next start.
@@ -611,8 +782,23 @@ impl Player {
 
     /// The UI shows or hides the visualizer; bars only flow while true.
     pub fn set_viz_visible(&self, visible: bool) {
-        self.viz_visible.store(visible, Ordering::Relaxed);
-        self.engine.set_viz(visible);
+        self.viz_wanted.store(visible, Ordering::Relaxed);
+        self.refresh_viz();
+    }
+
+    /// The main window was shown, hidden or minimised. Bars are only worked
+    /// out while the page wants them and the window can be seen.
+    pub fn set_window_seen(&self, seen: bool) {
+        if self.window_seen.swap(seen, Ordering::Relaxed) != seen {
+            self.refresh_viz();
+        }
+    }
+
+    fn refresh_viz(&self) {
+        let on = self.viz_wanted.load(Ordering::Relaxed) && self.window_seen.load(Ordering::Relaxed);
+        if self.viz_visible.swap(on, Ordering::Relaxed) != on {
+            self.engine.set_viz(on);
+        }
     }
 }
 
@@ -672,6 +858,13 @@ fn ticker_loop(p: Arc<Player>) {
                         crate::scrobble::now_playing(t);
                     }
                     drop(st);
+                    if p.take_end_of_song() {
+                        p.engine.pause();
+                        p.engine.seek(0.0);
+                        let mut st = p.state.lock().unwrap();
+                        st.playing = false;
+                        st.position = 0.0;
+                    }
                     p.refresh_next();
                     p.push_state();
                 }
@@ -683,19 +876,27 @@ fn ticker_loop(p: Arc<Player>) {
                         p.count_leaving(id, 0.0);
                     }
                     let again = natural && p.state.lock().unwrap().loop_mode == "one";
-                    if again {
+                    if natural && p.take_end_of_song() {
+                        let mut st = p.state.lock().unwrap();
+                        st.playing = false;
+                        st.position = 0.0;
+                        drop(st);
+                        p.push_state();
+                    } else if again {
                         p.replay_current();
                     } else {
                         p.next();
                     }
                 }
-                crate::audio::engine::EngineEv::Device { name, rate, ok } => {
-                    if !ok {
-                        p.events.emit(
-                            "player.deviceLost",
-                            json!({ "name": name, "rate": rate }),
-                        );
+                crate::audio::engine::EngineEv::Device(st) => {
+                    // Every switch, fall-back and recovery reaches the page,
+                    // so the device list always shows what really plays.
+                    let id = p.settings.settings.lock().unwrap().device_id.clone().unwrap_or_default();
+                    let v = device_json(&st, &id);
+                    if !st.ok || st.fell_back {
+                        p.events.emit("player.deviceLost", v.clone());
                     }
+                    p.events.emit("player.device", v);
                 }
                 crate::audio::engine::EngineEv::Started { duration, .. } => {
                     let mut st = p.state.lock().unwrap();
@@ -706,6 +907,15 @@ fn ticker_loop(p: Arc<Player>) {
         }
 
         let playing = p.state.lock().unwrap().playing;
+        if !playing {
+            // A timer that runs out while paused just ends quietly, so the
+            // next press of play is not stopped straight away.
+            let lapsed = p.sleep.lock().unwrap().deadline.map(|d| Instant::now() >= d).unwrap_or(false);
+            if lapsed {
+                p.clear_sleep();
+                p.push_state();
+            }
+        }
         if playing {
             let pos = p.engine.position();
             {
@@ -735,6 +945,7 @@ fn ticker_loop(p: Arc<Player>) {
                     st.playing = false;
                 }
                 p.engine.pause();
+                p.clear_sleep();
                 p.push_state();
             }
             if last_save.elapsed() >= Duration::from_secs(5) {
@@ -745,13 +956,29 @@ fn ticker_loop(p: Arc<Player>) {
     }
 }
 
+/// A device status for the page: what plays, what was asked for, and why
+/// they differ.
+pub fn device_json(st: &DeviceStatus, id: &str) -> Value {
+    json!({
+        "ok": st.ok,
+        "id": id,
+        "name": st.name,
+        "rate": st.rate,
+        "channels": st.channels,
+        "followsDefault": st.follows_default,
+        "fellBack": st.fell_back,
+        "wanted": st.wanted,
+        "error": st.error,
+    })
+}
+
 /// Decode a real file through the whole chain to a null sink for `secs`,
 /// checking the samples are not silent and the timing tracks. Used by the
 /// load gate check and as a cargo test when G:\Music exists.
 pub fn selftest(path: &Path, secs: f64) -> Result<String, String> {
     let mut dec = Decoder::open(path)?;
     let (rg_t, rg_a) = (dec.info.rg_track, dec.info.rg_album);
-    let mut dsp = Dsp::new(dec.info.sample_rate);
+    let mut dsp = Dsp::new();
     dsp.set_rg_gains(rg_t, rg_a);
     let rate = 48000u32;
     let mut res = Resampler::new(dec.info.sample_rate, rate, 2)?;

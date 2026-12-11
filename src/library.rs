@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS tracks (
 CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_key);
 CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artists);
+CREATE INDEX IF NOT EXISTS idx_tracks_path_nocase ON tracks(path COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS playlists (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
@@ -80,11 +81,70 @@ impl Library {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "synchronous", "NORMAL").ok();
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        register_name_in(&conn).map_err(|e| e.to_string())?;
         Ok(Library { conn: Mutex::new(conn), events, db_path: db_path.to_path_buf() })
+    }
+
+    /// Open the library, and if the file is damaged, move it aside and start a
+    /// fresh one so the app still opens. The note says what happened, for the
+    /// page to show once.
+    pub fn open_or_recover(db_path: &Path, events: Arc<Events>) -> Result<(Library, Option<String>), String> {
+        let healthy = |lib: &Library| -> bool {
+            let conn = lib.conn.lock().unwrap();
+            conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                .map(|v| v.eq_ignore_ascii_case("ok"))
+                .unwrap_or(false)
+        };
+        match Library::open(db_path, Arc::clone(&events)) {
+            Ok(lib) if healthy(&lib) => return Ok((lib, None)),
+            Ok(lib) => drop(lib),
+            Err(_) => {}
+        }
+        let stamp = now_secs();
+        let mut moved = false;
+        for ext in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{}", db_path.display(), ext));
+            if from.exists() {
+                let to = PathBuf::from(format!("{}.damaged-{}{}", db_path.display(), stamp, ext));
+                moved |= std::fs::rename(&from, &to).is_ok();
+            }
+        }
+        let lib = Library::open(db_path, events)?;
+        let note = if moved {
+            "Your library file was damaged, so a fresh one was started. Your songs come back on the next scan. The old file was kept beside it."
+        } else {
+            "Your library file could not be read, so a fresh one was started. Your songs come back on the next scan."
+        };
+        Ok((lib, Some(note.to_string())))
     }
 
     pub fn path(&self) -> &Path {
         &self.db_path
+    }
+
+    // ---- small saved values (kv table) ----
+
+    pub fn kv_get(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0)).ok()
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO kv(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        );
+    }
+
+    pub fn kv_delete(&self, key: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM kv WHERE key = ?1", params![key]);
+    }
+
+    pub fn kv_delete_prefix(&self, prefix: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM kv WHERE substr(key, 1, length(?1)) = ?1", params![prefix]);
     }
 
     // ---- rows ----
@@ -217,26 +277,37 @@ impl Library {
         })
     }
 
-    /// Distinct names in a JSON-array column.
-    fn collect_distinct(&self, col: &str) -> HashMap<String, i64> {
+    /// Distinct names in a JSON-array column, keyed by lowercase, with the
+    /// spelling seen most often (so "AC/DC" never shows as "ac/dc").
+    fn collect_distinct(&self, col: &str) -> HashMap<String, (String, i64)> {
         let conn = self.conn.lock().unwrap();
         let mut st = match conn.prepare(&format!("SELECT {col} FROM tracks")) {
             Ok(s) => s,
             Err(_) => return HashMap::new(),
         };
         let rows = st.query_map([], |r| r.get::<_, String>(0)).map(|it| it.collect::<Vec<_>>()).unwrap_or_default();
-        let mut counts: HashMap<String, i64> = HashMap::new();
+        let mut spellings: HashMap<String, HashMap<String, i64>> = HashMap::new();
         for row in rows.into_iter().flatten() {
             if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&row) {
                 for v in arr {
-                    if let Some(name) = v.as_str() {
-                        let key = name.to_lowercase();
-                        *counts.entry(key).or_insert(0) += 1;
+                    if let Some(name) = v.as_str().map(str::trim).filter(|n| !n.is_empty()) {
+                        *spellings.entry(name.to_lowercase()).or_default().entry(name.to_string()).or_insert(0) += 1;
                     }
                 }
             }
         }
-        counts
+        spellings
+            .into_iter()
+            .map(|(key, forms)| {
+                let total = forms.values().sum();
+                let shown = forms
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|f| f.0)
+                    .unwrap_or_else(|| key.clone());
+                (key, (shown, total))
+            })
+            .collect()
     }
 
     fn count_distinct(&self, col: &str) -> i64 {
@@ -303,14 +374,13 @@ impl Library {
         let mut conds = Vec::new();
         let mut binds: Vec<String> = Vec::new();
         if let Some(a) = artist {
-            conds.push("(album_artists LIKE ? OR artists LIKE ?)");
-            let like = format!("%\"{}\"%", a.replace('\"', ""));
-            binds.push(like.clone());
-            binds.push(like);
+            conds.push("(name_in(album_artists, ?) OR name_in(artists, ?))");
+            binds.push(a.to_string());
+            binds.push(a.to_string());
         }
         if let Some(g) = genre {
-            conds.push("genres LIKE ?");
-            binds.push(format!("%\"{}\"%", g.replace('\"', "")));
+            conds.push("name_in(genres, ?)");
+            binds.push(g.to_string());
         }
         let where_sql = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
         let conn = self.conn.lock().unwrap();
@@ -393,7 +463,7 @@ impl Library {
         for row in rows.into_iter().flatten() {
             if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&row.0) {
                 for v in arr {
-                    if let Some(name) = v.as_str() {
+                    if let Some(name) = v.as_str().map(str::trim) {
                         albums_per
                             .entry(name.to_lowercase())
                             .or_default()
@@ -406,11 +476,11 @@ impl Library {
         drop(conn);
         let mut items: Vec<Value> = counts
             .into_iter()
-            .map(|(name, track_count)| {
+            .map(|(key, (name, track_count))| {
                 json!({
                     "name": name,
                     "trackCount": track_count,
-                    "albumCount": albums_per.get(&name).map(|s| s.len()).unwrap_or(0),
+                    "albumCount": albums_per.get(&key).map(|s| s.len()).unwrap_or(0),
                 })
             })
             .collect();
@@ -426,9 +496,9 @@ impl Library {
         let counts = self.collect_distinct("genres");
         let mut items: Vec<Value> = counts
             .into_iter()
-            .map(|(name, track_count)| json!({ "name": name, "trackCount": track_count }))
+            .map(|(_, (name, track_count))| json!({ "name": name, "trackCount": track_count }))
             .collect();
-        items.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+        items.sort_by_cached_key(|v| v["name"].as_str().unwrap_or("").to_lowercase());
         json!(items)
     }
 
@@ -458,10 +528,9 @@ impl Library {
     }
 
     pub fn artist(&self, name: &str) -> Value {
-        let like = format!("%\"{}\"%", name.replace('\"', ""));
         let track_ids = self.ids_by_where(
-            "WHERE artists LIKE ?1 ORDER BY album COLLATE NOCASE, disc_no, track_no, title COLLATE NOCASE",
-            &[&like],
+            "WHERE name_in(artists, ?1) ORDER BY album COLLATE NOCASE, disc_no, track_no, title COLLATE NOCASE",
+            &[&name],
             "",
         );
         let albums = self.album_rows(Some(name), None);
@@ -499,10 +568,11 @@ impl Library {
     }
 
     pub fn folder(&self, path: &str) -> Value {
-        let prefix = format!("{}%", path.trim_end_matches('\\'));
-        let deep_prefix = format!("{}\\%", path.trim_end_matches('\\'));
+        // Only songs inside this folder: "D:\Music" must not match "D:\Music Old".
+        let prefix = under_like(path);
+        let deep_prefix = format!("{}%\\%", &prefix[..prefix.len() - 1]);
         let direct = self.query_tracks(
-            "WHERE path LIKE ?1 AND path NOT LIKE ?2",
+            "WHERE path LIKE ?1 ESCAPE '^' AND path NOT LIKE ?2 ESCAPE '^'",
             &[&prefix, &deep_prefix],
             "title COLLATE NOCASE",
             0,
@@ -515,10 +585,10 @@ impl Library {
                 let p = e.path();
                 if p.is_dir() {
                     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let count_prefix = format!("{}%", p.to_string_lossy());
+                    let count_prefix = under_like(&p.to_string_lossy());
                     let count: i64 = {
                         let conn = self.conn.lock().unwrap();
-                        conn.query_row("SELECT COUNT(*) FROM tracks WHERE path LIKE ?1", params![count_prefix], |r| r.get(0))
+                        conn.query_row("SELECT COUNT(*) FROM tracks WHERE path LIKE ?1 ESCAPE '^'", params![count_prefix], |r| r.get(0))
                             .unwrap_or(0)
                     };
                     subfolders.push(json!({ "name": name, "path": p.to_string_lossy(), "trackCount": count }));
@@ -548,8 +618,29 @@ impl Library {
             let conn = self.conn.lock().unwrap();
             conn.execute("DELETE FROM folders WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
             if let Some(p) = &path {
-                let like = format!("{}%", p.trim_end_matches('\\'));
-                let _ = conn.execute("DELETE FROM tracks WHERE path LIKE ?1", params![like]);
+                // Only this folder's songs, and only when no other watched
+                // folder still covers them (a parent or the same drive twice).
+                let like = under_like(p);
+                let others: Vec<String> = conn
+                    .prepare("SELECT path FROM folders")
+                    .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+                    .unwrap_or_default();
+                let covered = others.iter().any(|o| is_under(p, o));
+                if !covered {
+                    // A watched folder inside this one keeps its own songs.
+                    let rows: Vec<(i64, String)> = conn
+                        .prepare("SELECT id, path FROM tracks WHERE path LIKE ?1 ESCAPE '^'")
+                        .and_then(|mut st| {
+                            st.query_map(params![like], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                                .map(|it| it.flatten().collect())
+                        })
+                        .unwrap_or_default();
+                    for (tid, tp) in rows {
+                        if !others.iter().any(|o| is_under(&tp, o)) {
+                            let _ = conn.execute("DELETE FROM tracks WHERE id = ?1", params![tid]);
+                        }
+                    }
+                }
             }
         }
         self.events.emit("library.changed", json!({}));
@@ -573,12 +664,19 @@ impl Library {
             .filter(|a| a["name"].as_str().unwrap_or("").to_lowercase().contains(&q.to_lowercase()))
             .take(50)
             .collect();
-        let artists: Vec<Value> = self
+        let ql = q.trim().to_lowercase();
+        let mut artists: Vec<(String, i64)> = self
             .collect_distinct("artists")
-            .into_keys()
-            .filter(|n| n.contains(&q.to_lowercase()))
+            .into_iter()
+            .filter(|(key, _)| key.contains(&ql))
+            .map(|(_, shown)| shown)
+            .collect();
+        // Busiest artists first, so the one you meant is near the top.
+        artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        let artists: Vec<Value> = artists
+            .into_iter()
             .take(50)
-            .map(|n| json!({ "name": n }))
+            .map(|(n, c)| json!({ "name": n, "trackCount": c }))
             .collect();
         json!({ "tracks": tracks, "albums": albums, "artists": artists })
     }
@@ -625,17 +723,15 @@ impl Library {
             };
             if let Some(p) = path {
                 let pb = PathBuf::from(&p);
-                if pb.exists() {
-                    match recycle_file(&pb) {
-                        Ok(()) => deleted += 1,
-                        Err(_) => failed += 1,
-                    }
-                } else {
+                // Each song stands alone: one file that will not go (often the
+                // one playing) keeps its own row and no longer blocks the rest.
+                let gone = if pb.exists() { recycle_file(&pb).is_ok() } else { true };
+                if gone {
                     deleted += 1;
-                }
-                if failed == 0 {
                     let conn = self.conn.lock().unwrap();
                     let _ = conn.execute("DELETE FROM tracks WHERE id = ?1", params![id]);
+                } else {
+                    failed += 1;
                 }
             }
         }
@@ -687,7 +783,7 @@ impl Library {
             .map(|p| {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                let count = std::fs::read_to_string(p)
+                let count = read_playlist_text(p)
                     .map(|body| logic::read_m3u(&body, &dir).len())
                     .unwrap_or(0);
                 json!({
@@ -704,14 +800,20 @@ impl Library {
         let Some(file) = self.playlist_file(path) else {
             return json!({ "items": [], "missing": 0 });
         };
-        let body = std::fs::read_to_string(&file).unwrap_or_default();
+        let body = read_playlist_text(&file).unwrap_or_default();
         let playlist_dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let entries = logic::read_m3u(&body, &playlist_dir);
         let mut items = Vec::new();
         let mut missing = 0i64;
-        for e in entries {
+        for (line, e) in entries.into_iter().enumerate() {
             match self.track_by_path(&e.full_path) {
-                Some(t) => items.push(t),
+                // "entry" is the song's line in the file. The page sends it
+                // back for remove and reorder, so a missing song hidden from
+                // the list never shifts which line gets changed.
+                Some(mut t) => {
+                    t["entry"] = json!(line);
+                    items.push(t);
+                }
                 None => missing += 1,
             }
         }
@@ -722,7 +824,7 @@ impl Library {
     /// relative paths relative.
     fn playlist_lines(&self, file: &Path) -> Vec<String> {
         let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-        logic::read_m3u(&std::fs::read_to_string(file).unwrap_or_default(), &dir)
+        logic::read_m3u(&read_playlist_text(file).unwrap_or_default(), &dir)
             .into_iter()
             .map(|e| e.raw_path)
             .collect()
@@ -733,12 +835,25 @@ impl Library {
     }
 
     pub fn artist_track_ids(&self, name: &str) -> Vec<i64> {
-        let pat = format!("%{}%", serde_json::to_string(name).unwrap_or_default());
         self.ids_by_where(
-            "WHERE artists LIKE ?1 OR album_artists LIKE ?1",
-            &[&pat],
+            "WHERE name_in(artists, ?1) OR name_in(album_artists, ?1)",
+            &[&name],
             "album COLLATE NOCASE, disc_no, track_no",
         )
+    }
+
+    pub fn genre_track_ids(&self, name: &str) -> Vec<i64> {
+        self.ids_by_where(
+            "WHERE name_in(genres, ?1)",
+            &[&name],
+            "album COLLATE NOCASE, disc_no, track_no",
+        )
+    }
+
+    /// One genre's songs, sorted like the songs table.
+    pub fn genre_tracks(&self, name: &str, sort: &str, offset: i64, limit: i64) -> Value {
+        let (total, items) = self.query_tracks("WHERE name_in(genres, ?1)", &[&name], &Self::track_order(sort), offset, limit);
+        json!({ "total": total, "items": items })
     }
 
     pub fn playlist_track_ids(&self, path: &str) -> Vec<i64> {
@@ -818,6 +933,22 @@ impl Library {
         Ok(json!({ "ok": true }))
     }
 
+    /// Move one line of the playlist file to where another sits.
+    pub fn playlist_move(&self, path: &str, from: usize, to: usize) -> Result<Value, String> {
+        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
+        let mut entries = self.playlist_lines(&file);
+        if from >= entries.len() || to >= entries.len() {
+            return Err("That song is no longer in the playlist".into());
+        }
+        if from != to {
+            let e = entries.remove(from);
+            entries.insert(to, e);
+            std::fs::write(&file, logic::write_m3u(&entries)).map_err(|e| e.to_string())?;
+            self.events.emit("library.changed", json!({}));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
     pub fn playlist_reorder(&self, path: &str, order: &[usize]) -> Result<Value, String> {
         let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
         let entries = self.playlist_lines(&file);
@@ -840,9 +971,34 @@ impl Library {
 
     /// Rescan every watched folder: add new files, update changed ones, drop
     /// gone ones. Emits scan.progress while running and library.changed after.
+    /// One scan at a time. A request that lands mid-scan runs once more
+    /// when it ends, so nothing asked for is lost and no two scans fight.
     pub fn rescan(&self, events: &Arc<Events>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SCANNING: AtomicBool = AtomicBool::new(false);
+        static AGAIN: AtomicBool = AtomicBool::new(false);
+        if SCANNING.swap(true, Ordering::AcqRel) {
+            AGAIN.store(true, Ordering::Release);
+            return;
+        }
+        loop {
+            self.rescan_once(events);
+            if !AGAIN.swap(false, Ordering::AcqRel) {
+                break;
+            }
+        }
+        SCANNING.store(false, Ordering::Release);
+    }
+
+    fn rescan_once(&self, events: &Arc<Events>) {
         let mut files = Vec::new();
+        // Each watched folder, and whether it could be read this time. An
+        // unplugged drive or offline share reads as "not read", and its songs
+        // keep their likes, plays and ratings until it is back.
+        let mut roots: Vec<(String, bool)> = Vec::new();
         for folder in self.folders_paths() {
+            let readable = std::fs::read_dir(&folder).is_ok();
+            roots.push((folder.trim_end_matches(['\\', '/']).to_lowercase() + "\\", readable));
             walk_audio(Path::new(&folder), 0, &mut files);
         }
         let total = files.len() as i64;
@@ -889,7 +1045,7 @@ impl Library {
         // Rows whose files are gone.
         let gone: Vec<i64> = existing
             .iter()
-            .filter(|(p, _)| !seen.contains(p.as_str()))
+            .filter(|(p, _)| !seen.contains(p.as_str()) && row_is_gone(p, &roots))
             .map(|(_, (_, id))| *id)
             .collect();
         if !gone.is_empty() {
@@ -917,7 +1073,7 @@ impl Library {
             let id: Option<i64> = {
                 let conn = self.conn.lock().unwrap();
                 conn.query_row(
-                    "SELECT id FROM tracks WHERE lower(path) = lower(?1)",
+                    "SELECT id FROM tracks WHERE path = ?1 COLLATE NOCASE",
                     params![path.to_string_lossy()],
                     |r| r.get(0),
                 )
@@ -1005,17 +1161,41 @@ impl Library {
                 let mut debouncer =
                     match notify_debouncer_full::new_debouncer(Duration::from_millis(800), None, ev_tx) {
                         Ok(d) => d,
-                        Err(_) => return,
+                        Err(e) => {
+                            eprintln!("folder watcher could not start: {e}");
+                            crate::notice(
+                                "New songs will not show up on their own",
+                                "The app could not watch your music folders. Use Rescan in Folders after adding songs.",
+                            );
+                            return;
+                        }
                     };
-                {
-                    for folder in lib.folders_paths() {
-                        let _ = debouncer.watch(Path::new(&folder), notify::RecursiveMode::Recursive);
+                // Folders that could not be watched (an unplugged drive, an
+                // offline share) are tried again every minute.
+                let mut unwatched: Vec<String> = Vec::new();
+                for folder in lib.folders_paths() {
+                    if debouncer.watch(Path::new(&folder), notify::RecursiveMode::Recursive).is_err() {
+                        unwatched.push(folder);
                     }
-                    loop {
-                        match ev_rx.recv_timeout(Duration::from_millis(200)) {
-                            Ok(_events) => {
-                                // Any change: rescan. The scan diffs by path and
-                                // mtime, so it only touches what actually moved.
+                }
+                let mut retry_at = std::time::Instant::now() + Duration::from_secs(60);
+                loop {
+                    match ev_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(Ok(events)) => {
+                            // Only changes that can touch the library start a
+                            // rescan: a song, a playlist, or a folder (a name
+                            // with no extension). The scan diffs by path and
+                            // mtime, so it only touches what actually moved.
+                            let relevant = events.iter().any(|e| {
+                                e.paths.iter().any(|p| match p.extension().and_then(|x| x.to_str()) {
+                                    None => true,
+                                    Some(x) => {
+                                        let x = x.to_ascii_lowercase();
+                                        AUDIO_EXTS.contains(&x.as_str()) || x == "m3u" || x == "m3u8"
+                                    }
+                                })
+                            });
+                            if relevant {
                                 let lib2 = Arc::clone(&lib);
                                 let ev = Arc::clone(&lib.events);
                                 std::thread::Builder::new()
@@ -1023,18 +1203,42 @@ impl Library {
                                     .spawn(move || lib2.rescan(&ev))
                                     .ok();
                             }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                         }
-                        while let Ok(cmd) = cmd_rx.try_recv() {
-                            match cmd {
-                                WatcherCmd::Add(p) => {
-                                    let _ = debouncer.watch(Path::new(&p), notify::RecursiveMode::Recursive);
-                                }
-                                WatcherCmd::Remove(p) => {
-                                    let _ = debouncer.unwatch(Path::new(&p));
+                        Ok(Err(errs)) => {
+                            for e in errs {
+                                eprintln!("folder watcher: {e}");
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            WatcherCmd::Add(p) => {
+                                if debouncer.watch(Path::new(&p), notify::RecursiveMode::Recursive).is_err() {
+                                    unwatched.push(p);
                                 }
                             }
+                            WatcherCmd::Remove(p) => {
+                                unwatched.retain(|u| !u.eq_ignore_ascii_case(&p));
+                                let _ = debouncer.unwatch(Path::new(&p));
+                            }
+                        }
+                    }
+                    if !unwatched.is_empty() && std::time::Instant::now() >= retry_at {
+                        retry_at = std::time::Instant::now() + Duration::from_secs(60);
+                        let before = unwatched.len();
+                        unwatched.retain(|p| {
+                            debouncer.watch(Path::new(p), notify::RecursiveMode::Recursive).is_err()
+                        });
+                        if unwatched.len() < before {
+                            // A folder came back: pick up what changed while away.
+                            let lib2 = Arc::clone(&lib);
+                            let ev = Arc::clone(&lib.events);
+                            std::thread::Builder::new()
+                                .name("rescan".into())
+                                .spawn(move || lib2.rescan(&ev))
+                                .ok();
                         }
                     }
                 }
@@ -1136,6 +1340,45 @@ pub fn read_tags(path: &Path) -> FileMeta {
         serde_json::from_str::<Vec<String>>(&meta.album_artists_json).unwrap_or_default();
     meta.album_key = logic::album_key(&meta.album, &album_artists);
     meta
+}
+
+/// A LIKE pattern for everything inside `dir` (and nothing beside it), with
+/// SQL wildcards in the folder name escaped by `^`. Use with `ESCAPE '^'`.
+fn under_like(dir: &str) -> String {
+    let d = dir.trim_end_matches(['\\', '/']);
+    let mut s = String::with_capacity(d.len() + 3);
+    for c in d.chars() {
+        if matches!(c, '%' | '_' | '^') {
+            s.push('^');
+        }
+        s.push(c);
+    }
+    s.push_str("\\%");
+    s
+}
+
+/// True when `path` sits inside folder `dir` (case-blind, whole folder names).
+fn is_under(path: &str, dir: &str) -> bool {
+    let p = path.trim_end_matches(['\\', '/']).to_lowercase();
+    let d = dir.trim_end_matches(['\\', '/']).to_lowercase();
+    p != d && p.starts_with(&(d + "\\"))
+}
+
+/// A row the scan did not see is dropped only when its file is really gone:
+/// not when its drive is unplugged, its watched folder could not be read, or
+/// it lives outside the watched folders (a download) and is still on disk.
+fn row_is_gone(lower_path: &str, roots: &[(String, bool)]) -> bool {
+    let path = Path::new(lower_path);
+    if path.exists() {
+        return false;
+    }
+    if let Some((_, readable)) = roots.iter().find(|(r, _)| lower_path.starts_with(r.as_str())) {
+        return *readable;
+    }
+    match path.ancestors().filter(|a| !a.as_os_str().is_empty()).last() {
+        Some(drive) => drive.exists(),
+        None => false,
+    }
 }
 
 fn walk_audio(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -1277,5 +1520,92 @@ mod rescan_tests {
         assert_eq!(n, 1);
         drop(lib);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A playlist file as text. UTF-8 first (byte-order mark dropped); anything
+/// else is read as Windows-1252, the old Windows default, so a playlist
+/// saved by an older player keeps its songs instead of reading as empty and
+/// being overwritten by the next edit.
+fn read_playlist_text(file: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(file)?;
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&bytes);
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| cp1252(b)).collect(),
+    })
+}
+
+fn cp1252(b: u8) -> char {
+    const HIGH: [char; 32] = [
+        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+        '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+    ];
+    match b {
+        0x80..=0x9F => HIGH[(b - 0x80) as usize],
+        _ => b as char,
+    }
+}
+
+#[cfg(test)]
+mod playlist_text_tests {
+    use super::*;
+
+    #[test]
+    fn old_windows_playlists_keep_their_songs() {
+        let dir = std::env::temp_dir().join(format!("smp-pl-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("old.m3u");
+        std::fs::write(&f, b"D:\\M\xfasica\\Caf\xe9.mp3\r\n").unwrap();
+        assert_eq!(read_playlist_text(&f).unwrap(), "D:\\M\u{fa}sica\\Caf\u{e9}.mp3\r\n");
+        std::fs::write(&f, b"\xEF\xBB\xBFa.flac\n").unwrap();
+        assert_eq!(read_playlist_text(&f).unwrap(), "a.flac\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `name_in(json_array, name)`: true when the array holds the name, ignoring
+/// case for every letter (SQLite's own LIKE only folds A to Z, so names with
+/// accents such as "Édith" matched nothing).
+fn register_name_in(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "name_in",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let list = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let want = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+            Ok(names_hold(&list, &want))
+        },
+    )
+}
+
+fn names_hold(list: &str, want: &str) -> bool {
+    let want = want.trim().to_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    match serde_json::from_str::<Value>(list) {
+        Ok(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|n| n.trim().to_lowercase() == want),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::names_hold;
+
+    #[test]
+    fn names_match_any_case_with_accents() {
+        assert!(names_hold(r#"["Édith Piaf","Other"]"#, "édith piaf"));
+        assert!(names_hold(r#"["Die Ärzte"]"#, "DIE ÄRZTE"));
+        assert!(!names_hold(r#"["Édith Piaf"]"#, "Edith"));
+        assert!(!names_hold("not json", "x"));
     }
 }

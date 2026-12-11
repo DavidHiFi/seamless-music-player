@@ -23,6 +23,8 @@ const fmtTime = (s) => {
   return h ? `${h}:${String(m % 60).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
 };
 const fmtCount = (n) => (n == null ? "" : n.toLocaleString("en-GB"));
+/* "1 song", "2 songs": every count in the app goes through here. */
+const countOf = (n, word) => fmtCount(n || 0) + " " + (n === 1 ? word : word + "s");
 const fmtPlays = (n) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n ?? 0));
 
 /* ---------- icons: no emoji, line style, currentColor ---------- */
@@ -98,12 +100,19 @@ const IPC = (() => {
   function call(cmd, args) {
     return new Promise((resolve) => {
       const id = seq++;
-      pending.set(id, resolve);
+      pending.set(id, { resolve, cmd });
       send({ id, cmd, args: args || {} });
       setTimeout(() => {
-        if (pending.has(id)) { pending.delete(id); resolve(null); }
+        if (pending.has(id)) { pending.delete(id); resolve(null); failed(cmd, "It took too long to answer."); }
       }, 20000);
     });
+  }
+  /* Things the owner asked for that failed say so in a toast. Background
+     reads (lists, lyrics, searches) fail quietly and their page shows why. */
+  const LOUD = /^(player\.(play|radio|queueAdd|queueRemove|queueMove|speed|sleepTimer|loop|shuffle)|playlists\.(create|rename|delete|add|remove|reorder)|track\.|library\.(addFolder|removeFolder|rescan)|online\.(stream|download|cancel)|devices\.set|eq\.set|settings\.set|app\.startup)$/;
+  function failed(cmd, why) {
+    if (!LOUD.test(cmd) || typeof window.__ipcFail !== "function") return;
+    try { window.__ipcFail(cmd, why); } catch (err) { console.error(err); }
   }
   function fire(name, payload) {
     (listeners.get(name) || []).forEach((fn) => {
@@ -118,8 +127,11 @@ const IPC = (() => {
       listeners.get(name).push(fn);
     },
     _reply(id, ok, data) {
-      const res = pending.get(id);
-      if (res) { pending.delete(id); res(ok ? data : null); }
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      p.resolve(ok ? data : null);
+      if (!ok) failed(p.cmd, typeof data === "string" ? data : "");
     },
     _event: fire,
   };
@@ -168,8 +180,45 @@ function toast(kind, title, text, extra) {
   const still = (r.dataset.still || "").split(" ").includes("toasts");
   const motion = { on: r.dataset.motion !== "off" && !still, speed: r.dataset.speed || "normal" };
   const x = extra || {};
-  IPC.call("toast.show", { kind: kind || "ok", title: String(title || ""), text: String(text || ""), art: x.art || null, ic: x.ic || "", key: x.key || "", motion }).catch(() => {});
+  /* A toast with a button (Undo) keeps its action here: the toast window only
+     sends back which one was pressed. */
+  let actionId = "";
+  if (x.action && typeof x.onAction === "function") {
+    actionId = "a" + (++TOAST_ACTIONS.seq);
+    TOAST_ACTIONS.map.set(actionId, x.onAction);
+    setTimeout(() => TOAST_ACTIONS.map.delete(actionId), 60000);
+  }
+  IPC.call("toast.show", { kind: kind || "ok", title: String(title || ""), text: String(text || ""), art: x.art || null, ic: x.ic || "", key: x.key || "", action: actionId ? String(x.action) : "", actionId, motion }).catch(() => {});
 }
+const TOAST_ACTIONS = { seq: 0, map: new Map() };
+function runToastAction(p) {
+  const fn = p && TOAST_ACTIONS.map.get(p.actionId);
+  if (!fn) return;
+  TOAST_ACTIONS.map.delete(p.actionId);
+  Promise.resolve().then(fn).catch(() => toast("error", "That did not work", "Something went wrong. Try again in a moment."));
+}
+/* The one place a failed action is reported. The reason from the app is
+   shown when it reads as plain words, otherwise a calm general line. */
+const FAIL_TITLES = [
+  [/^player\.(play|radio)$/, "Could not start playing"],
+  [/^player\.queue/, "The queue did not change"],
+  [/^player\.speed$/, "Speed did not change"],
+  [/^player\./, "That did not work"],
+  [/^playlists\./, "The playlist did not change"],
+  [/^track\.delete$/, "Could not delete"],
+  [/^track\./, "That did not save"],
+  [/^library\./, "The library did not change"],
+  [/^online\./, "The download did not start"],
+  [/^devices\./, "Could not switch speakers"],
+  [/^eq\./, "The equaliser did not save"],
+  [/^settings\./, "The setting did not save"],
+  [/^app\.startup$/, "Could not change start up"],
+];
+window.__ipcFail = (cmd, why) => {
+  const hit = FAIL_TITLES.find(([re]) => re.test(cmd));
+  const plain = why && why.length < 120 && !/[{}_:\\]|error|panic/i.test(why) ? why.charAt(0).toUpperCase() + why.slice(1) : "";
+  toast("error", hit ? hit[1] : "That did not work", plain || "Something went wrong. Try again in a moment.");
+};
 /* A song toast leads with its cover, like Spotify; others with a status icon. */
 function toastNode(kind, title, text, art, ic) {
   const t = el("div", "toast pop-surface" + (kind === "error" ? " error" : kind === "warn" ? " warn" : "") + (art ? " has-art" : ""));
@@ -212,9 +261,18 @@ function closePop(node, anim, remove) {
 }
 
 /* ---------- pop-ups through the native acrylic window (SPEC.md contract) ---------- */
+function popupReturnFocus(w) {
+  const el = w && w._return;
+  if (!el || !el.isConnected) return;
+  const a = document.activeElement;
+  if (a && a !== document.body && a !== el) return;
+  try { el.focus({ preventScroll: true }); } catch {}
+}
 function popupOpen(kind, opts) {
   opts = opts || {};
   const token = "p" + (++popupSeq);
+  // Focus goes back to whatever opened it once it closes.
+  opts._return = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
   popupWaiters.set(token, opts);
   popupTokenNow = token;
   return IPC.call("popup.open", {
@@ -339,7 +397,28 @@ function trackRow(t, opts) {
     playFromList(opts.listIds || [t.id], (opts.listIds || [t.id]).indexOf(t.id));
   });
   r.addEventListener("contextmenu", (e) => { e.preventDefault(); trackMenu([t.id], e.clientX, e.clientY, opts.ctx); });
+  keyRow(r, () => r.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
   return r;
+}
+/* Keyboard use for a list row or tile: Tab reaches it, Enter or Space opens
+   or plays it, the menu key or Shift+F10 opens its menu, and the up and down
+   arrows step to the row beside it. */
+function keyRow(node, onEnter) {
+  node.tabIndex = 0;
+  node.addEventListener("keydown", (e) => {
+    if (e.target !== node) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onEnter(); return; }
+    if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+      e.preventDefault();
+      const b = node.getBoundingClientRect();
+      node.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: b.left + 24, clientY: b.top + b.height / 2 }));
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const sib = e.key === "ArrowDown" ? node.nextElementSibling : node.previousElementSibling;
+      if (sib && sib.tabIndex === 0) { e.preventDefault(); sib.focus(); sib.scrollIntoView({ block: "nearest" }); }
+    }
+  });
 }
 function tile(o) {
   const t = el("div", "tile eframe");
@@ -357,6 +436,8 @@ function tile(o) {
   t.appendChild(el("div", "tile-sub", esc(o.sub || "")));
   t.addEventListener("click", o.onOpen);
   t.addEventListener("contextmenu", (e) => { e.preventDefault(); o.onMenu && o.onMenu(e.clientX, e.clientY); });
+  keyRow(t, () => o.onOpen && o.onOpen());
+  t.setAttribute("aria-label", o.name + (o.sub ? ", " + o.sub : ""));
   return t;
 }
 function stateBox(kind, iconName, title, text, actionLabel, onAction) {
@@ -378,7 +459,7 @@ async function playTracksOf(list) {
    Every like, rating and playlist add goes through here, so each one says
    what it did in a toast, the way Spotify does (owner, 2026-12-03). */
 function songsLabel(ids) {
-  if (ids.length !== 1) return ids.length + " songs";
+  if (ids.length !== 1) return countOf(ids.length, "song");
   const t = knownTrack(ids[0]);
   return (t && t.title) || "This song";
 }
@@ -420,7 +501,7 @@ function trackMenu(ids, x, y, ctx) {
   plKids.push("sep", { label: "New playlist", ic: "plus", fn: () => newPlaylistDialog(ids) });
   const items = [
     { label: multi ? "Play now" : "Play now", ic: "play", fn: async () => { await playFromList(ids, 0); } },
-    { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: ids, next: true }).then(() => toast("ok", songsLabel(ids), "Plays next", { art: songsArt(ids), ic: "next" })) },
+    { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: ids, next: true }).then((r) => r && toast("ok", songsLabel(ids), "Plays next", { art: songsArt(ids), ic: "next" })) },
     { label: "Add to queue", ic: "queueadd", fn: () => addToQueue(ids) },
     "sep",
     { label: "Add to playlist", ic: "plus", children: plKids },
@@ -434,7 +515,7 @@ function trackMenu(ids, x, y, ctx) {
       const pl = S.playlistsState && S.playlistsState.current;
       if (!pl) return;
       const idxs = ctx.indexes || [];
-      await IPC.call("playlists.remove", { path: pl.path, indexes: idxs });
+      if (!(await IPC.call("playlists.remove", { path: pl.path, indexes: idxs }))) return;
       toast("ok", songsLabel(ids), "Removed from " + pl.name, { art: songsArt(ids), ic: "playlists" });
       refreshPlaylist(pl.path);
     } });
@@ -456,10 +537,10 @@ function knownTrack(id) {
 function allLoved(ids) { return ids.length > 0 && ids.every((id) => { const t = knownTrack(id); return !!(t && t.love); }); }
 function confirmDelete(ids) {
   showDialog("Delete from library",
-    `<p>Delete ${ids.length === 1 ? "this song" : ids.length + " songs"} from your library? The files move to the Recycle Bin.</p>`,
+    `<p>Delete ${ids.length === 1 ? "this song" : countOf(ids.length, "song")} from your library? The files move to the Recycle Bin.</p>`,
     [
       { label: "Cancel" },
-      { label: "Delete", primary: true, fn: async () => { await IPC.call("track.delete", { ids }); S.selection.clear(); renderPage(); } },
+      { label: "Delete", primary: true, fn: async () => { if (!(await IPC.call("track.delete", { ids }))) return; S.selection.clear(); renderPage(); } },
     ]);
 }
 async function newPlaylistDialog(addIds) {
@@ -726,7 +807,7 @@ async function screenHome(root, token) {
   const ov = S.overview || await IPC.call("library.overview");
   if (token !== S.renderToken) return;
   S.overview = ov;
-  root.appendChild(pageHead("Home", ov && ov.tracks ? fmtCount(ov.tracks) + " songs ready" : ""));
+  root.appendChild(pageHead("Home", ov && ov.tracks ? countOf(ov.tracks, "song") + " ready" : ""));
   if (!ov || !ov.tracks) {
     root.appendChild(stateBox("info", "home", "Your library is empty",
       "No songs yet. Add the folder where your music lives and it fills up on its own.",
@@ -738,7 +819,7 @@ async function screenHome(root, token) {
     const s = el("button", "stat eframe");
     s.title = "Open " + l;
     s.appendChild(el("div", "stat-value", fmtCount(n)));
-    s.appendChild(el("div", "stat-label", l));
+    s.appendChild(el("div", "stat-label", n === 1 ? l.replace(/s$/, "") : l));
     s.addEventListener("click", () => nav(page));
     stats.appendChild(s);
   });
@@ -762,7 +843,9 @@ async function screenHome(root, token) {
     more.addEventListener("click", () => nav("albums"));
     row.append(h, more);
     blk.appendChild(row);
-    blk.appendChild(albumGrid(albums.slice(0, 12), token));
+    const recent = albumGrid(albums.slice(0, 24), token);
+    blk.appendChild(recent);
+    fitRows(recent, 2);
     root.appendChild(blk);
   }
   const top = await IPC.call("library.tracks", { sort: "playCount", offset: 0, limit: 8 });
@@ -777,6 +860,47 @@ async function screenHome(root, token) {
     root.appendChild(blk);
   }
 }
+/* A button that runs one job at a time: clicks while it works are ignored,
+   so a double click never adds a folder twice or starts two scans. */
+function onceClick(btn, fn) {
+  btn.addEventListener("click", async (e) => {
+    if (btn._busy) return;
+    btn._busy = true;
+    btn.setAttribute("aria-busy", "true");
+    try { await fn(e); } finally { btn._busy = false; btn.removeAttribute("aria-busy"); }
+  });
+}
+/* Streaming the same result twice in a row within a moment is one request. */
+let lastStream = { id: null, at: 0 };
+function streamResult(resultId) {
+  const now = Date.now();
+  if (lastStream.id === resultId && now - lastStream.at < 1500) return;
+  lastStream = { id: resultId, at: now };
+  IPC.call("online.stream", { resultId });
+}
+async function rescanNow() {
+  if (await IPC.call("library.rescan", {})) toast("ok", "Rescan started", "New songs show up as they are found.", { ic: "sort" });
+}
+/* Queue a whole album, artist or genre; the app looks up its songs. */
+async function queueSource(src, next, name, art) {
+  const r = await IPC.call("player.queueAdd", Object.assign({ next: !!next }, src));
+  if (r) toast("ok", name || "Added", next ? "Plays next" : "Added to the queue", { art: art || null, ic: next ? "next" : "queueadd" });
+}
+/* Show only whole rows: a lone tile wrapping onto a row of its own looks
+   like a mistake. Re-fits as the window changes width. */
+function fitRows(grid, rows) {
+  const fit = () => {
+    if (!grid.isConnected) { ro.disconnect(); return; }
+    const cols = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length || 1;
+    const kids = Array.from(grid.children);
+    const show = Math.min(kids.length, cols * rows);
+    const whole = kids.length >= cols ? show - (show % cols) : show;
+    kids.forEach((k, i) => { k.style.display = i < whole ? "" : "none"; });
+  };
+  const ro = new ResizeObserver(() => requestAnimationFrame(fit));
+  ro.observe(grid);
+  requestAnimationFrame(fit);
+}
 function albumGrid(albums, token) {
   const g = el("div", "grid");
   albums.forEach((a) => {
@@ -784,10 +908,11 @@ function albumGrid(albums, token) {
       name: a.title || a.name || "?", sub: (a.artists || a.artist || [""])[0] || (a.year ? String(a.year) : ""),
       art: a.artworkId, icon: "albums",
       onOpen: () => nav("album", { albumKey: a.albumKey || a.key || a.title }),
-      onPlay: () => playFromList([a.albumKey], 0),
+      onPlay: () => IPC.call("player.play", { albumKey: a.albumKey || a.key }),
       onMenu: (x, y) => showMenu([
         { label: "Play now", ic: "play", fn: () => IPC.call("player.play", { albumKey: a.albumKey || a.key }) },
-        { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: [a.albumKey], next: true }) },
+        { label: "Play next", ic: "next", fn: () => queueSource({ albumKey: a.albumKey || a.key }, true, a.title || a.name, a.artworkId) },
+        { label: "Add to queue", ic: "queueadd", fn: () => queueSource({ albumKey: a.albumKey || a.key }, false, a.title || a.name, a.artworkId) },
         { label: "Show artist", ic: "artists", fn: () => a.artist && nav("artist", { name: a.artist }) },
       ], x, y),
     }));
@@ -799,17 +924,19 @@ function albumGrid(albums, token) {
 async function screenArtists(root, token) {
   const list = await IPC.call("library.artists", { kind: "track" });
   if (token !== S.renderToken) return;
-  root.appendChild(pageHead("Artists", list && list.length ? fmtCount(list.length) + " artists" : ""));
+  root.appendChild(pageHead("Artists", list && list.length ? countOf(list.length, "artist") : ""));
   if (!list || !list.length) return root.appendChild(emptyLibraryBox());
   const g = el("div", "grid");
   list.forEach((a) => g.appendChild(tile({
-    name: a.name, sub: a.albumCount ? a.albumCount + " albums" : "",
+    name: a.name, sub: a.albumCount ? countOf(a.albumCount, "album") : "",
     art: a.imageId || a.artworkId, icon: "artists",
     onOpen: () => nav("artist", { name: a.name }),
     onPlay: () => IPC.call("player.play", { artist: a.name }),
     onMenu: (x, y) => showMenu([
       { label: "Play now", ic: "play", fn: () => IPC.call("player.play", { artist: a.name }) },
-      { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: [a.name], next: true }) },
+      { label: "Play next", ic: "next", fn: () => queueSource({ artist: a.name }, true, a.name, a.imageId || a.artworkId) },
+      { label: "Add to queue", ic: "queueadd", fn: () => queueSource({ artist: a.name }, false, a.name, a.imageId || a.artworkId) },
+      { label: "Start radio", ic: "radio", fn: () => IPC.call("player.radio", { artist: a.name }) },
     ], x, y),
   })));
   root.appendChild(g);
@@ -817,16 +944,18 @@ async function screenArtists(root, token) {
 async function screenGenres(root, token) {
   const list = await IPC.call("library.genres");
   if (token !== S.renderToken) return;
-  root.appendChild(pageHead("Genres", list && list.length ? fmtCount(list.length) + " genres" : ""));
+  root.appendChild(pageHead("Genres", list && list.length ? countOf(list.length, "genre") : ""));
   if (!list || !list.length) return root.appendChild(emptyLibraryBox());
   const g = el("div", "grid");
   list.forEach((gn) => g.appendChild(tile({
-    name: gn.name, sub: gn.trackCount ? gn.trackCount + " songs" : "", art: gn.artworkId, icon: "genres",
+    name: gn.name, sub: gn.trackCount ? countOf(gn.trackCount, "song") : "", art: gn.artworkId, icon: "genres",
     onOpen: () => nav("genre", { name: gn.name }),
     onPlay: () => IPC.call("player.play", { genre: gn.name }),
     onMenu: (x, y) => showMenu([
       { label: "Play now", ic: "play", fn: () => IPC.call("player.play", { genre: gn.name }) },
-      { label: "Play next", ic: "next", fn: () => IPC.call("player.queueAdd", { trackIds: [gn.name], next: true }) },
+      { label: "Play next", ic: "next", fn: () => queueSource({ genre: gn.name }, true, gn.name, gn.artworkId) },
+      { label: "Add to queue", ic: "queueadd", fn: () => queueSource({ genre: gn.name }, false, gn.name, gn.artworkId) },
+      { label: "Start radio", ic: "radio", fn: () => IPC.call("player.radio", { genre: gn.name }) },
     ], x, y),
   })));
   root.appendChild(g);
@@ -834,7 +963,7 @@ async function screenGenres(root, token) {
 async function screenAlbums(root, token) {
   const list = await IPC.call("library.albums", { sort: "artist" });
   if (token !== S.renderToken) return;
-  root.appendChild(pageHead("Albums", list && list.length ? fmtCount(list.length) + " albums" : ""));
+  root.appendChild(pageHead("Albums", list && list.length ? countOf(list.length, "album") : ""));
   if (!list || !list.length) return root.appendChild(emptyLibraryBox());
   root.appendChild(albumGrid(list, token));
 }
@@ -869,6 +998,7 @@ function loadColWidths() {
   }
   return colWidthCache;
 }
+const DEFAULT_SONG_COLS = ["num", "art", "title", "artist", "album", "genres", "year", "dur", "rating", "plays", "love", "added"];
 function saveColWidths(w) {
   colWidthCache = w;
   try { localStorage.setItem("smp.colWidths", JSON.stringify(w)); } catch {}
@@ -876,7 +1006,14 @@ function saveColWidths(w) {
 
 async function screenSongs(root, token) {
   S.selection.clear(); S.anchor = null;
-  if (!S.songsCols) S.songsCols = ["num", "art", "title", "artist", "album", "genres", "year", "dur", "rating", "plays", "love", "added"];
+  if (!S.songsCols) {
+    // The picked columns come back after a restart; unknown names are dropped.
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("smp.songsCols") || "null"); } catch {}
+    const known = new Set(SONG_COLS.map(([k]) => k));
+    saved = Array.isArray(saved) ? saved.filter((k) => known.has(k)) : null;
+    S.songsCols = saved && saved.length > 2 ? saved : DEFAULT_SONG_COLS.slice();
+  }
   S.songs = { total: 0, cache: new Map(), fetched: new Set() };
 
   const tools = el("div", "songs-tools");
@@ -1123,7 +1260,7 @@ function songRow(t, i) {
 }
 function ratingStars(n, dim) {
   let out = "";
-  for (let k = 1; k <= 5; k++) out += `<span class="star${k <= n ? " on" : ""}${dim ? " sm" : ""}">${icon("star")}</span>`;
+  for (let k = 1; k <= 5; k++) out += `<span class="star${k <= n ? " on" : ""}${dim ? " sm" : ""}" role="radio" aria-checked="${k === n}" aria-label="${k} ${k === 1 ? "star" : "stars"}">${icon("star")}</span>`;
   return out;
 }
 async function ensureSongs(from, to, token) {
@@ -1261,7 +1398,17 @@ function columnPicker() {
     { label: "Done", primary: true, fn: (vals) => {
       const picked = (vals && vals.cols) || [];
       const next = SONG_COLS.filter(([k]) => k === "num" || picked.includes(k)).map(([k]) => k);
-      if (next.length > 2) { S.songsCols = next; renderPage(); }
+      if (next.length > 2) {
+        S.songsCols = next;
+        try { localStorage.setItem("smp.songsCols", JSON.stringify(next)); } catch {}
+        renderPage();
+      }
+    } },
+    { label: "Reset", fn: () => {
+      S.songsCols = DEFAULT_SONG_COLS.slice();
+      try { localStorage.removeItem("smp.songsCols"); localStorage.removeItem("smp.colWidths"); } catch {}
+      colWidthCache = null;
+      renderPage();
     } },
   ]);
 }
@@ -1281,7 +1428,7 @@ async function screenArtist(root, token) {
   text.appendChild(el("span", "banner-tag", "Artist"));
   text.appendChild(el("div", "banner-name", esc(name)));
   const sub = el("div", "banner-sub");
-  sub.innerHTML = `<span>${(res.albums || []).length} albums</span><span class="sep">·</span><span>${(res.tracks || []).length} songs</span>`;
+  sub.innerHTML = `<span>${countOf((res.albums || []).length, "album")}</span><span class="sep">·</span><span>${countOf((res.tracks || []).length, "song")}</span>`;
   text.appendChild(sub);
   const actions = el("div", "banner-actions");
   const play = el("button", "btn primary", icon("play") + "Play");
@@ -1330,7 +1477,7 @@ async function screenAlbum(root, token) {
   const sub = el("div", "banner-sub");
   sub.innerHTML = `<span class="lnk" data-artist="${esc(artist)}">${esc(artist)}</span>` +
     (a.year ? `<span class="sep">·</span><span>${esc(a.year)}</span>` : "") +
-    `<span class="sep">·</span><span>${(res.tracks || []).length} songs</span>`;
+    `<span class="sep">·</span><span>${countOf((res.tracks || []).length, "song")}</span>`;
   sub.querySelector(".lnk").addEventListener("click", () => artist && nav("artist", { name: artist }));
   text.appendChild(sub);
   const actions = el("div", "banner-actions");
@@ -1414,7 +1561,7 @@ async function screenLikes(root, token) {
 async function screenPlaylists(root, token) {
   const list = await loadPlaylists();
   if (token !== S.renderToken) return;
-  root.appendChild(pageHead("Playlists", list.length ? list.length + " playlists" : ""));
+  root.appendChild(pageHead("Playlists", list.length ? countOf(list.length, "playlist") : ""));
   if (!list.length) {
     root.appendChild(stateBox("info", "playlists", "No playlists yet",
       "Make one, then right click any song to add it.", "New playlist", () => newPlaylistDialog()));
@@ -1427,7 +1574,7 @@ async function screenPlaylists(root, token) {
   list.forEach((p) => {
     const r = el("div", "row");
     r.style.cursor = "pointer";
-    r.innerHTML = `${icon("playlists")}<div class="r-titles"><div class="r-name">${esc(p.name)}</div><div class="r-sub">${p.trackCount || 0} songs</div></div>`;
+    r.innerHTML = `${icon("playlists")}<div class="r-titles"><div class="r-name">${esc(p.name)}</div><div class="r-sub">${countOf(p.trackCount || 0, "song")}</div></div>`;
     r.addEventListener("click", () => nav("playlist", { path: p.path }));
     r.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -1454,13 +1601,17 @@ async function screenPlaylist(root, token) {
   const res = await IPC.call("playlists.tracks", { path });
   if (token !== S.renderToken) return;
   root.innerHTML = "";
-  S.playlistsState = { current: p, tracks: res || [] };
-  const tracks = res || [];
+  // The reply is { items, missing }; reading it as a list showed every
+  // playlist as empty.
+  const tracks = (res && Array.isArray(res.items)) ? res.items : (Array.isArray(res) ? res : []);
+  const missing = (res && res.missing) || 0;
+  S.playlistsState = { current: p, tracks };
   const banner = el("div", "banner");
   const text = el("div", "banner-text");
   text.appendChild(el("span", "banner-tag", "Playlist"));
   text.appendChild(el("div", "banner-name", esc(p.name)));
-  text.appendChild(el("div", "banner-sub", `${tracks.length} songs`));
+  text.appendChild(el("div", "banner-sub", countOf(tracks.length, "song") +
+    (missing ? " · " + countOf(missing, "song") + " not found on this PC" : "")));
   const actions = el("div", "banner-actions");
   const play = el("button", "btn primary", icon("play") + "Play");
   play.addEventListener("click", () => playTracksOf(tracks));
@@ -1473,16 +1624,21 @@ async function screenPlaylist(root, token) {
   banner.appendChild(text);
   root.appendChild(banner);
   if (!tracks.length) {
-    root.appendChild(stateBox("info", "playlists", "This playlist is empty",
-      "Right click songs in your library and choose Add to playlist.", "Back to playlists", () => nav("playlists")));
+    root.appendChild(missing
+      ? stateBox("info", "playlists", "None of these songs are here",
+          "This playlist lists " + countOf(missing, "song") + " that are not in your library. Add the folder they live in, then come back.",
+          "Add a folder", () => nav("folders"))
+      : stateBox("info", "playlists", "This playlist is empty",
+          "Right click songs in your library and choose Add to playlist.", "Back to playlists", () => nav("playlists")));
     return;
   }
   const rows = el("div", "rows");
   const ids = tracks.map((t) => t.id);
   tracks.forEach((t, i) => {
-    const r = trackRow(t, { num: i + 1, listIds: ids, noAlbum: false, ctx: { playlist: true, indexes: [i] } });
+    const line = t.entry != null ? t.entry : i;
+    const r = trackRow(t, { num: i + 1, listIds: ids, noAlbum: false, ctx: { playlist: true, indexes: [line] } });
     r.draggable = true;
-    r.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", String(i)); r.classList.add("dragging"); });
+    r.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", String(line)); r.classList.add("dragging"); });
     r.addEventListener("dragend", () => r.classList.remove("dragging"));
     r.addEventListener("dragover", (e) => { e.preventDefault(); r.classList.add("sel"); });
     r.addEventListener("dragleave", () => r.classList.remove("sel"));
@@ -1490,7 +1646,7 @@ async function screenPlaylist(root, token) {
       e.preventDefault();
       r.classList.remove("sel");
       const from = parseInt(e.dataTransfer.getData("text/plain"), 10);
-      const to = i;
+      const to = line;
       if (isNaN(from) || from === to) return;
       await IPC.call("playlists.reorder", { path, from, to });
       refreshPlaylist(path);
@@ -1555,13 +1711,12 @@ async function screenFolders(root, token) {
   }
   const tools = el("div", "songs-tools");
   const add = el("button", "btn primary", icon("folderplus") + "Add a folder");
-  add.addEventListener("click", async () => {
+  onceClick(add, async () => {
     const res = await IPC.call("library.addFolder", {});
-    if (res && res.path) toast("ok", "Folder added", res.path);
-    renderPage();
+    if (res && res.path) { toast("ok", "Folder added", res.path, { ic: "folders" }); renderPage(); }
   });
   const scan = el("button", "btn", icon("sort") + "Rescan now");
-  scan.addEventListener("click", async () => { await IPC.call("library.rescan", {}); toast("ok", "Rescan started", "New songs show up as they are found."); });
+  onceClick(scan, rescanNow);
   tools.append(add, scan);
   root.appendChild(tools);
   if (!folders || !folders.length) {
@@ -1582,8 +1737,13 @@ async function screenFolders(root, token) {
     rm.title = "Stop watching this folder";
     rm.addEventListener("click", async (e) => {
       e.stopPropagation();
-      await IPC.call("library.removeFolder", { id: f.id });
-      toast("ok", "Folder removed", "Its songs stay out of the library after the next scan.");
+      const done = await IPC.call("library.removeFolder", { id: f.id });
+      if (!done) return;
+      toast("ok", "Folder removed", "Its songs left your library. The files are still on your PC.", {
+        ic: "folders",
+        action: "Undo",
+        onAction: async () => { await IPC.call("library.addFolder", { path: f.path }); rescanNow(); renderPage(); },
+      });
       renderPage();
     });
     tools2.append(open, rm);
@@ -1636,7 +1796,7 @@ async function screenSearch(root, token) {
     blk.appendChild(el("div", "h2", "Artists"));
     const g = el("div", "grid");
     res.artists.forEach((a) => g.appendChild(tile({
-      name: a.name, sub: "", art: a.imageId || a.artworkId, icon: "artists",
+      name: a.name, sub: a.trackCount ? countOf(a.trackCount, "song") : "", art: a.imageId || a.artworkId, icon: "artists",
       onOpen: () => nav("artist", { name: a.name }), onPlay: () => IPC.call("player.play", { artist: a.name }),
     })));
     blk.appendChild(g);
@@ -1802,13 +1962,23 @@ function onlineRow(it) {
   const icons = el("div", "r-icons");
   const play = el("button", "iconbtn", icon("stream"));
   play.title = "Stream now";
-  play.addEventListener("click", () => IPC.call("online.stream", { resultId: r._it.resultId }));
+  play.addEventListener("click", (e) => { e.stopPropagation(); streamResult(r._it.resultId); });
   const get = el("button", "iconbtn");
   r._get = get;
   paintDownload(r);
   get.addEventListener("click", async () => {
     const rid = r._it.resultId;
-    if (S.downloads.get(rid)) return;
+    const busy = S.downloads.get(rid);
+    if (busy) {
+      // A running download stops on a second press; a finished one stays put.
+      if (busy.state !== "done" && busy.jobId) {
+        IPC.call("online.cancel", { jobId: busy.jobId });
+        S.downloads.delete(rid);
+        renderOnline();
+        toast("ok", "Download stopped", "Nothing was added to your songs.");
+      }
+      return;
+    }
     S.downloads.set(rid, { jobId: null, pct: -1, state: "starting" });
     renderOnline();
     const res = await IPC.call("online.download", { resultId: rid });
@@ -1823,7 +1993,7 @@ function onlineRow(it) {
   });
   icons.append(play, get);
   r.appendChild(icons);
-  r.addEventListener("dblclick", () => IPC.call("online.stream", { resultId: r._it.resultId }));
+  r.addEventListener("dblclick", (e) => { if (!e.target.closest(".iconbtn")) streamResult(r._it.resultId); });
   return r;
 }
 function updateOnlineRow(r, it) {
@@ -1851,8 +2021,8 @@ function paintDownload(r) {
   get.classList.toggle("on", look !== "idle");
   if (look === "idle") { get.innerHTML = icon("download"); get.title = "Download"; }
   else if (look === "done") { get.innerHTML = icon("check"); get.title = "Downloaded"; }
-  else if (look === "wait") { get.innerHTML = ""; get.appendChild(el("span", "spin small")); get.title = (d && d.label) || "Asking for it"; }
-  else { get.innerHTML = `<span class="percent">${d.pct}%</span>`; get.title = (d && d.label) || "Downloading"; }
+  else if (look === "wait") { get.innerHTML = ""; get.appendChild(el("span", "spin small")); get.title = ((d && d.label) || "Asking for it") + ". Press to stop"; }
+  else { get.innerHTML = `<span class="percent">${d.pct}%</span>`; get.title = ((d && d.label) || "Downloading") + ". Press to stop"; }
 }
 
 /* ---------- queue drawer ---------- */
@@ -1875,7 +2045,7 @@ async function renderQueue() {
   const res = await IPC.call("player.queue", {});
   if (!res) return;
   S.queue = res;
-  $("#queueCount").textContent = res.items.length ? res.items.length + " songs" : "";
+  $("#queueCount").textContent = res.items.length ? countOf(res.items.length, "song") : "";
   const body = $("#queueBody");
   body.innerHTML = "";
   if (!res.items.length) {
@@ -1937,8 +2107,15 @@ function setSetting(key, value) {
   let o = S.settings;
   for (let i = 0; i < keys.length - 1; i++) { o[keys[i]] = o[keys[i]] || {}; o = o[keys[i]]; }
   o[keys[keys.length - 1]] = value;
-  IPC.call("settings.set", { key, value });
   applySettings();
+  // The backend may clamp or tidy the value: show what it really stored.
+  return IPC.call("settings.set", { key, value }).then((r) => {
+    if (!r || !r.known || !("value" in r) || r.value === null) return r;
+    if (JSON.stringify(r.value) === JSON.stringify(value)) return r;
+    o[keys[keys.length - 1]] = r.value;
+    applySettings();
+    return r;
+  });
 }
 function mkToggle(get, set) {
   const t = el("button", "tog" + (get() ? " on" : ""));
@@ -1956,7 +2133,8 @@ function mkCombo(options, get, set, width) {
   c.refresh = label;
   c.addEventListener("click", () => {
     showListbox(c, options.map((o) => o.label), c.textContent, (picked) => {
-      const o = options.find((o) => o.label === picked);
+      // The list hands back the row number; a label still works for old callers.
+      const o = options[Number(picked)] || options.find((o) => o.label === picked);
       if (o) { set(o.value); label(); }
     }, () => c.classList.remove("open"));
     c.classList.add("open");
@@ -2013,19 +2191,85 @@ async function screenSettings(root, token) {
   if (token !== S.renderToken) return;
   const st = S.settings;
   const wrap = el("div", "settings-wrap");
-  wrap.appendChild(pageHead("Settings", "Everything stays on this computer"));
-  const sec = (title, desc) => {
+  const find = el("input", "txtbox set-find");
+  find.id = "setFind";
+  find.type = "search";
+  find.placeholder = "Find a setting";
+  find.spellcheck = false;
+  find.autocomplete = "off";
+  find.setAttribute("aria-label", "Find a setting");
+  wrap.appendChild(pageHead("Settings", "Everything stays on this computer", [find]));
+  const layout = el("div", "set-layout");
+  const navEl = el("nav", "set-nav");
+  navEl.setAttribute("aria-label", "Settings categories");
+  const body = el("div", "set-body");
+  layout.append(navEl, body);
+  wrap.appendChild(layout);
+  /* One section per category, in the order they read down the page. */
+  const secs = [];
+  const sec = (id, ic, title, desc) => {
     const s = el("section", "settings-section");
-    s.appendChild(el("h3", "", esc(title)));
+    s.id = "set-" + id;
+    s.dataset.cat = id;
+    s.dataset.title = title;
+    s.setAttribute("aria-label", title);
+    s.appendChild(el("h3", "set-title", icon(ic) + "<span>" + esc(title) + "</span>"));
     if (desc) s.appendChild(el("p", "desc", esc(desc)));
-    wrap.appendChild(s);
+    body.appendChild(s);
+    secs.push(s);
     return s;
   };
+  const ap = sec("appearance", "moon", "Appearance", "Dark only, the way the app is meant to look.");
+  const co = sec("colours", "star", "Colours", "The accent on edges, hovers and highlights. Pick a preset or set your own.");
+  const mo = sec("animation", "speed", "Animation", "Every panel, menu and dialog fades and slides when it opens and closes.");
+  const pl = sec("playbar", "mini", "Play bar", "Where each group sits. Picking a taken spot swaps the two.");
+  const pb = sec("playback", "play", "Playback", "How songs start, end and flow into each other.");
+  const so = sec("sound", "volume", "Sound", "Where the sound goes and how loud it plays.");
+  const eqs = sec("equaliser", "columns", "Equaliser", "Shape the sound, from deep bass to shimmer.");
+  const lib = sec("library", "folders", "Library", "Where your music comes from.");
+  const on = sec("online", "download", "Online", "Search further than your library and bring songs in.");
+  const sh = sec("sharing", "stream", "Sharing", "Last.fm, ListenBrainz and Discord. Nothing is sent until you turn it on.");
+  const kb = sec("keyboard", "list", "Keyboard", "Control playback without reaching for the mouse. Shortcuts never fire while you type in a box.");
+  const ty = sec("typing", "edit", "Typing caret", "The blinking bar in every box you type in. It keeps a small gap from the first and last letter.");
+  const wi = sec("window", "winmax", "Window and tray", "What happens when you close, minimise or start the computer.");
+  const ab = sec("about", "info", "About", "Which version this is and how much memory it uses.");
   const ap0 = st.appearance || {};
   const b = st.behaviour || {};
 
+  /* typing caret: rice-caret.js keeps these in the page's own storage */
+  const rc = window.riceCaret;
+  if (rc) {
+    const rcSet = (patch) => { rc.set(patch); };
+    ty.appendChild(srow("Gradient caret", "Off draws the plain browser caret in blue", mkToggle(() => rc.get().on !== false, (v) => rcSet({ on: v }))));
+    ty.appendChild(srow("Gradient", "Blue to mauve from top to bottom. Off is one solid colour", mkToggle(() => rc.get().gradient !== false, (v) => rcSet({ gradient: v }))));
+    const rcHex = (key, label) => {
+      const w = el("span", "sctl hexfield");
+      const chip = el("span", "hexchip");
+      const box = el("input", "txtbox hexbox");
+      box.maxLength = 7; box.spellcheck = false; box.setAttribute("aria-label", label);
+      const paint = () => { const v = rc.get()[key]; box.value = String(v).toUpperCase(); chip.style.setProperty("--chip", v); box.classList.remove("bad"); };
+      paint();
+      box.addEventListener("change", () => {
+        let v = box.value.trim();
+        if (v && v[0] !== "#") v = "#" + v;
+        if (!HEX.test(v)) { box.classList.add("bad"); return; }
+        rcSet({ [key]: v.toLowerCase() }); paint();
+      });
+      w.append(chip, box);
+      return w;
+    };
+    ty.appendChild(srow("Top colour", "The colour at the top of the bar", rcHex("top", "Caret top colour")));
+    ty.appendChild(srow("Bottom colour", "The colour at the bottom of the bar", rcHex("bottom", "Caret bottom colour")));
+    ty.appendChild(srow("Width", "How thick the bar is", mkSlider(1, 4, 1, () => rc.get().width, (v) => rcSet({ width: v }), " px")));
+    ty.appendChild(srow("Gap", "Space between the bar and the first or last letter", mkSlider(2, 4, 1, () => rc.get().gap, (v) => rcSet({ gap: v }), " px")));
+    ty.appendChild(srow("Blink", "A calm fade in and out. Off keeps the bar solid", mkToggle(() => rc.get().blink !== false, (v) => rcSet({ blink: v }))));
+    ty.appendChild(srow("Blink time", "How long one fade takes", mkSlider(600, 3000, 50, () => rc.get().blinkMs, (v) => rcSet({ blinkMs: v }), " ms")));
+    const rcReset = el("button", "btn small", "Reset caret");
+    rcReset.addEventListener("click", () => { rc.reset(); nav("settings", null, true); });
+    ty.appendChild(srow("Reset", "Back to the house look", rcReset));
+  }
+
   /* appearance */
-  const ap = sec("Appearance", "Dark only, the way the app is meant to look.");
   ap.appendChild(srow("Font", "Used across the whole app", mkCombo(
     ["FiraCode Nerd Font", "Fira Code", "Segoe UI", "Consolas", "Cascadia Code"].map((f) => ({ label: f, value: f })),
     () => ap0.fontFamily || "FiraCode Nerd Font",
@@ -2045,7 +2289,6 @@ async function screenSettings(root, token) {
   ap.appendChild(srow("Show artwork", "Cover art in lists and rows", mkToggle(() => b.showArtwork !== false, (v) => setSetting("behaviour.showArtwork", v))));
 
   /* colours */
-  const co = sec("Colours", "The accent on edges, hovers and highlights. Pick a preset or set your own.");
   const presetRow = el("div", "swatches");
   const advanced = [];
   const paintPresets = () => {
@@ -2099,7 +2342,6 @@ async function screenSettings(root, token) {
   paintPresets();
 
   /* playbar layout */
-  const pl = sec("Play bar layout", "Where each group sits. Picking a taken spot swaps the two.");
   const spots = [{ label: "Left", value: "left" }, { label: "Middle", value: "middle" }, { label: "Right", value: "right" }];
   const barCombos = [];
   [["np", "Song info", "Artwork, title, heart and stars"], ["controls", "Play controls", "Shuffle, back, play, next and loop"], ["utils", "Volume and extras", "Sleep, speed, volume, queue and mini player"]].forEach(([g, name, why]) => {
@@ -2112,7 +2354,6 @@ async function screenSettings(root, token) {
   });
 
   /* motion */
-  const mo = sec("Open and close animation", "Every panel, menu and dialog fades and slides when it opens and closes.");
   const m = st.motion || {};
   mo.appendChild(srow("Animation", "Turn all open and close motion on or off", mkToggle(
     () => m.enabled !== false, (v) => setSetting("motion.enabled", v))));
@@ -2121,8 +2362,14 @@ async function screenSettings(root, token) {
       .map(([v, l]) => ({ label: l, value: v })),
     () => m.speed || "follow", (v) => setSetting("motion.speed", v), 200)));
   mo.appendChild(el("div", "ssub", "Where it plays"));
-  [["windows", "Main window"], ["menus", "Menus and right-click menus"], ["tooltips", "Tooltips"], ["toasts", "Pop-up messages"], ["dialogs", "Dialogs"], ["panels", "Side panels and drawers"], ["pages", "Page changes"]].forEach(([k, label]) => {
-    mo.appendChild(srow(label, "", mkToggle(
+  [["windows", "Main window", "When the window opens, hides or closes"],
+    ["menus", "Menus and right-click menus", "Right-click menus and drop-down lists"],
+    ["tooltips", "Tooltips", "The small labels that show when you hover"],
+    ["toasts", "Pop-up messages", "Short notes in the corner, like Saved"],
+    ["dialogs", "Dialogs", "Boxes that ask you something, like a playlist name"],
+    ["panels", "Side panels and drawers", "The queue, online search and other side panels"],
+    ["pages", "Page changes", "Moving from one page to the next"]].forEach(([k, label, why]) => {
+    mo.appendChild(srow(label, why, mkToggle(
       () => (m.surfaces || {})[k] !== false, (v) => {
         const s = Object.assign({}, m.surfaces || {}); s[k] = v;
         m.surfaces = s;
@@ -2131,37 +2378,77 @@ async function screenSettings(root, token) {
   });
 
   /* playback */
-  const pb = sec("Playback", "How songs start, end and flow into each other.");
   pb.appendChild(srow("Gapless", "No silence between songs in an album", mkToggle(() => b.gapless !== false, (v) => setSetting("behaviour.gapless", v))));
   pb.appendChild(srow("Crossfade", "Blend the end of one song into the next", mkSlider(0, 12, 1, () => b.crossfade || 0, (v) => setSetting("behaviour.crossfade", v), "", (v) => (v ? v + " s" : "Off"))));
   pb.appendChild(srow("Fade when playing or pausing", "Ease the volume in and out when you start or pause", mkToggle(() => !!b.playbackFades, (v) => setSetting("behaviour.playbackFades", v))));
-  pb.appendChild(srow("Even out loudness", "Uses the loudness saved in each file", mkCombo(
+  pb.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
+  pb.appendChild(srow("Add to queue on double click", "Instead of playing the song straight away", mkToggle(() => b.enqueueByDefault, (v) => setSetting("behaviour.enqueueByDefault", v))));
+  pb.appendChild(srow("Playback speed", "Faster or slower, and the pitch moves with it", mkCombo(
+    SPEEDS.map((r) => ({ label: r === 1 ? "Normal" : r + "x", value: r })),
+    () => S.player.speed || 1, (v) => IPC.call("player.speed", { rate: v }), 120)));
+
+  /* keyboard */
+  kb.appendChild(srow("Playback shortcuts", "Turn every key below on or off", mkToggle(() => b.shortcuts !== false, (v) => setSetting("behaviour.shortcuts", v))));
+  kb.appendChild(srow("Seek step", "How far the arrow keys jump in a song", mkCombo(
+    [5, 10, 15, 30].map((n) => ({ label: n + " seconds", value: n })),
+    () => seekStep(), (v) => setSetting("behaviour.seekStep", v), 140)));
+  kb.appendChild(srow("Volume step", "How far the volume keys move", mkCombo(
+    [1, 2, 5, 10].map((n) => ({ label: n + "%", value: n })),
+    () => volKeyStep(), (v) => setSetting("behaviour.volumeStep", v), 140)));
+  SHORTCUTS.forEach(([keys, what]) => kb.appendChild(srow(what, "", el("span", "kbd-keys", keys))));
+
+  /* sound */
+  const devList = Array.isArray(devices) ? devices : [];
+  const sysDefault = devList.find((d) => d.default);
+  const devOpts = [];
+  const fillDevOpts = () => {
+    const def = devList.find((d) => d.default);
+    devOpts.splice(0, devOpts.length,
+      { label: def ? "System default (" + def.name + ")" : "System default", value: "" },
+      ...devList.map((d) => ({ label: d.name, value: d.id })));
+  };
+  fillDevOpts();
+  const devCombo = mkCombo(devOpts,
+    () => { const cur = (st.advanced || {}).outputDevice; return devList.some((d) => d.id === cur) ? cur : ""; },
+    (v) => {
+      // The backend switches, saves and answers once sound plays there.
+      const d = devList.find((x) => x.id === v);
+      st.advanced = st.advanced || {};
+      const before = st.advanced.outputDevice || "";
+      st.advanced.outputDevice = v;
+      IPC.call("devices.set", { id: v, name: d ? d.name : null }).then((r) => {
+        st.advanced.outputDevice = r ? (r.id || "") : before;
+        devCombo.refresh();
+        if (r && r.ok && !r.fellBack) toast("ok", "", "Playing on " + r.name);
+      });
+    }, 260);
+  /* Windows' default or the device list changed: show the new names. */
+  S.deviceRefresh = async () => {
+    const fresh = await IPC.call("devices.list");
+    if (!Array.isArray(fresh) || !devCombo.isConnected) return;
+    devList.splice(0, devList.length, ...fresh);
+    fillDevOpts();
+    devCombo.refresh();
+  };
+  so.appendChild(srow("Output device", "Follows Windows unless you pick one", devCombo));
+  so.appendChild(srow("Even out loudness", "Uses the loudness saved in each file", mkCombo(
     [{ label: "Off", value: "off" }, { label: "Per song", value: "track" }, { label: "Per album", value: "album" }],
     () => (["track", "album"].includes(st.replaygain) ? st.replaygain : "off"),
     (v) => setSetting("replaygain", v), 120)));
-  pb.appendChild(srow("Loudness boost", "Raise or lower every song after evening out", mkSlider(-15, 15, 1,
+  so.appendChild(srow("Loudness boost", "Raise or lower every song after evening out", mkSlider(-15, 15, 1,
     () => st.preamp_db || 0, (v) => setSetting("preamp_db", v), "", (v) => (v > 0 ? "+" : "") + v + " dB")));
-  pb.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
-  pb.appendChild(srow("Add to queue on double click", "Instead of playing the song straight away", mkToggle(() => b.enqueueByDefault, (v) => setSetting("behaviour.enqueueByDefault", v))));
-
-  /* sound */
-  const so = sec("Sound", "Where the sound goes and how it is shaped.");
-  const devList = Array.isArray(devices) ? devices : [];
-  const sysDefault = devList.find((d) => d.default);
-  const devOpts = [{ label: sysDefault ? "System default (" + sysDefault.name + ")" : "System default", value: "" }]
-    .concat(devList.map((d) => ({ label: d.name, value: d.id })));
-  so.appendChild(srow("Output device", "Follows Windows unless you pick one", mkCombo(devOpts,
-    () => { const cur = (st.advanced || {}).outputDevice; return devList.some((d) => d.id === cur) ? cur : ""; },
-    (v) => {
-      setSetting("advanced.outputDevice", v);
-      const d = devList.find((x) => x.id === v);
-      IPC.call("devices.set", { id: v, name: d ? d.name : null });
-    }, 260)));
   const eq = st.eq || (st.eq = {});
   const gains = (Array.isArray(eq.gains) && eq.gains.length === 10) ? eq.gains.slice() : new Array(10).fill(0);
+  const showBand = (i, g) => { bandInputs[i][0].value = g; bandInputs[i][1].textContent = (g > 0 ? "+" : "") + g; };
   const eqSend = (enabled, preset) => {
     eq.enabled = enabled; eq.preset = preset; eq.gains = gains.slice();
-    IPC.call("eq.set", { enabled, preset, gains: gains.slice() });
+    // The sound changes on the next buffer; the answer is what was stored.
+    return IPC.call("eq.set", { enabled, preset, gains: gains.slice() }).then((r) => {
+      if (!r || !Array.isArray(r.gains) || r.gains.length !== 10) return;
+      eq.enabled = !!r.enabled; eq.preset = r.preset;
+      r.gains.forEach((g, i) => { if (gains[i] !== g) { gains[i] = g; showBand(i, g); } });
+      eq.gains = gains.slice();
+    });
   };
   const bandBox = el("div", "eq-bands");
   const bandInputs = [];
@@ -2174,6 +2461,9 @@ async function screenSettings(root, token) {
     s.addEventListener("input", () => { const v = parseFloat(s.value); out.textContent = (v > 0 ? "+" : "") + v; });
     s.addEventListener("change", () => {
       gains[i] = parseFloat(s.value);
+      // Your own shape is kept, so "Your own" brings it back after a preset.
+      eq.custom = gains.slice();
+      IPC.call("settings.set", { key: "eq.custom", value: eq.custom });
       eqSend(true, "Custom");
       presetCombo.refresh();
     });
@@ -2186,31 +2476,29 @@ async function screenSettings(root, token) {
     () => { const m = EQ_PRESETS.find(([n]) => n.toLowerCase() === String(eq.preset || "").toLowerCase()); return m ? m[0] : "Custom"; },
     (v) => {
       const p = EQ_PRESETS.find(([n]) => n === v);
-      if (!p) return;
-      p[1].forEach((g, i) => { gains[i] = g; bandInputs[i][0].value = g; bandInputs[i][1].textContent = (g > 0 ? "+" : "") + g; });
+      const own = Array.isArray(eq.custom) && eq.custom.length === 10 ? eq.custom : gains.slice();
+      (p ? p[1] : own).forEach((g, i) => { gains[i] = g; showBand(i, g); });
       eqSend(true, v);
     }, 150);
   const presetRowEl = srow("Equaliser preset", "Pick a shape, or drag the bands below", presetCombo);
   const showEq = (on) => { presetRowEl.hidden = !on; bandBox.hidden = !on; };
-  so.appendChild(srow("Equaliser", "Ten bands, from deep bass to shimmer", mkToggle(() => !!eq.enabled, (v) => {
+  eqs.appendChild(srow("Equaliser", "Ten bands, from deep bass to shimmer", mkToggle(() => !!eq.enabled, (v) => {
     eqSend(v, eq.preset || "Flat");
     showEq(v);
   })));
-  so.append(presetRowEl, bandBox);
+  eqs.append(presetRowEl, bandBox);
   showEq(!!eq.enabled);
 
   /* window and tray */
-  const wi = sec("Window and tray", "What happens when you close, minimise or start the computer.");
   wi.appendChild(srow("Start with Windows", "Opens quietly in the tray when you sign in", mkToggle(() => !!st._startup, (v) => {
     st._startup = v;
-    IPC.call("app.startup", { on: v }).catch(() => { st._startup = !v; toast("error", "Could not change start up", "Windows said no. Try again in a moment."); renderPage(); });
+    IPC.call("app.startup", { on: v }).then((r) => { if (!r) { st._startup = !v; renderPage(); } });
   })));
   wi.appendChild(srow("Start hidden", "Open in the tray instead of on screen", mkToggle(() => !!st.start_hidden, (v) => setSetting("start_hidden", v))));
   wi.appendChild(srow("Close to the tray", "The close button hides the window and music keeps playing", mkToggle(() => !!st.close_to_tray, (v) => setSetting("close_to_tray", v))));
   wi.appendChild(srow("Minimise to the tray", "Minimising hides the window instead of leaving it on the taskbar", mkToggle(() => !!st.minimize_to_tray, (v) => setSetting("minimize_to_tray", v))));
 
   /* listening and sharing */
-  const sh = sec("Listening history and Discord", "Share what you play. Nothing is sent until you turn it on.");
   sh.appendChild(srow("Send listens to Last.fm", "Uses the saved Last.fm session", mkToggle(() => b.scrobbleLastfm ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleLastfm", v))));
   sh.appendChild(srow("Send listens to ListenBrainz", "Uses the token below", mkToggle(() => b.scrobbleListenbrainz ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleListenbrainz", v))));
   const lbBox = mkText("", st.listenbrainzSaved ? "Saved. Paste to replace" : "Paste your ListenBrainz token", (v, box) => {
@@ -2226,8 +2514,8 @@ async function screenSettings(root, token) {
   sh.appendChild(srow("Show what you play on Discord", "The song, artist, cover and time left, on your profile", mkToggle(() => st.discord_enabled, (v) => setSetting("discord_enabled", v))));
 
   /* online */
-  const on = sec("Online", "Search further than your library and bring songs in.");
   const o = st.online || {};
+  on.appendChild(srow("Find lyrics online", "Look songs up on LRCLIB when the file has none", mkToggle(() => b.onlineLyrics !== false, (v) => setSetting("behaviour.onlineLyrics", v))));
   on.appendChild(srow("Soulseek search", "Needs slskd running on this computer", mkToggle(() => o.slskd !== false, (v) => setSetting("online.slskd", v))));
   on.appendChild(srow("Soulseek address", "Where slskd listens", mkText(o.slskdAddress || "127.0.0.1:5030", "127.0.0.1:5030", (v, box) => {
     if (!/^[\w.-]+(:\d{1,5})?$|^https?:\/\/\S+$/.test(v)) { box.classList.add("bad"); return; }
@@ -2235,31 +2523,199 @@ async function screenSettings(root, token) {
     setSetting("online.slskdAddress", v);
   }, { label: "Soulseek address", cls: "wide" })));
   on.appendChild(srow("Video search", "Stream or download from video sites", mkToggle(() => o.youtube !== false, (v) => setSetting("online.youtube", v))));
+  on.appendChild(srow("yt-dlp path", "Where yt-dlp lives, if it is not found by itself", mkText(st.yt_dlp_path || "", "Found automatically", (v, box) => {
+    box.classList.remove("bad");
+    setSetting("yt_dlp_path", v.trim());
+  }, { label: "yt-dlp path", cls: "wide" })));
   on.appendChild(srow("Downloads folder", "Where downloads land", (() => {
     const w = el("span", "sctl");
     const t = el("span", "folder-path", esc(o.downloadsFolder || "Music\\Seamless Music Player\\Downloads"));
     t.title = o.downloadsFolder || "";
     const pick = el("button", "btn small", "Change");
-    pick.addEventListener("click", async () => {
-      const res = await IPC.call("library.addFolder", {});
+    onceClick(pick, async () => {
+      const res = await IPC.call("app.pickFolder", { title: "Choose where downloads go" });
       if (res && res.path) { setSetting("online.downloadsFolder", res.path); t.textContent = res.path; t.title = res.path; }
     });
     w.append(t, pick);
     return w;
   })()));
 
+  /* library */
+  const folders = el("button", "btn small", "Music folders");
+  folders.addEventListener("click", () => nav("folders"));
+  lib.appendChild(srow("Music folders", "Add or remove the folders your library reads", folders));
+  const rescan = el("button", "btn small", "Rescan library");
+  onceClick(rescan, rescanNow);
+  lib.appendChild(srow("Rescan library", "Look for new, changed or removed songs now", rescan));
+
   /* about */
-  const ab = sec("About", "");
-  ab.appendChild(srow("Seamless Music Player", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "", (() => {
-    const w = el("span", "sctl");
-    const rescan = el("button", "btn small", "Rescan library");
-    rescan.addEventListener("click", async () => { await IPC.call("library.rescan", {}); toast("ok", "Rescan started", "New songs show up as they are found."); });
-    const folders = el("button", "btn small", "Music folders");
-    folders.addEventListener("click", () => nav("folders"));
-    w.append(folders, rescan);
-    return w;
-  })()));
+  ab.appendChild(srow("Seamless Music Player", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "Version details are not available right now", el("span", "sctl")));
+
+  const empty = el("div", "set-empty", "No setting matches that");
+  empty.hidden = true;
+  empty.setAttribute("role", "status");
+  body.appendChild(empty);
+  wireSettings(root, navEl, secs, find, empty);
   root.appendChild(wrap);
+}
+
+/* Settings category list, scroll-spy and find box. Clicking a category
+   scrolls its section to the top; scrolling lights up the category in view;
+   the last one is remembered for this session so coming back lands there. */
+let settingsSpy = null;
+const SET_CAT_KEY = "smp.settingsCat";
+function wireSettings(root, navEl, secs, find, empty) {
+  if (settingsSpy) { settingsSpy.disconnect(); settingsSpy = null; }
+  const items = new Map();
+  const seen = new Set();
+  let pinned = null;
+  let frame = 0;
+  const still = () => {
+    const r = document.documentElement;
+    return r.dataset.motion === "off" || (r.dataset.still || "").split(" ").includes("pages") ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  };
+  const shown = (s) => !s.classList.contains("is-filtered");
+  const setActive = (id, remember) => {
+    items.forEach((b, k) => {
+      const on = k === id;
+      b.classList.toggle("on", on);
+      if (on) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+    });
+    const b = items.get(id);
+    if (b) {
+      // Keep the lit category in view inside the list (or the chip row when narrow).
+      if (navEl.scrollWidth > navEl.clientWidth + 1) {
+        const l = b.offsetLeft, w = b.offsetWidth;
+        if (l < navEl.scrollLeft || l + w > navEl.scrollLeft + navEl.clientWidth) navEl.scrollLeft = l - (navEl.clientWidth - w) / 2;
+      } else if (navEl.scrollHeight > navEl.clientHeight + 1) {
+        const t = b.offsetTop, h = b.offsetHeight;
+        if (t < navEl.scrollTop || t + h > navEl.scrollTop + navEl.clientHeight) navEl.scrollTop = t - (navEl.clientHeight - h) / 2;
+      }
+    }
+    if (remember) { try { sessionStorage.setItem(SET_CAT_KEY, id); } catch (e) { /* storage blocked: nothing to remember */ } }
+  };
+  const goTo = (id, smooth) => {
+    const s = secs.find((x) => x.dataset.cat === id);
+    if (!s || !shown(s)) return;
+    const narrow = window.matchMedia("(max-width: 720px)").matches;
+    const off = narrow ? navEl.offsetHeight + 10 : 6;
+    const top = s.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - off;
+    root.scrollTo({ top: Math.max(0, top), behavior: smooth && !still() ? "smooth" : "auto" });
+  };
+  const pick = () => {
+    frame = 0;
+    if (!root.isConnected) { if (settingsSpy) { settingsSpy.disconnect(); settingsSpy = null; } return; }
+    if (pinned) return;
+    const vis = secs.filter(shown);
+    if (!vis.length) return;
+    let s;
+    if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4 && root.scrollTop > 0) s = vis[vis.length - 1];
+    else s = vis.find((x) => seen.has(x)) || null;
+    if (s) setActive(s.dataset.cat, true);
+  };
+  const later = () => { if (!frame) frame = requestAnimationFrame(pick); };
+
+  secs.forEach((s) => {
+    const id = s.dataset.cat;
+    const b = el("button", "set-nav-item", s.querySelector(".set-title").innerHTML);
+    b.type = "button";
+    b.dataset.cat = id;
+    b.addEventListener("click", () => { pinned = id; setActive(id, true); goTo(id, true); });
+    items.set(id, b);
+    navEl.appendChild(b);
+  });
+  setActive(secs[0].dataset.cat, false);
+
+  // A category click holds its highlight until you scroll or click yourself.
+  const unpin = () => { pinned = null; };
+  ["wheel", "touchstart", "pointerdown", "keydown"].forEach((t) => root.addEventListener(t, unpin, { passive: true }));
+  // Page keys can land outside the page (focus on the body), so listen there too.
+  let live = false;
+  const keyUnpin = () => { if (live && !root.isConnected) window.removeEventListener("keydown", keyUnpin, true); else unpin(); };
+  window.addEventListener("keydown", keyUnpin, true);
+  root.addEventListener("scroll", later, { passive: true });
+
+  /* Find a setting: hides rows whose name and hint do not match, then any
+     sub-heading or section left empty, and says so when nothing matches. */
+  const text = (n) => {
+    const l = n.querySelector(".slabel");
+    const k = n.querySelector(".kbd-keys");
+    return ((l ? l.textContent : "") + " " + (k ? k.textContent : "")).toLowerCase();
+  };
+  const filter = () => {
+    const q = find.value.trim().toLowerCase();
+    let any = false;
+    secs.forEach((s) => {
+      const desc = s.querySelector(".desc");
+      const whole = !!q && (s.dataset.title + " " + (desc ? desc.textContent : "")).toLowerCase().includes(q);
+      const kids = Array.from(s.children);
+      let last = true;
+      let count = 0;
+      kids.forEach((k) => {
+        if (k.classList.contains("srow")) {
+          last = !q || whole || text(k).includes(q);
+          k.classList.toggle("is-filtered", !last);
+          if (last && !k.hidden) count++;
+        } else if (k.classList.contains("eq-bands")) {
+          // The bands follow the preset row above them.
+          k.classList.toggle("is-filtered", !last);
+        }
+      });
+      kids.forEach((k, i) => {
+        if (!k.classList.contains("ssub")) return;
+        let has = false;
+        for (let j = i + 1; j < kids.length && !kids[j].classList.contains("ssub"); j++) {
+          const n = kids[j];
+          if (n.classList.contains("srow") && !n.hidden && !n.classList.contains("is-filtered")) { has = true; break; }
+        }
+        k.classList.toggle("is-filtered", !!q && !has);
+      });
+      const keep = !q || count > 0;
+      s.classList.toggle("is-filtered", !keep);
+      const b = items.get(s.dataset.cat);
+      if (b) b.classList.toggle("is-filtered", !keep);
+      if (keep) any = true;
+    });
+    empty.hidden = !q || any;
+    pinned = null;
+    root.scrollTop = 0;
+    later();
+  };
+  find.addEventListener("input", filter);
+  find.addEventListener("search", filter);
+  find.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (find.value) { e.preventDefault(); e.stopPropagation(); find.value = ""; filter(); }
+    else find.blur();
+  });
+
+  settingsSpy = new IntersectionObserver((entries) => {
+    entries.forEach((en) => { if (en.isIntersecting) seen.add(en.target); else seen.delete(en.target); });
+    later();
+  }, { root, rootMargin: "-8px 0px -55% 0px", threshold: 0 });
+
+  // The page is built off screen: wait until it is the live page, then land
+  // on the remembered category unless the page kept its own scroll position.
+  let tries = 0;
+  const start = () => {
+    if (!settingsSpy) return;
+    if (!root.isConnected) {
+      if (tries++ < 300) requestAnimationFrame(start);
+      else { settingsSpy.disconnect(); settingsSpy = null; window.removeEventListener("keydown", keyUnpin, true); } // the page never went live
+      return;
+    }
+    live = true;
+    secs.forEach((s) => settingsSpy.observe(s));
+    let saved = null;
+    try { saved = sessionStorage.getItem(SET_CAT_KEY); } catch (e) { /* storage blocked */ }
+    if (saved && items.has(saved) && saved !== secs[0].dataset.cat && root.scrollTop === 0) {
+      pinned = saved;
+      setActive(saved, false);
+      goTo(saved, false);
+    } else later();
+  };
+  requestAnimationFrame(start);
 }
 
 /* ---------- playbar ---------- */
@@ -2268,6 +2724,9 @@ async function screenSettings(root, token) {
    nodes on every push, which reads as UI flicker (owner bug, 2026-11-25). */
 function setIf(node, html) { if (node && node._h !== html) { node._h = html; node.innerHTML = html; } }
 function txtIf(node, s) { if (node && node._t !== s) { node._t = s; node.textContent = s; } }
+// Set a tooltip only when it changes, so state pushes several times a second
+// do not churn the tooltip watcher.
+function tipIf(node, t) { if (node && node._tip !== t) { node._tip = t; node.title = t; } }
 
 function updatePlaybar() {
   const p = S.player;
@@ -2305,15 +2764,25 @@ function updatePlaybar() {
   if (document.activeElement !== $("#volSlider")) $("#volSlider").value = volumePercent;
   if (document.activeElement !== $("#volValue")) $("#volValue").value = volumePercent + "%";
   $("#volSlider").setAttribute("aria-valuetext", volumePercent + "%");
-  $("#volSlider").title = "Volume, " + volumePercent + "%";
+  tipIf($("#volSlider"), "Volume, " + volumePercent + "%");
   txtIf($("#posCur"), fmtTime(p.position));
   txtIf($("#posTotal"), fmtTime(p.duration));
   const sb = $("#sleepBtn");
   const st = p.sleepTimer;
   const badge = sb.querySelector(".sleep-badge") || (() => { const b = el("span", "sleep-badge"); sb.appendChild(b); return b; })();
-  if (st && st.minutes != null && st.minutes > 0) { badge.textContent = st.minutes >= 60 ? Math.round(st.minutes / 60) + "h" : st.minutes + "m"; badge.style.display = ""; }
-  else if (st && st.endOfSong) { badge.textContent = "1"; badge.style.display = ""; }
-  else badge.style.display = "none";
+  if (st && st.minutes != null && st.minutes > 0) {
+    const left = st.endsAt ? Math.max(1, Math.ceil((st.endsAt * 1000 - Date.now()) / 60000)) : st.minutes;
+    txtIf(badge, left >= 60 ? Math.round(left / 60) + "h" : left + "m");
+    badge.style.display = "";
+    tipIf(sb, "Sleep timer, stops in " + countOf(left, "minute"));
+  } else if (st && st.endOfSong) {
+    txtIf(badge, "1");
+    badge.style.display = "";
+    tipIf(sb, "Sleep timer, stops after this song");
+  } else {
+    badge.style.display = "none";
+    tipIf(sb, "Sleep timer");
+  }
   const sp = $("#speedBtn");
   setIf(sp, icon("speed"));
   sp.classList.toggle("on", (p.speed || 1) !== 1);
@@ -2335,13 +2804,26 @@ function renderProgress(pos) {
   const fill = $("#waveFill");
   if (fill) fill.style.transform = `scaleX(${ratio})`;
   const thumb = $("#waveThumb");
-  if (thumb) thumb.style.left = (ratio * 100) + "%";
+  if (thumb) {
+    // The thumb centres on the position, so at the very start or end it
+    // would hang half over the track's rounded cap. Keep it inside.
+    const half = (thumb.offsetWidth || 12) / 2;
+    const bar = thumb.parentElement ? thumb.parentElement.clientWidth : 0;
+    thumb.style.left = bar > 0 ? Math.max(half, Math.min(bar - half, ratio * bar)) + "px" : (ratio * 100) + "%";
+  }
   const mini = $("#miniFill");
   if (mini) mini.style.width = (ratio * 100) + "%";
   const sec = Math.floor(pos);
   if (sec !== lastShownSec) {
     lastShownSec = sec;
     $("#posCur").textContent = fmtTime(pos);
+    const w = $("#wave");
+    if (w) {
+      w.setAttribute("aria-valuemin", "0");
+      w.setAttribute("aria-valuemax", String(Math.round(dur)));
+      w.setAttribute("aria-valuenow", String(sec));
+      w.setAttribute("aria-valuetext", fmtTime(pos) + " of " + fmtTime(dur));
+    }
   }
 }
 function ensurePosLoop() {
@@ -2399,7 +2881,104 @@ function initWave() {
     lastShownSec = -1;
     renderProgress(sec);
   });
-  wave.addEventListener("pointerup", (e) => { dragging = false; wave.classList.remove("dragging"); waveSeek(e); });
+  wave.addEventListener("pointerup", (e) => {
+    if (!dragging) return;
+    dragging = false; wave.classList.remove("dragging"); waveSeek(e);
+  });
+  // A drag the system takes over (touch scroll, a window grabbing focus) ends
+  // without a seek, and the bar snaps back to the real position.
+  const cancel = () => {
+    if (!dragging) return;
+    dragging = false; wave.classList.remove("dragging");
+    lastShownSec = -1; renderProgress(livePosition());
+  };
+  wave.addEventListener("pointercancel", cancel);
+  wave.addEventListener("lostpointercapture", cancel);
+  // Keyboard: the bar is a slider like any other.
+  wave.tabIndex = 0;
+  wave.setAttribute("role", "slider");
+  wave.setAttribute("aria-label", "Song position");
+  wave.addEventListener("keydown", (e) => {
+    const step = seekStep();
+    let to = null;
+    const pos = livePosition(), dur = S.player.duration || 0;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") to = pos + step;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") to = pos - step;
+    else if (e.key === "PageUp") to = pos + step * 3;
+    else if (e.key === "PageDown") to = pos - step * 3;
+    else if (e.key === "Home") to = 0;
+    else if (e.key === "End") to = Math.max(0, dur - 1);
+    if (to == null || !dur) return;
+    e.preventDefault(); e.stopPropagation();
+    seekTo(to);
+  });
+}
+function seekStep() {
+  const v = Number(S.settings && S.settings.behaviour && S.settings.behaviour.seekStep);
+  return v > 0 ? v : 10;
+}
+function seekTo(sec) {
+  const dur = S.player.duration || 0;
+  if (!dur) return;
+  sec = Math.max(0, Math.min(dur - 0.5, sec));
+  S.player.position = sec;
+  posAnchor = { pos: sec, at: performance.now() };
+  lastShownSec = -1;
+  renderProgress(sec);
+  IPC.call("player.seek", { seconds: sec });
+}
+
+/* ---------- playback shortcuts ---------- */
+const SHORTCUTS = [
+  ["Space", "Play or pause"],
+  ["Ctrl + Right", "Next song"],
+  ["Ctrl + Left", "Previous song"],
+  ["Right / Left", "Jump forward or back"],
+  ["Ctrl + Up / Down", "Volume up or down"],
+  ["M", "Mute or unmute"],
+  ["L", "Like or unlike the song"],
+  ["S", "Shuffle on or off"],
+  ["R", "Loop all, loop one, off"],
+  ["Ctrl + F", "Search"],
+  ["Ctrl + Plus / Minus / 0", "Zoom in, out, reset"],
+  ["Esc", "Close the top panel"],
+];
+function volKeyStep() {
+  const v = Number(S.settings && S.settings.behaviour && S.settings.behaviour.volumeStep);
+  return v > 0 ? v : 5;
+}
+function mediaKey(e) {
+  if (e.defaultPrevented || e.altKey || e.metaKey || e.repeat && !/^Arrow/.test(e.key)) return;
+  if (popupTokenNow != null) return;
+  if (S.settings && S.settings.behaviour && S.settings.behaviour.shortcuts === false) return;
+  const t = e.target, tag = t && t.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+  const k = e.key, low = k.length === 1 ? k.toLowerCase() : k;
+  const click = (id) => { const b = $(id); if (b) b.click(); };
+  let done = true;
+  if (!e.ctrlKey && (k === " " || k === "MediaPlayPause")) {
+    if (tag === "BUTTON" || (t && t.getAttribute && t.getAttribute("role") === "switch")) return;
+    IPC.call("player.toggle", {});
+  }
+  else if (e.ctrlKey && k === "ArrowRight") IPC.call("player.next", {});
+  else if (e.ctrlKey && k === "ArrowLeft") IPC.call("player.prev", {});
+  else if (!e.ctrlKey && !e.shiftKey && (k === "ArrowRight" || k === "ArrowLeft")) {
+    if (t && t.closest && t.closest(".sliderbox, .vol, [role=slider], [role=tablist]")) return;
+    seekTo(livePosition() + (k === "ArrowRight" ? 1 : -1) * seekStep());
+  }
+  else if (e.ctrlKey && (k === "ArrowUp" || k === "ArrowDown")) {
+    const now = Math.round((S.player.volume || 0) * 100), st = volKeyStep();
+    const v = Math.max(0, Math.min(100, k === "ArrowUp" ? Math.floor(now / st) * st + st : Math.ceil(now / st) * st - st));
+    const sl = $("#volSlider");
+    sl.value = v; sl.dispatchEvent(new Event("input"));
+  }
+  else if (e.ctrlKey || e.shiftKey) done = false;
+  else if (low === "m") click("#volBtn");
+  else if (low === "l") click("#loveBtn");
+  else if (low === "s") click("#shuffleBtn");
+  else if (low === "r") click("#loopBtn");
+  else done = false;
+  if (done) e.preventDefault();
 }
 
 /* sleep timer menu */
@@ -2408,8 +2987,8 @@ function sleepMenu(x, y) {
   const items = [
     { label: "Off", ic: "moon", check: !cur, fn: () => IPC.call("player.sleepTimer", { minutes: null }) },
     "sep",
-    ...[15, 30, 45, 60, 90].map((m) => ({
-      label: m + " minutes", ic: "clock", check: cur && cur.minutes === m,
+    ...[15, 30, 45, 60, 90, 120].map((m) => ({
+      label: m >= 60 ? countOf(m / 60, "hour") : m + " minutes", ic: "clock", check: !!(cur && cur.minutes === m),
       fn: () => IPC.call("player.sleepTimer", { minutes: m }),
     })),
     "sep",
@@ -2417,9 +2996,10 @@ function sleepMenu(x, y) {
   ];
   showMenu(items, x, y);
 }
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 function speedMenu(x, y) {
   const cur = S.player.speed || 1;
-  showMenu([0.75, 1, 1.25, 1.5, 2].map((r) => ({
+  showMenu(SPEEDS.map((r) => ({
     label: r === 1 ? "Normal speed" : r + "x", ic: "speed", check: cur === r,
     fn: () => IPC.call("player.speed", { rate: r }),
   })), x, y);
@@ -2465,7 +3045,11 @@ async function loadLyrics() {
   S.lyrics = { trackId: t.id, data: res };
   box.innerHTML = "";
   if (!res || (!res.synced && !res.plain)) {
-    box.appendChild(stateBox("info", "songs", "No lyrics for this song", "Nothing came back from the tags or the lyrics service."));
+    const online = !(S.settings && S.settings.behaviour && S.settings.behaviour.onlineLyrics === false);
+    box.appendChild(stateBox("info", "songs", "No lyrics for this song",
+      online ? "Nothing in the song's tags, no lyrics file beside it, and the online lookup found nothing."
+             : "Nothing in the song's tags or a lyrics file beside it. Online lookups are off in Settings.",
+      "Look again", () => { IPC.call("lyrics.forget", { path: t.path }).then(loadLyrics); }));
     $("#lyricsSource").textContent = "";
     return;
   }
@@ -2474,7 +3058,10 @@ async function loadLyrics() {
     S.lyrics.lines = res.synced.map((l) => ({ t: l.t, text: l.text, node: null }));
     res.synced.forEach((l, i) => {
       const d = el("div", "lyric-line upcoming");
-      d.textContent = l.text;
+      d.textContent = l.text || "\u00a0";
+      // Click a line to jump the song there.
+      d.title = "Jump to " + fmtTime(l.t);
+      d.addEventListener("click", () => seekTo(l.t));
       box.appendChild(d);
       S.lyrics.lines[i].node = d;
     });
@@ -2611,6 +3198,7 @@ function wireEvents() {
     popupWaiters.delete(p.token);
     if (p.token === popupTokenNow) popupTokenNow = null;
     if (w && w.onPick) { try { w.onPick(p.id, p.values || {}); } catch (err) { console.error(err); } }
+    popupReturnFocus(w);
   });
   IPC.on("popup.closed", (p) => {
     if (!p) return;
@@ -2618,7 +3206,9 @@ function wireEvents() {
     popupWaiters.delete(p.token);
     if (p.token === popupTokenNow) popupTokenNow = null;
     if (w && w.onClose) { try { w.onClose(); } catch (err) { console.error(err); } }
+    popupReturnFocus(w);
   });
+  IPC.on("toast.action", runToastAction);
   IPC.on("viz", (p) => { vizBars = p && p.bars ? p.bars : null; if (S.np) requestAnimationFrame(drawViz); });
   /* Changes arrive in bursts while a folder copies in: wait for a quiet
      moment, then refresh once. The songs list updates its rows in place;
@@ -2679,12 +3269,29 @@ function wireEvents() {
         d.state = p.state;
         if (p.state === "done") toast("ok", "Added to your songs", "It is in Songs now, ready to like and rate.");
         else if (p.state === "error") { toast("error", "Download failed", p.label || "The source stopped answering."); S.downloads.delete(rid); }
+        else if (p.state === "cancelled") S.downloads.delete(rid);
         break;
       }
     }
     renderOnline();
   });
   IPC.on("toast", (p) => { if (p) toast(p.kind || "ok", "", p.text || ""); });
+  /* The sound device changed: a switch, Windows' default moving, a device
+     unplugged or plugged back in. Say so once per change. */
+  let lastDev = "";
+  IPC.on("player.device", (d) => {
+    if (!d) return;
+    const was = S.device;
+    S.device = d;
+    const key = [d.ok, d.name, d.fellBack].join("|");
+    if (key !== lastDev) {
+      if (!d.ok) toast("error", "No sound device", "Plug in speakers or headphones and the music carries on by itself.");
+      else if (d.fellBack) toast("warn", "Speakers not found", (d.wanted || "Your chosen device") + " is not connected. Playing on " + d.name + " for now.");
+      else if (was && (!was.ok || was.fellBack)) toast("ok", "", "Back on " + d.name);
+      lastDev = key;
+    }
+    if (typeof S.deviceRefresh === "function") S.deviceRefresh();
+  });
 }
 function wireControls() {
   $("#playBtn").addEventListener("click", () => IPC.call("player.toggle", {}));
@@ -2710,6 +3317,23 @@ function wireControls() {
     const stars = [...$("#rating").querySelectorAll(".star")];
     const clicked = stars.indexOf(star) + 1;
     const next = (t.rating || 0) === clicked ? 0 : clicked;
+    t.rating = next;
+    $("#rating").innerHTML = ratingStars(next, true);
+    setRating([t.id], next);
+  });
+  // Keyboard: arrows move the rating one star, 0 to 5 set it.
+  $("#rating").tabIndex = 0;
+  $("#rating").addEventListener("keydown", (e) => {
+    const t = S.player.track;
+    if (!t) return;
+    const now = t.rating || 0;
+    let next = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = Math.min(5, now + 1);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = Math.max(0, now - 1);
+    else if (/^[0-5]$/.test(e.key)) next = Number(e.key);
+    if (next === null) return;
+    e.preventDefault(); e.stopPropagation();
+    if (next === now) return;
     t.rating = next;
     $("#rating").innerHTML = ratingStars(next, true);
     setRating([t.id], next);
@@ -2808,7 +3432,12 @@ function wireControls() {
     if (e.ctrlKey && !e.altKey && (e.key === "=" || e.key === "+" || e.code === "NumpadAdd")) { e.preventDefault(); setZoom(zoomNow() + 0.1); }
     else if (e.ctrlKey && !e.altKey && (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract")) { e.preventDefault(); setZoom(zoomNow() - 0.1); }
     else if (e.ctrlKey && !e.altKey && (e.key === "0" || e.code === "Numpad0")) { e.preventDefault(); setZoom(1); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); $("#searchInput").focus(); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "f") {
+      // On Settings, Ctrl+F finds a setting first; press it again for the library search.
+      e.preventDefault();
+      const sf = S.page === "settings" ? $("#setFind") : null;
+      (sf && document.activeElement !== sf ? sf : $("#searchInput")).focus();
+    }
     else if (e.key === "Escape") {
       if (S.mini) toggleMini(false);
       else if (S.np) closeNp();
@@ -2818,6 +3447,7 @@ function wireControls() {
     }
   });
   document.addEventListener("keydown", kbdKey);
+  document.addEventListener("keydown", mediaKey);
   document.addEventListener("mousedown", (e) => {
     if (popupTokenNow != null) popupClose();
     if (S.online.open && !e.target.closest("#onlinePanel") && !e.target.closest("#searchBox")) { S.online.open = false; closePop($("#onlinePanel"), "right"); const u = document.querySelector(".online-underlay"); if (u) closePop(u, "right", true); }
@@ -2870,6 +3500,7 @@ function bootToast() {
   function later(fn, ms) {
     const t = setTimeout(() => { T.timers.delete(t); fn(); }, ms);
     T.timers.add(t);
+    return t;
   }
   function stop() {
     T.timers.forEach(clearTimeout); T.timers.clear();
@@ -2903,11 +3534,31 @@ function bootToast() {
     // The window rounds at the desktop's corner radius: the ring follows it.
     if (Number(a.radius) > 0) document.documentElement.style.setProperty("--pop-r", Number(a.radius).toFixed(2) + "px");
     const t = toastNode(a.kind, a.title, a.text, a.art, a.ic);
+    if (a.action && a.actionId) {
+      const b = el("button", "toast-act", esc(a.action));
+      b.type = "button";
+      b.addEventListener("click", () => {
+        post("toast.action", { actionId: a.actionId });
+        close(t);
+      }, { once: true });
+      t.appendChild(b);
+      t.classList.add("has-act");
+    }
     t.classList.add("pre");
     box.appendChild(t);
     requestAnimationFrame(sendSize);
     if (T.shown) reveal(t);
-    later(() => close(t), 3400);
+    /* A toast with a button stays longer, and waits while the pointer is on it. */
+    const life = a.action ? 8000 : 3400;
+    let left = life, since = Date.now(), timer = 0;
+    const arm = () => { since = Date.now(); timer = later(() => close(t), left); };
+    t.addEventListener("pointerenter", () => {
+      if (!timer) return;
+      clearTimeout(timer); T.timers.delete(timer); timer = 0;
+      left = Math.max(1200, left - (Date.now() - since));
+    });
+    t.addEventListener("pointerleave", () => { if (!timer && !t.classList.contains("closing")) arm(); });
+    arm();
   }
   function shown() {
     T.shown = true;
@@ -3237,6 +3888,8 @@ async function boot() {
   else updatePlaybar();
   markTabs();
   renderPage();
+  const notes = await IPC.call("app.notices").catch(() => null);
+  (Array.isArray(notes) ? notes : []).forEach((n) => toast("error", n.title, n.body));
 }
 /* ---------- tooltips ----------
    WebView2 draws title attributes as the stock Windows tooltip (grey, square,

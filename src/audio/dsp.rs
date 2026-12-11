@@ -1,6 +1,6 @@
-//! The dsp stage: 10-band peaking EQ, ReplayGain with preamp and a clip
-//! guard, plus the gain curves the output callback uses for volume and
-//! fades. Runs on the decode thread, one pass per chunk, no allocation.
+//! The dsp stage: ReplayGain on the decode thread, and the 10-band peaking
+//! EQ with its preamp in the device callback (so every change is heard on
+//! the next buffer), plus the clip guard and the crossfade curve.
 
 /// The 10 classic bands, 31 Hz to 16 kHz.
 pub const EQ_BANDS: [f64; 10] =
@@ -54,69 +54,21 @@ impl Biquad {
     }
 }
 
+/// The decode-side stage: ReplayGain only. The EQ and the preamp run in
+/// the device callback (`LiveEq`) so a change is heard at once.
 pub struct Dsp {
-    rate: f64,
-    eq: Vec<Biquad>,
-    eq_gains: [f64; 10],
-    eq_enabled: bool,
     rg_mode: String,
-    preamp_db: f64,
     rg_track: Option<f64>,
     rg_album: Option<f64>,
 }
 
 impl Dsp {
-    pub fn new(rate: u32) -> Dsp {
-        let mut d = Dsp {
-            rate: rate as f64,
-            eq: Vec::new(),
-            eq_gains: [0.0; 10],
-            eq_enabled: false,
-            rg_mode: "off".into(),
-            preamp_db: 0.0,
-            rg_track: None,
-            rg_album: None,
-        };
-        d.rebuild_eq();
-        d
+    pub fn new() -> Dsp {
+        Dsp { rg_mode: "off".into(), rg_track: None, rg_album: None }
     }
 
-    /// The EQ runs before resampling, so it follows each file's own rate.
-    pub fn set_rate(&mut self, rate: u32) {
-        let r = rate.max(1) as f64;
-        if (r - self.rate).abs() > 0.5 {
-            self.rate = r;
-            self.rebuild_eq();
-        }
-    }
-
-    pub fn set_eq(&mut self, enabled: bool, gains: &[f64]) {
-        let mut g = [0.0f64; 10];
-        for (i, v) in gains.iter().take(10).enumerate() {
-            g[i] = v.clamp(-12.0, 12.0);
-        }
-        if g != self.eq_gains || enabled != self.eq_enabled {
-            self.eq_gains = g;
-            self.eq_enabled = enabled;
-            self.rebuild_eq();
-        }
-    }
-
-    fn rebuild_eq(&mut self) {
-        self.eq = if self.eq_enabled {
-            EQ_BANDS
-                .iter()
-                .enumerate()
-                .flat_map(|(i, &f)| vec![Biquad::peaking(f, self.eq_gains[i], EQ_Q, self.rate); 2])
-                .collect()
-        } else {
-            Vec::new()
-        };
-    }
-
-    pub fn set_replaygain(&mut self, mode: &str, preamp_db: f64) {
+    pub fn set_replaygain(&mut self, mode: &str) {
         self.rg_mode = mode.to_string();
-        self.preamp_db = preamp_db.clamp(-15.0, 15.0);
     }
 
     /// Per-track gains from the decoder.
@@ -131,26 +83,212 @@ impl Dsp {
             "album" => self.rg_album.or(self.rg_track),
             _ => None,
         };
-        g.unwrap_or(0.0).clamp(-24.0, 24.0) + self.preamp_db
+        g.unwrap_or(0.0).clamp(-24.0, 24.0)
     }
 
-    /// Process one interleaved stereo chunk in place: ReplayGain, the EQ,
-    /// then the clip guard.
+    /// Process one interleaved stereo chunk in place: ReplayGain, then the
+    /// clip guard.
     pub fn process(&mut self, samples: &mut [f32]) {
         let rg = 10.0f64.powf(self.rg_gain_db() / 20.0);
-        let apply_rg = (rg - 1.0).abs() > 1e-4;
-        for (i, s) in samples.iter_mut().enumerate() {
-            let mut x = *s as f64;
-            if apply_rg {
-                x *= rg;
-            }
-            // Each band keeps one filter per channel: left, then right.
-            let ch = i & 1;
-            for b in self.eq.chunks_mut(2) {
-                x = b[ch].run(x);
-            }
-            *s = clip_guard(x) as f32;
+        if (rg - 1.0).abs() <= 1e-4 {
+            return;
         }
+        for s in samples.iter_mut() {
+            *s = clip_guard(*s as f64 * rg) as f32;
+        }
+    }
+}
+
+/// What the EQ should do: bands on or off, the ten band gains, and the
+/// preamp, which works even with the bands off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqSpec {
+    pub enabled: bool,
+    pub gains: [f64; 10],
+    pub preamp_db: f64,
+}
+
+impl EqSpec {
+    /// Clamp page values into range: bands to +-12 dB, preamp to +-15 dB.
+    pub fn new(enabled: bool, gains: &[f64], preamp_db: f64) -> EqSpec {
+        let mut g = [0.0f64; 10];
+        for (i, v) in gains.iter().take(10).enumerate() {
+            g[i] = if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 };
+        }
+        let preamp_db = if preamp_db.is_finite() { preamp_db.clamp(-15.0, 15.0) } else { 0.0 };
+        EqSpec { enabled, gains: g, preamp_db }
+    }
+}
+
+/// The live EQ settings shared by the player and every output stream. A
+/// change bumps the version; the device callback picks it up on its next
+/// buffer (a few milliseconds), without ever waiting on the lock.
+pub struct EqControl {
+    spec: std::sync::Mutex<EqSpec>,
+    version: std::sync::atomic::AtomicU64,
+}
+
+impl EqControl {
+    pub fn new(spec: EqSpec) -> EqControl {
+        EqControl { spec: std::sync::Mutex::new(spec), version: std::sync::atomic::AtomicU64::new(1) }
+    }
+
+    pub fn set(&self, spec: EqSpec) {
+        *self.spec.lock().unwrap() = spec;
+        self.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn get(&self) -> EqSpec {
+        *self.spec.lock().unwrap()
+    }
+
+    pub fn set_preamp(&self, preamp_db: f64) {
+        let mut s = self.get();
+        s = EqSpec::new(s.enabled, &s.gains, preamp_db);
+        self.set(s);
+    }
+}
+
+/// Most channels a device stream gets EQ filters for (7.1).
+pub const MAX_CH: usize = 8;
+
+/// The EQ as the device callback runs it: one peaking filter per band per
+/// channel at the device's own rate, fixed storage, no allocation. A new
+/// setting swaps the filter shapes but keeps their memory, so a slider move
+/// is heard straight away without a click.
+pub struct LiveEq {
+    version: u64,
+    rate: f64,
+    /// Channels in the stream, and how many of them get filters (the first
+    /// eight; wider layouts only carry sound on the front pair anyway).
+    stride: usize,
+    channels: usize,
+    spec: EqSpec,
+    on: bool,
+    bands: [bool; 10],
+    gain: f64,
+    filters: [[Biquad; MAX_CH]; 10],
+}
+
+impl LiveEq {
+    pub fn new(rate: u32, channels: usize) -> LiveEq {
+        LiveEq {
+            version: 0,
+            rate: rate.max(1) as f64,
+            stride: channels.max(1),
+            channels: channels.clamp(1, MAX_CH),
+            spec: EqSpec::new(false, &[0.0; 10], 0.0),
+            on: false,
+            bands: [false; 10],
+            gain: 1.0,
+            filters: [[Biquad::default(); MAX_CH]; 10],
+        }
+    }
+
+    /// Pick up a newer setting. Never blocks: if the player is writing it
+    /// right now, the next buffer tries again.
+    pub fn sync(&mut self, ctl: &EqControl) {
+        let v = ctl.version.load(std::sync::atomic::Ordering::Acquire);
+        if v == self.version {
+            return;
+        }
+        if let Ok(spec) = ctl.spec.try_lock() {
+            let spec = *spec;
+            self.version = v;
+            self.apply(spec);
+        }
+    }
+
+    /// Work out the filter shapes for `spec` at this stream's rate.
+    pub fn apply(&mut self, spec: EqSpec) {
+        let was_on = self.on;
+        self.spec = spec;
+        // The preamp ("loudness boost") applies whether the bands are on or not.
+        self.gain = 10.0f64.powf(spec.preamp_db / 20.0);
+        let nyq = self.rate / 2.0;
+        for (b, &f) in EQ_BANDS.iter().enumerate() {
+            // A band at or above the device's top frequency cannot be shaped.
+            let live = spec.enabled && spec.gains[b].abs() > 1e-6 && f < nyq * 0.95;
+            let fresh = live && !self.bands[b];
+            self.bands[b] = live;
+            if live {
+                let shape = Biquad::peaking(f, spec.gains[b], EQ_Q, self.rate);
+                for c in 0..MAX_CH {
+                    let st = &mut self.filters[b][c];
+                    if fresh {
+                        // A band that was resting starts from silence.
+                        *st = Biquad::default();
+                    }
+                    st.b0 = shape.b0;
+                    st.b1 = shape.b1;
+                    st.b2 = shape.b2;
+                    st.a1 = shape.a1;
+                    st.a2 = shape.a2;
+                }
+            }
+        }
+        self.on = self.bands.iter().any(|&b| b) || (self.gain - 1.0).abs() > 1e-6;
+        if self.on && !was_on {
+            // Switching on starts from silence in every filter: no thump
+            // from old memory.
+            for band in &mut self.filters {
+                for st in band.iter_mut() {
+                    st.x1 = 0.0;
+                    st.x2 = 0.0;
+                    st.y1 = 0.0;
+                    st.y2 = 0.0;
+                }
+            }
+        }
+    }
+
+    /// True when the EQ changes the sound at all.
+    pub fn active(&self) -> bool {
+        self.on
+    }
+
+    pub fn spec(&self) -> EqSpec {
+        self.spec
+    }
+
+    /// Process interleaved samples in place: preamp, the live bands, then
+    /// the clip guard so a boost never hits the hard ceiling.
+    pub fn process(&mut self, data: &mut [f32]) {
+        if !self.on {
+            return;
+        }
+        for frame in data.chunks_exact_mut(self.stride) {
+            for (c, s) in frame.iter_mut().take(self.channels).enumerate() {
+                let mut x = *s as f64 * self.gain;
+                for b in 0..10 {
+                    if self.bands[b] {
+                        x = self.filters[b][c].run(x);
+                    }
+                }
+                *s = clip_guard(x) as f32;
+            }
+        }
+    }
+
+    /// The level change, in dB, a steady tone at `freq` gets from the
+    /// current shapes (preamp included).
+    #[cfg(test)]
+    pub fn response_db(&self, freq: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * freq / self.rate;
+        let mut db = 20.0 * self.gain.log10();
+        for b in 0..10 {
+            if !self.bands[b] {
+                continue;
+            }
+            let q = &self.filters[b][0];
+            let (c1, s1) = (w.cos(), -w.sin());
+            let (c2, s2) = ((2.0 * w).cos(), -(2.0 * w).sin());
+            let num = (q.b0 + q.b1 * c1 + q.b2 * c2, q.b1 * s1 + q.b2 * s2);
+            let den = (1.0 + q.a1 * c1 + q.a2 * c2, q.a1 * s1 + q.a2 * s2);
+            let mag = ((num.0 * num.0 + num.1 * num.1) / (den.0 * den.0 + den.1 * den.1)).sqrt();
+            db += 20.0 * mag.log10();
+        }
+        db
     }
 }
 
@@ -176,30 +314,64 @@ pub fn crossfade_gains(t: f64) -> (f64, f64) {
 }
 
 /// Convert interleaved samples with `from` channels to stereo. Mono is
-/// copied to both sides; more than two channels fold onto the front pair.
+/// copied to both sides. Wider files follow the usual Windows order (front
+/// left, front right, centre, bass, then back and side pairs): the front pair
+/// goes straight through, the centre and every surround pair are added at
+/// -3 dB to their own side, and the bass channel is left out, as the ITU
+/// fold-down does. The sum is scaled so a full-level mix cannot clip.
 pub fn to_stereo(samples: &[f32], from: usize) -> Vec<f32> {
+    const HALF_POWER: f32 = std::f32::consts::FRAC_1_SQRT_2;
     match from {
         2 => samples.to_vec(),
         1 => samples.iter().flat_map(|&s| [s, s]).collect(),
         n if n > 2 => {
+            // Per channel: (left gain, right gain).
+            let gains: Vec<(f32, f32)> = (0..n)
+                .map(|c| match c {
+                    0 => (1.0, 0.0),
+                    1 => (0.0, 1.0),
+                    2 => (HALF_POWER, HALF_POWER),
+                    3 if n >= 6 => (0.0, 0.0),
+                    c if c % 2 == 0 => (HALF_POWER, 0.0),
+                    _ => (0.0, HALF_POWER),
+                })
+                .collect();
+            let norm = 1.0 / gains.iter().map(|g| g.0).sum::<f32>().max(1.0);
             let frames = samples.len() / n;
             let mut out = Vec::with_capacity(frames * 2);
             for f in 0..frames {
                 let (mut l, mut r) = (0.0f32, 0.0f32);
-                for c in 0..n {
+                for (c, g) in gains.iter().enumerate() {
                     let v = samples[f * n + c];
-                    if c % 2 == 0 { l += v * 0.7 } else { r += v * 0.7 }
-                    if c >= 2 && c < 4 {
-                        // Front pair gets full weight.
-                        if c == 2 { l = l - v * 0.7 + v; } else { r = r - v * 0.7 + v; }
-                    }
+                    l += v * g.0;
+                    r += v * g.1;
                 }
-                out.push(l);
-                out.push(r);
+                out.push(l * norm);
+                out.push(r * norm);
             }
             out
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod downmix_tests {
+    use super::to_stereo;
+
+    #[test]
+    fn surround_folds_to_the_right_sides() {
+        // 5.1: FL FR FC LFE BL BR
+        let left_only = to_stereo(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 6);
+        assert!(left_only[0] > 0.0 && left_only[1] == 0.0);
+        let centre = to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 6);
+        assert!((centre[0] - centre[1]).abs() < 1e-6 && centre[0] > 0.0);
+        let bass = to_stereo(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 6);
+        assert_eq!(bass, vec![0.0, 0.0]);
+        let back_right = to_stereo(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0], 6);
+        assert!(back_right[0] == 0.0 && back_right[1] > 0.0);
+        let full = to_stereo(&[1.0; 6], 6);
+        assert!(full[0] <= 1.0 + 1e-6 && full[1] <= 1.0 + 1e-6);
     }
 }
 
@@ -227,8 +399,8 @@ mod tests {
 
     fn run_tone(band: usize, gain_db: f64, freq: f64) -> f64 {
         let rate = 44100.0;
-        let mut d = Dsp::new(44100);
-        d.set_eq(true, &{ let mut g = [0.0; 10]; g[band] = gain_db; g });
+        let mut eq = LiveEq::new(44100, 2);
+        eq.apply(EqSpec::new(true, &{ let mut g = [0.0; 10]; g[band] = gain_db; g }, 0.0));
         let n = 44100; // one second settles any transient
         // Interleaved stereo, the same tone on both sides.
         let mut s: Vec<f32> = (0..n)
@@ -237,19 +409,20 @@ mod tests {
                 [v, v]
             })
             .collect();
-        d.process(&mut s);
+        eq.process(&mut s);
         // Peak of the second half, past the settle.
         s[n..].iter().fold(0.0f64, |m, &v| m.max(v.abs() as f64)) * 10.0
     }
 
     #[test]
     fn eq_flat_is_flat() {
-        let mut d = Dsp::new(44100);
-        d.set_eq(true, &[0.0; 10]);
+        let mut eq = LiveEq::new(44100, 2);
+        eq.apply(EqSpec::new(true, &[0.0; 10], 0.0));
+        assert!(!eq.active(), "a flat EQ should not touch the sound");
         let mut s = vec![0.25f32; 4800];
-        d.process(&mut s);
+        eq.process(&mut s);
         for v in s {
-            assert!((v as f64 - 0.25).abs() < 1e-4, "flat EQ changed the level");
+            assert!((v as f64 - 0.25).abs() < 1e-6, "flat EQ changed the level");
         }
     }
 
@@ -265,6 +438,128 @@ mod tests {
         // A 1 kHz tone through a +12 dB boost at 31 Hz barely moves.
         let peak = run_tone(0, 12.0, 1000.0);
         assert!(peak < 1.3, "31 Hz band leaked into 1 kHz: {peak}");
+    }
+
+    #[test]
+    fn eq_peak_lands_on_the_band_at_every_rate() {
+        // Each band's own centre gets its full gain, whatever the device rate.
+        for rate in [44_100u32, 48_000, 96_000, 192_000] {
+            for (b, &f) in EQ_BANDS.iter().enumerate() {
+                let mut eq = LiveEq::new(rate, 2);
+                let mut g = [0.0; 10];
+                g[b] = 6.0;
+                eq.apply(EqSpec::new(true, &g, 0.0));
+                let db = eq.response_db(f);
+                assert!((db - 6.0).abs() < 0.05, "{f} Hz at {rate} Hz gave {db} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn eq_cut_is_a_mirror_of_the_boost() {
+        let mut up = LiveEq::new(48_000, 2);
+        let mut down = LiveEq::new(48_000, 2);
+        let mut g = [0.0; 10];
+        g[3] = 9.0;
+        up.apply(EqSpec::new(true, &g, 0.0));
+        g[3] = -9.0;
+        down.apply(EqSpec::new(true, &g, 0.0));
+        for f in [100.0, 250.0, 600.0, 2000.0] {
+            let sum = up.response_db(f) + down.response_db(f);
+            assert!(sum.abs() < 1e-6, "boost and cut at {f} Hz did not cancel: {sum}");
+        }
+    }
+
+    #[test]
+    fn eq_shapes_follow_a_new_device_rate() {
+        // The same setting on a 44.1 kHz and a 96 kHz stream must give the
+        // same curve; shapes worked out for the wrong rate land off-centre.
+        let mut g = [0.0; 10];
+        g[6] = 8.0;
+        let spec = EqSpec::new(true, &g, 0.0);
+        let mut a = LiveEq::new(44_100, 2);
+        let mut b = LiveEq::new(96_000, 2);
+        a.apply(spec);
+        b.apply(spec);
+        for f in [500.0, 2000.0, 5000.0] {
+            assert!((a.response_db(f) - b.response_db(f)).abs() < 0.5, "{f} Hz differs across rates");
+        }
+    }
+
+    #[test]
+    fn eq_changes_apply_on_the_next_buffer() {
+        let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));
+        let mut eq = LiveEq::new(48_000, 2);
+        eq.sync(&ctl);
+        assert!(!eq.active());
+        let mut g = [0.0; 10];
+        g[5] = 12.0;
+        ctl.set(EqSpec::new(true, &g, 0.0));
+        eq.sync(&ctl);
+        assert!(eq.active(), "turning the EQ on was not picked up");
+        assert!((eq.response_db(1000.0) - 12.0).abs() < 0.05);
+        // Off again bypasses every band.
+        ctl.set(EqSpec::new(false, &g, 0.0));
+        eq.sync(&ctl);
+        assert!(!eq.active());
+        let mut s = vec![0.3f32; 64];
+        eq.process(&mut s);
+        assert!(s.iter().all(|&v| v == 0.3));
+    }
+
+    #[test]
+    fn eq_preamp_scales_the_level() {
+        let mut eq = LiveEq::new(48_000, 2);
+        eq.apply(EqSpec::new(true, &[0.0; 10], -6.0));
+        assert!(eq.active());
+        let mut s = vec![0.5f32; 8];
+        eq.process(&mut s);
+        assert!((s[0] as f64 - 0.5 * 10f64.powf(-6.0 / 20.0)).abs() < 1e-4, "preamp gave {}", s[0]);
+    }
+
+    #[test]
+    fn eq_values_are_clamped() {
+        let spec = EqSpec::new(true, &[40.0, -40.0, f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 99.0);
+        assert_eq!(spec.gains[0], 12.0);
+        assert_eq!(spec.gains[1], -12.0);
+        assert_eq!(spec.gains[2], 0.0);
+        assert_eq!(spec.preamp_db, 15.0);
+    }
+
+    #[test]
+    fn preamp_works_with_the_bands_off() {
+        let mut eq = LiveEq::new(48_000, 2);
+        let mut g = [0.0; 10];
+        g[5] = 12.0;
+        eq.apply(EqSpec::new(false, &g, 6.0));
+        assert!(eq.active());
+        assert!((eq.response_db(1000.0) - 6.0).abs() < 1e-6, "bands off must leave only the preamp");
+    }
+
+    #[test]
+    fn eq_runs_on_every_channel() {
+        let mut eq = LiveEq::new(48_000, 6);
+        eq.apply(EqSpec::new(true, &[0.0; 10], 6.0));
+        let mut s = vec![0.1f32; 12];
+        eq.process(&mut s);
+        assert!(s.iter().all(|&v| (v - 0.1 * 1.9953).abs() < 1e-3), "{s:?}");
+    }
+
+    #[test]
+    fn replaygain_follows_the_mode() {
+        let mut d = Dsp::new();
+        d.set_rg_gains(Some(-6.0), Some(-3.0));
+        let mut s = vec![0.5f32; 4];
+        d.process(&mut s);
+        assert_eq!(s[0], 0.5, "off must leave the level alone");
+        d.set_replaygain("track");
+        let mut s = vec![0.5f32; 4];
+        d.process(&mut s);
+        assert!((s[0] as f64 - 0.5 * 10f64.powf(-6.0 / 20.0)).abs() < 1e-4);
+        d.set_replaygain("album");
+        let mut s = vec![0.5f32; 4];
+        d.process(&mut s);
+        assert!((s[0] as f64 - 0.5 * 10f64.powf(-3.0 / 20.0)).abs() < 1e-4);
     }
 
     #[test]

@@ -13,6 +13,25 @@ pub const SLSKD_CONFIG_PATH: &str = "C:\\ProgramData\\slskd\\data\\slskd.yml";
 pub const API_HOST: &str = "127.0.0.1";
 pub const API_PORT: u16 = 5030;
 
+/// The slskd API base from the "Soulseek address" setting. Blank means the
+/// usual local address. Set at start and again whenever the setting changes.
+static API_BASE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_api_base(url: &str) {
+    if let Ok(mut b) = API_BASE.lock() {
+        *b = url.trim().trim_end_matches('/').to_string();
+    }
+}
+
+fn api_base() -> String {
+    let b = API_BASE.lock().map(|b| b.clone()).unwrap_or_default();
+    if b.is_empty() {
+        format!("http://{API_HOST}:{API_PORT}/api/v0")
+    } else {
+        b
+    }
+}
+
 pub struct Slskd {
     token: std::sync::Mutex<String>,
 }
@@ -112,7 +131,7 @@ impl Default for Slskd {
 /// One HTTP call to the local slskd API. Non-2xx comes back as the status
 /// number as the error string, like the TS version's reject({ status }).
 fn request(method: &str, route: &str, body: Option<&Value>, token: &str) -> Result<Value, String> {
-    let url = format!("http://{API_HOST}:{API_PORT}/api/v0{route}");
+    let url = format!("{}{route}", api_base());
     let agent = agent();
     let mut req = match method {
         "GET" => agent.get(&url),
@@ -161,8 +180,19 @@ fn yaml_value(line: &str) -> String {
 
 // ---- yt-dlp ----
 
-/// yt-dlp: the WinGet link first, then PATH.
+/// yt-dlp: the saved path, the WinGet link, then PATH.
+static YT_DLP: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+
+/// Remember the path saved in settings (blank means find it).
+pub fn set_yt_dlp_path(saved: Option<&str>) {
+    let slot = YT_DLP.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap() = saved.map(str::trim).filter(|p| !p.is_empty()).map(String::from);
+}
+
 pub fn yt_dlp_path() -> String {
+    if let Some(p) = YT_DLP.get().and_then(|s| s.lock().unwrap().clone()) {
+        return p;
+    }
     let links = std::env::var("LOCALAPPDATA")
         .map(|l| PathBuf::from(l).join("Microsoft").join("WinGet").join("Links").join("yt-dlp.exe"))
         .unwrap_or_default();

@@ -199,8 +199,9 @@ impl Settings {
             "volume" => {
                 if let Some(v) = value.as_f64() { self.volume = v.clamp(0.0, MAX_VOLUME) }
             }
-            "device_id" => self.device_id = value.as_str().map(String::from),
-            "device_name" => self.device_name = value.as_str().map(String::from),
+            // A blank device means "follow the Windows default".
+            "device_id" => self.device_id = value.as_str().map(str::trim).filter(|v| !v.is_empty()).map(String::from),
+            "device_name" => self.device_name = value.as_str().map(str::trim).filter(|v| !v.is_empty()).map(String::from),
             "gapless" => self.gapless = value.as_bool().unwrap_or(true),
             "playback_fades" => self.playback_fades = value.as_bool().unwrap_or(false),
             "crossfade_seconds" => {
@@ -240,7 +241,7 @@ impl Settings {
                 }
             }
             "downloads_folder" => self.downloads_folder = value.as_str().map(String::from),
-            "close_to_tray" => self.close_to_tray = value.as_bool().unwrap_or(true),
+            "close_to_tray" => self.close_to_tray = value.as_bool().unwrap_or(false),
             "minimize_to_tray" => self.minimize_to_tray = value.as_bool().unwrap_or(false),
             "start_hidden" => self.start_hidden = value.as_bool().unwrap_or(false),
             "font_family" => {
@@ -278,6 +279,18 @@ impl Settings {
             }
         }
         true
+    }
+
+    /// The value the page sees for `key` ("behaviour.gapless" or a flat
+    /// key) after a change, so it can show what was really stored. Null for
+    /// a key the page never sees (secrets).
+    pub fn read_key(&self, key: &str) -> Value {
+        let j = self.to_json();
+        let found = match key.split_once('.') {
+            Some((group, name)) => j.get(group).and_then(|g| g.get(name)),
+            None => j.get(key),
+        };
+        found.cloned().unwrap_or(Value::Null)
     }
 
     /// What the page sees: the stored fields plus the grouped view the
@@ -409,6 +422,25 @@ fn slskd_address_from_url(url: &str) -> String {
         .to_string()
 }
 
+/// Rebuild settings from a file that fails to read as a whole: start from the
+/// defaults and take each saved key that still reads on its own.
+fn salvage(raw: &serde_json::Map<String, Value>) -> (Settings, Vec<String>) {
+    let mut cur = serde_json::to_value(Settings::default()).unwrap_or_else(|_| Value::Object(Map::new()));
+    let mut dropped = Vec::new();
+    for (k, v) in raw {
+        let mut next = cur.clone();
+        if let Some(o) = next.as_object_mut() {
+            o.insert(k.clone(), v.clone());
+        }
+        if serde_json::from_value::<Settings>(next.clone()).is_ok() {
+            cur = next;
+        } else {
+            dropped.push(k.clone());
+        }
+    }
+    (serde_json::from_value(cur).unwrap_or_default(), dropped)
+}
+
 pub struct SettingsFile {
     path: PathBuf,
     pub settings: Mutex<Settings>,
@@ -420,10 +452,28 @@ impl SettingsFile {
         let raw = bytes
             .as_deref()
             .and_then(|b| serde_json::from_slice::<Value>(b).ok());
-        let mut settings: Settings = bytes
-            .as_deref()
-            .and_then(|b| serde_json::from_slice(b).ok())
-            .unwrap_or_default();
+        let mut settings: Settings = match bytes.as_deref().map(serde_json::from_slice::<Settings>) {
+            Some(Ok(s)) => s,
+            None => Settings::default(),
+            // One bad value must not throw away every other setting (watched
+            // folders included). Keep each key that still reads, reset only
+            // the ones that don't, and keep a copy of the file as it was.
+            Some(Err(_)) => {
+                let salvaged = raw.as_ref().and_then(Value::as_object).map(salvage);
+                let _ = fs::copy(&path, path.with_extension(format!("json.bad-{}", crate::library::now_secs())));
+                match salvaged {
+                    Some((s, dropped)) => {
+                        let what = if dropped.is_empty() { "a setting".to_string() } else { dropped.join(", ") };
+                        crate::notice("Some settings were reset", &format!("These could not be read and went back to their defaults: {what}. Everything else was kept."));
+                        s
+                    }
+                    None => {
+                        crate::notice("Settings were reset", "The settings file could not be read, so the defaults are back. A copy of the old file was kept beside it.");
+                        Settings::default()
+                    }
+                }
+            }
+        };
         if let Some(raw) = raw.as_ref() {
             if let Some(legacy) = raw.pointer("/behaviour/scrobble").and_then(Value::as_bool) {
                 if raw.get("scrobble_lastfm").is_none() {
@@ -439,15 +489,33 @@ impl SettingsFile {
     }
 
     pub fn save(&self, s: &Settings) {
+        let _ = self.try_save(s);
+    }
+
+    /// Write the file (to a side file first, then swapped in, so a crash
+    /// never leaves half a file). The error is in plain words for a toast.
+    pub fn try_save(&self, s: &Settings) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(b) = serde_json::to_vec_pretty(s) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, &b).is_ok() {
-                let _ = fs::rename(&tmp, &self.path);
-            }
-        }
+        let b = serde_json::to_vec_pretty(s).map_err(|e| format!("the settings could not be written out ({e})"))?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, &b).map_err(|e| format!("the settings file could not be written ({e})"))?;
+        fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("the settings file could not be replaced ({e})")
+        })
+    }
+
+    /// Change the settings and save them, reporting a failed save. The
+    /// change stays in memory either way, so the app keeps using it.
+    pub fn try_update<F: FnOnce(&mut Settings) -> R, R>(&self, f: F) -> Result<(R, Settings), String> {
+        let mut g = self.settings.lock().unwrap();
+        let r = f(&mut g);
+        let clone = g.clone();
+        drop(g);
+        self.try_save(&clone)?;
+        Ok((r, clone))
     }
 
     pub fn update<F: FnOnce(&mut Settings)>(&self, f: F) -> Settings {
@@ -469,6 +537,53 @@ pub fn copy_if_exists(from: &Path, to: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn blank_device_means_follow_the_default() {
+        let mut s = Settings::default();
+        assert!(s.set_key("advanced.outputDevice", json!("Headphones (Arctis 7)")));
+        assert_eq!(s.device_id.as_deref(), Some("Headphones (Arctis 7)"));
+        assert_eq!(s.read_key("advanced.outputDevice"), json!("Headphones (Arctis 7)"));
+        assert!(s.set_key("advanced.outputDevice", json!("  ")));
+        assert_eq!(s.device_id, None);
+        assert_eq!(s.read_key("advanced.outputDevice"), Value::Null);
+    }
+
+    #[test]
+    fn read_key_returns_what_was_stored() {
+        let mut s = Settings::default();
+        s.set_key("behaviour.crossfade", json!(40));
+        assert_eq!(s.read_key("behaviour.crossfade"), json!(12.0), "the clamp must show");
+        s.set_key("behaviour.gapless", json!(false));
+        assert_eq!(s.read_key("behaviour.gapless"), json!(false));
+        s.set_key("motion.speed", json!(1.5));
+        assert_eq!(s.read_key("motion.speed"), json!(1.5));
+        s.set_key("preamp_db", json!(-4));
+        assert_eq!(s.read_key("preamp_db"), json!(-4.0));
+        s.set_key("eq.gains", json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        assert_eq!(s.read_key("eq.gains"), json!([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]));
+        assert_eq!(s.read_key("listenbrainz_token"), Value::Null, "secrets never come back");
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_and_kept_in_memory() {
+        let dir = std::env::temp_dir().join(format!("smp-settings-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        // The settings path is a folder, so the swap-in cannot work.
+        let bad = dir.join("settings.json");
+        let _ = fs::create_dir_all(&bad);
+        let f = SettingsFile { path: bad.clone(), settings: Mutex::new(Settings::default()) };
+        let r = f.try_update(|s| s.set_key("behaviour.gapless", json!(false)));
+        assert!(r.is_err(), "saving onto a folder must fail");
+        assert!(!f.settings.lock().unwrap().gapless, "the change still applies for this run");
+        // A normal path saves and reads back.
+        let good = SettingsFile { path: dir.join("ok.json"), settings: Mutex::new(Settings::default()) };
+        let (known, _) = good.try_update(|s| s.set_key("behaviour.crossfade", json!(3))).unwrap();
+        assert!(known);
+        let back = SettingsFile::load(dir.join("ok.json"));
+        assert_eq!(back.settings.lock().unwrap().crossfade_seconds, 3.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn page_keys_reach_their_fields() {

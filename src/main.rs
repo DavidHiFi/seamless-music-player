@@ -235,6 +235,9 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             let filter = arg("filter").as_str().map(String::from);
             let offset = arg("offset").as_i64().unwrap_or(0);
             let limit = arg("limit").as_i64().unwrap_or(200);
+            if let Some(g) = arg("filter")["genre"].as_str() {
+                return Some(Ok(app.lib.genre_tracks(g, &sort, offset, limit)));
+            }
             Some(Ok(app.lib.tracks(&sort, filter.as_deref(), offset, limit)))
         }
         "library.albums" => {
@@ -283,6 +286,14 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                     .ok();
             }
             Some(r)
+        }
+        "app.pickFolder" => {
+            // A plain folder pick that adds nothing to the library.
+            let title = arg("title").as_str().unwrap_or("Choose a folder").to_string();
+            match rfd::FileDialog::new().set_title(&title).pick_folder() {
+                Some(p) => Some(Ok(json!({ "ok": true, "path": p.to_string_lossy() }))),
+                None => Some(Ok(json!({ "ok": false, "cancelled": true }))),
+            }
         }
         "library.removeFolder" => {
             let id = arg("id").as_i64().unwrap_or(0);
@@ -391,6 +402,11 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                 .unwrap_or_default();
             Some(app.lib.playlist_remove(&path, &idx))
         }
+        "playlists.reorder" if arg("from").is_u64() && arg("to").is_u64() => {
+            let path = arg("path").as_str().unwrap_or("").to_string();
+            let (from, to) = (arg("from").as_u64().unwrap_or(0) as usize, arg("to").as_u64().unwrap_or(0) as usize);
+            Some(app.lib.playlist_move(&path, from, to))
+        }
         "playlists.reorder" => {
             let path = arg("path").as_str().unwrap_or("").to_string();
             let order: Vec<usize> = arg("order")
@@ -445,6 +461,11 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
                 .unwrap_or_default();
+            // An album, artist, genre or playlist queues all of its songs.
+            let ids = if ids.is_empty() { resolve_play_source(app, args) } else { ids };
+            if ids.is_empty() {
+                return Some(Err("nothing to add".into()));
+            }
             Some(app.player.queue_add(&ids, arg("next").as_bool().unwrap_or(false)))
         }
         "player.queueRemove" => {
@@ -460,6 +481,7 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             Some(app.player.queue_move(from, to))
         }
         "player.state" => Some(Ok(app.player.state_json())),
+        "player.speed" => Some(app.player.set_speed(arg("rate").as_f64().unwrap_or(1.0))),
         "player.sleepTimer" => Some(app.player.sleep_timer(
             arg("minutes").as_f64(),
             arg("endOfSong").as_bool().unwrap_or(false),
@@ -479,8 +501,8 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
 
         // ---- lyrics / online ----
         "lyrics.get" => {
-            let id = arg("trackId").as_i64().unwrap_or(0);
-            match app.lib.track_by_id(id) {
+            let track_id = arg("trackId").as_i64().unwrap_or(0);
+            match app.lib.track_by_id(track_id) {
                 Some(t) => {
                     let path = t["path"].as_str().unwrap_or("").to_string();
                     let title = t["title"].as_str().unwrap_or("").to_string();
@@ -492,10 +514,26 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                         .to_string();
                     let album = t["album"].as_str().unwrap_or("").to_string();
                     let dur = t["duration"].as_f64().unwrap_or(0.0);
-                    Some(Ok(lyrics::get(&path, &title, &artist, &album, dur)))
+                    // Files and the online lookup are slow: answer from a worker
+                    // so the window never waits on them.
+                    let online = app.settings.settings.lock().unwrap().page_flag("behaviour", "onlineLyrics", true);
+                    let lib = Arc::clone(&app.lib);
+                    let events = Arc::clone(&app.events);
+                    std::thread::Builder::new()
+                        .name("lyrics".into())
+                        .spawn(move || {
+                            let v = lyrics::get(&lib, &path, &title, &artist, &album, dur, online);
+                            reply(&events, id, true, v);
+                        })
+                        .ok();
+                    None
                 }
                 None => Some(Err("track not found".into())),
             }
+        }
+        "lyrics.forget" => {
+            lyrics::forget(&app.lib, arg("path").as_str());
+            Some(Ok(json!({ "ok": true })))
         }
         "online.search" => {
             let q = arg("q").as_str().unwrap_or("").to_string();
@@ -539,32 +577,78 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             if key.is_empty() {
                 return Some(Err("settings.set needs a key".into()));
             }
-            let mut known = false;
-            let now = app.settings.update(|s| {
-                known = s.set_key(&key, value.clone());
-            });
+            // The change applies in memory and takes effect even when the
+            // file cannot be written; the page is told the save failed.
+            let saved = app.settings.try_update(|s| s.set_key(&key, value.clone()));
+            let now = app.settings.settings.lock().unwrap().clone();
             apply_setting_side_effects(app, &key, &now);
-            Some(Ok(json!({ "ok": known })))
+            match saved {
+                Ok((known, _)) => Some(Ok(json!({
+                    "ok": true,
+                    "key": key,
+                    "known": known,
+                    "value": now.read_key(&key),
+                }))),
+                Err(e) => {
+                    eprintln!("settings save failed: {e}");
+                    Some(Err("It works for now, but the settings file could not be saved.".into()))
+                }
+            }
         }
         "app.startup" => {
             let on = arg("on").as_bool().unwrap_or(false);
             Some(startup::set(on).map(|_| json!({ "ok": true, "on": startup::is_on() })))
         }
         "devices.list" => Some(Ok(app.player.list_devices())),
+        "devices.current" => Some(Ok(app.player.device_status())),
         "devices.set" => {
-            let id = arg("id").as_str().unwrap_or("").to_string();
+            let dev = arg("id").as_str().unwrap_or("").to_string();
             let name = arg("name").as_str().map(String::from);
-            Some(app.player.set_device(&id, name.as_deref()))
+            // Opening a device takes a moment: answer from a worker once the
+            // sound really plays there, so the window never waits.
+            let player = Arc::clone(&app.player);
+            let events = Arc::clone(&app.events);
+            let spawned = std::thread::Builder::new()
+                .name("device-switch".into())
+                .spawn(move || match player.set_device(&dev, name.as_deref()) {
+                    Ok(v) => reply(&events, id, true, v),
+                    Err(e) => reply(&events, id, false, Value::from(e)),
+                });
+            match spawned {
+                Ok(_) => None,
+                Err(e) => Some(Err(format!("The device switch could not start ({e})."))),
+            }
         }
         "window.minimize" => None, // handled by the caller, needs the window
         "window.maximize" => None,
         "window.close" => None,
         "window.startDrag" => None,
+        "app.notices" => Some(Ok(Value::Array(
+            NOTICES.lock().map(|mut v| v.drain(..).map(|(t, b)| json!({ "title": t, "body": b })).collect()).unwrap_or_default(),
+        ))),
         "app.info" => Some(Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "memoryMb": memory_mb(),
         }))),
         _ => Some(Err(format!("unknown command: {cmd}"))),
+    }
+}
+
+/// Things the page should tell the owner once it is up (a damaged file that
+/// was reset, say). Drained by `app.notices`.
+static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+pub fn notice(title: &str, body: &str) {
+    if let Ok(mut v) = NOTICES.lock() {
+        v.push((title.to_string(), body.to_string()));
+    }
+}
+
+/// A plain Windows message box for the one case the window can never open.
+fn fatal_box(text: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Seamless Music Player"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -583,13 +667,31 @@ fn resolve_play_source(app: &App, args: &Value) -> Vec<i64> {
     if let Some(a) = args["artist"].as_str() {
         return app.lib.artist_track_ids(a);
     }
+    if let Some(g) = args["genre"].as_str() {
+        return app.lib.genre_track_ids(g);
+    }
     Vec::new()
 }
 
 /// Settings changes the backend must act on right away.
 fn apply_setting_side_effects(app: &App, key: &str, s: &settings::Settings) {
     match key {
-        "replaygain" | "preamp_db" => app.player.engine.set_replaygain(&s.replaygain, s.preamp_db),
+        "replaygain" => app.player.engine.set_replaygain(&s.replaygain),
+        "preamp_db" => app.player.engine.set_preamp(s.preamp_db),
+        // The sound follows at once: the EQ runs where the device reads.
+        "eq.enabled" | "eq.gains" | "eq_enabled" | "eq_gains" => app.player.engine.set_eq(s.eq_enabled, &s.eq_gains),
+        "online.slskdAddress" | "slskd_url" => net::set_api_base(&s.slskd_url),
+        "yt_dlp_path" => net::set_yt_dlp_path(s.yt_dlp_path.as_deref()),
+        // Player keys go through the player so its state and the page agree.
+        "volume" => {
+            let _ = app.player.set_volume(s.volume);
+        }
+        "speed" => {
+            let _ = app.player.set_speed(s.speed);
+        }
+        "loop_mode" => {
+            let _ = app.player.set_loop(&s.loop_mode);
+        }
         "discord_enabled" => {
             let config = app.settings.settings.lock().unwrap().clone();
             let mut d = app.discord.lock().unwrap();
@@ -884,6 +986,8 @@ fn main() {
 
     library::ensure_app_dirs();
     let settings = Arc::new(SettingsFile::load(settings::settings_path()));
+    net::set_api_base(&settings.settings.lock().unwrap().slskd_url);
+    net::set_yt_dlp_path(settings.settings.lock().unwrap().yt_dlp_path.as_deref());
     if !settings.settings.lock().unwrap().page_flag("behaviour", "rememberPlayback", true) {
         settings.update(|s| {
             s.last_queue.clear();
@@ -894,10 +998,16 @@ fn main() {
         });
     }
     let events = Events::new();
-    let lib = match Library::open(&settings::db_path(), Arc::clone(&events)) {
-        Ok(l) => Arc::new(l),
+    let lib = match Library::open_or_recover(&settings::db_path(), Arc::clone(&events)) {
+        Ok((l, note)) => {
+            if let Some(n) = note {
+                notice("Library started fresh", &n);
+            }
+            Arc::new(l)
+        }
         Err(e) => {
-            eprintln!("could not open the library database: {e}");
+            // Nothing on disk can be opened at all: say so instead of vanishing.
+            fatal_box(&format!("The music library could not be opened.\n\n{e}"));
             return;
         }
     };
@@ -1174,7 +1284,7 @@ fn main() {
         }
         // Bars are only worked out while someone can see them.
         let seen = window.is_visible() && !window.is_minimized();
-        player.viz_visible.store(seen, std::sync::atomic::Ordering::Relaxed);
+        player.set_window_seen(seen);
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let menu = Menu::new();
@@ -1211,6 +1321,10 @@ fn main() {
                     if !opened {
                         window.set_visible(false);
                         winanim::after_hide(hwnd);
+                    } else {
+                        // Dropping the fade layer resets the window's blur,
+                        // which left the page flat after every open.
+                        popup::main_glass(hwnd, look.glass);
                     }
                     let _ = webview.evaluate_script("document.documentElement.classList.remove('win-moving')");
                 }
@@ -1534,6 +1648,12 @@ fn main() {
                         }
                         let _ = toasts[slot].view.evaluate_script("window.__smpToast&&window.__smpToast.shown()");
                     }
+                    // A toast's button (Undo) was pressed: the main page runs it.
+                    "toast.action" => {
+                        if let Some(a) = args["actionId"].as_str() {
+                            events.emit("toast.action", json!({ "actionId": a }));
+                        }
+                    }
                     // The toast started to close: its window fades out with it.
                     "toast.fade" if current => {
                         popup::fade(toasts[slot].win.hwnd(), 0, args["ms"].as_u64().unwrap_or(0) as u32)
@@ -1559,6 +1679,13 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Emit(script)) => {
                 let _ = webview.evaluate_script(&script);
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::Focused(true), .. }
+                if window_id == window.id() =>
+            {
+                // Windows can drop the blur on a focus change; put it back
+                // once things settle (one call, not one per event).
+                glass_at = Some(Instant::now() + Duration::from_millis(60));
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. }
                 if window_id == window.id() =>
@@ -1614,6 +1741,7 @@ fn main() {
                 let _ = size;
             }
             Event::LoopDestroyed => {
+                app.online.shutdown();
                 app.smtc.lock().unwrap().shutdown();
                 app.discord.lock().unwrap().shutdown();
             }

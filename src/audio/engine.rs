@@ -5,7 +5,7 @@
 //! audio path.
 
 use crate::audio::decode::Decoder;
-use crate::audio::dsp::{crossfade_gains, Dsp, to_stereo};
+use crate::audio::dsp::{crossfade_gains, to_stereo, Dsp, EqControl, EqSpec};
 use crate::audio::output::{self, Shared};
 use crate::audio::resample::Resampler;
 use crate::audio::viz::{Viz, BARS};
@@ -23,11 +23,31 @@ pub enum Cmd {
     Pause,
     Resume,
     Seek { seconds: f64 },
-    Eq { enabled: bool, gains: Vec<f64> },
-    ReplayGain { mode: String, preamp: f64 },
+    ReplayGain { mode: String },
     Viz { on: bool },
-    Reopen,
+    /// Playback speed, 0.5 to 2. Tape style: pitch moves with speed.
+    Speed { rate: f64 },
+    /// Open the saved output device again (or the default), keeping the
+    /// place in the song. The answer, when asked for, is the device in use.
+    Reopen { reply: Option<Sender<DeviceStatus>> },
     Exit,
+}
+
+/// The output device in use, as the page shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceStatus {
+    pub name: String,
+    pub rate: u32,
+    pub channels: u32,
+    /// False when no device could be opened at all.
+    pub ok: bool,
+    /// Plays to whatever Windows uses by default, and follows it.
+    pub follows_default: bool,
+    /// The saved device is not there, so the Windows default plays instead.
+    pub fell_back: bool,
+    /// The saved device's name, when one is saved.
+    pub wanted: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Engine to player: what happened on the audio thread.
@@ -37,36 +57,38 @@ pub enum EngineEv {
     Switched { duration: f64, elapsed: f64, crossfaded: bool },
     /// Track over, nothing preloaded. elapsed is the played seconds.
     Ended { elapsed: f64, natural: bool },
-    /// The output device appeared, changed or died.
-    Device { name: String, rate: u32, ok: bool },
+    /// The output device opened, changed, fell back or died.
+    Device(DeviceStatus),
 }
 
 /// Position ledger: maps frames the device has consumed to seconds inside
 /// the current track, surviving gapless switches and seeks.
 struct Ledger {
-    marks: VecDeque<(u64, f64)>,
+    /// (frames written, seconds in the track, playback speed from there on)
+    marks: VecDeque<(u64, f64, f64)>,
+    speed: f64,
 }
 
 impl Ledger {
     fn new() -> Ledger {
-        Ledger { marks: VecDeque::new() }
+        Ledger { marks: VecDeque::new(), speed: 1.0 }
     }
     fn mark(&mut self, written: u64, pos: f64) {
-        self.marks.push_back((written, pos));
+        self.marks.push_back((written, pos, self.speed));
         while self.marks.len() > 8 {
             self.marks.pop_front();
         }
     }
     fn position(&self, consumed: u64, rate: u32) -> f64 {
-        let mut best: Option<(u64, f64)> = None;
-        for &(w, p) in &self.marks {
+        let mut best: Option<(u64, f64, f64)> = None;
+        for &(w, p, sp) in &self.marks {
             if w <= consumed {
-                best = Some((w, p));
+                best = Some((w, p, sp));
             }
         }
         match best {
-            Some((w, p)) => p + (consumed - w) as f64 / rate as f64,
-            None => self.marks.front().map(|&(_, p)| p).unwrap_or(0.0),
+            Some((w, p, sp)) => p + (consumed - w) as f64 / rate as f64 * sp,
+            None => self.marks.front().map(|&(_, p, _)| p).unwrap_or(0.0),
         }
     }
 }
@@ -79,7 +101,9 @@ pub struct EngineShared {
     /// Volume, f32 bits: carried over to every new output.
     pub volume: AtomicU32,
     pub bars: Mutex<[f32; BARS]>,
-    pub device: Mutex<(String, u32, bool)>,
+    pub device: Mutex<DeviceStatus>,
+    /// The live EQ and preamp; every output stream reads it in its callback.
+    pub eq: Arc<EqControl>,
 }
 
 pub struct Engine {
@@ -111,50 +135,74 @@ struct Worker {
     out_buf: Vec<f32>,
     /// A command that arrived while the last track drained; run it next.
     pending: Option<Cmd>,
+    /// Playback speed. 1 plays as recorded.
+    speed: f64,
 }
 
 impl Worker {
-    /// Opens the device. The caller keeps the returned stream alive: once it
-    /// is dropped the device goes silent.
-    fn open_output(&mut self, preferred: Option<String>) -> Option<output::Output> {
-        match output::open(preferred.as_deref()) {
+    /// Opens the saved device, or the Windows default. The caller keeps the
+    /// returned stream alive: once it is dropped the device goes silent. A
+    /// song that was loaded carries on from the exact spot the ear was at,
+    /// playing or paused as before, at the new device's rate and channels.
+    fn open_output(&mut self) -> Option<output::Output> {
+        let (pref, pref_name) = {
+            let s = self.settings.settings.lock().unwrap();
+            (
+                s.device_id.clone().filter(|d| !d.trim().is_empty()),
+                s.device_name.clone().filter(|d| !d.trim().is_empty()),
+            )
+        };
+        // Where the ear is now, read from the old stream before it goes.
+        let heard = self.dec.as_ref().map(|_| {
+            let r = self.shared.rate.load(Ordering::Relaxed).max(1);
+            self.state.ledger.lock().unwrap().position(self.shared.played_frames(), r)
+        });
+        let wanted = pref_name.clone().or_else(|| pref.clone());
+        match output::open(pref.as_deref(), pref_name.as_deref(), Arc::clone(&self.state.eq)) {
             Ok(o) => {
                 let vol = self.state.volume.load(Ordering::Relaxed);
                 o.shared.volume.store(vol, Ordering::Relaxed);
                 o.shared.fade_target.store(0.0f32.to_bits(), Ordering::Relaxed);
                 self.out_rate = o.rate;
-                let ok = self.shared.alive.swap(true, Ordering::Relaxed);
-                let _ = ok;
-                // New shared state: swap our handle and reset the ledger so
-                // position keeps running from where it was.
-                let pos = {
-                    let mut l = self.state.ledger.lock().unwrap();
-                    let p = l.marks.back().map(|&(_, p)| p).unwrap_or(0.0);
-                    l.mark(0, p);
-                    p
-                };
-                let _ = pos;
                 self.shared = Arc::clone(&o.shared);
                 *self.state.cur.lock().unwrap() = Arc::clone(&o.shared);
-                o.shared.swap_ring(Arc::new(crate::audio::ring::Ring::new(
-                    o.rate as usize * o.channels as usize / 4,
-                    o.channels as usize,
-                )));
                 self.written = 0;
-                self.res = None;
+                self.xfading = false;
+                self.mix_buf.clear();
+                if let (Some(at), Some(d)) = (heard, self.dec.as_mut()) {
+                    // The old ring's unplayed audio is gone with the old
+                    // stream: pick the song up again at the heard spot.
+                    let _ = d.seek(at);
+                    self.state.ledger.lock().unwrap().mark(0, at);
+                }
                 if self.dec.is_some() {
-                    self.res = Some(Resampler::new(self.cur_rate(), o.rate, 2).unwrap_or_else(|_| {
-                        Resampler::new(44100, o.rate, 2).unwrap()
-                    }));
+                    self.res = Some(
+                        Resampler::new(eff_rate(self.cur_rate(), self.speed), o.rate, 2)
+                            .unwrap_or_else(|_| Resampler::new(44100, o.rate, 2).unwrap()),
+                    );
+                } else {
+                    self.res = None;
                 }
                 if let Some((_, ref nd, ref mut nres, _)) = self.next {
-                    *nres = Resampler::new(nd.info.sample_rate, o.rate, 2)
+                    *nres = Resampler::new(eff_rate(nd.info.sample_rate, self.speed), o.rate, 2)
                         .unwrap_or_else(|_| Resampler::new(44100, o.rate, 2).unwrap());
                 }
-                *self.state.device.lock().unwrap() =
-                    (o.device_name.clone(), o.rate, true);
-                let _ = self.ev.send(EngineEv::Device { name: o.device_name.clone(), rate: o.rate, ok: true });
-                // A track that was already loaded carries on at the new rate.
+                // The bars work at the device rate too.
+                if self.viz.is_some() {
+                    self.viz = Some(Viz::new(o.rate));
+                }
+                let status = DeviceStatus {
+                    name: o.device_name.clone(),
+                    rate: o.rate,
+                    channels: o.channels,
+                    ok: true,
+                    follows_default: pref.is_none(),
+                    fell_back: o.fell_back,
+                    wanted,
+                    error: None,
+                };
+                *self.state.device.lock().unwrap() = status.clone();
+                let _ = self.ev.send(EngineEv::Device(status));
                 if self.playing && self.dec.is_some() {
                     o.shared.set_playback(true, self.settings.settings.lock().unwrap().playback_fades);
                 }
@@ -163,10 +211,73 @@ impl Worker {
             Err(e) => {
                 eprintln!("output: {e}");
                 self.shared.alive.store(false, Ordering::Relaxed);
-                *self.state.device.lock().unwrap() = (String::new(), 0, false);
-                let _ = self.ev.send(EngineEv::Device { name: String::new(), rate: 0, ok: false });
+                let status = DeviceStatus {
+                    follows_default: pref.is_none(),
+                    wanted,
+                    error: Some(e),
+                    ..DeviceStatus::default()
+                };
+                *self.state.device.lock().unwrap() = status.clone();
+                let _ = self.ev.send(EngineEv::Device(status));
                 None
             }
+        }
+    }
+
+    /// True when the stream should move: Windows changed its default while
+    /// we follow it, or the saved device is plugged back in after a fall
+    /// back. Asks Windows once or twice; called every few seconds while
+    /// playing, never in a tight loop.
+    fn device_moved(&self) -> bool {
+        let st = self.state.device.lock().unwrap().clone();
+        if !st.ok || !(st.follows_default || st.fell_back) {
+            return false;
+        }
+        if st.fell_back {
+            let (id, name) = {
+                let s = self.settings.settings.lock().unwrap();
+                (s.device_id.clone().unwrap_or_default(), s.device_name.clone())
+            };
+            let names: Vec<String> = output::list_devices().into_iter().map(|(n, _)| n).collect();
+            if output::match_device(&names, &id, name.as_deref()).is_some() {
+                return true;
+            }
+        }
+        output::default_device_name().is_some_and(|n| n != st.name)
+    }
+
+    /// Seconds into the song the listener is hearing right now.
+    fn heard(&self) -> f64 {
+        let r = self.shared.rate.load(Ordering::Relaxed).max(1);
+        self.state.ledger.lock().unwrap().position(self.shared.played_frames(), r)
+    }
+
+    /// Throw away the buffered audio and carry on from the heard spot, so a
+    /// change made on the decode side is heard straight away.
+    fn restart_here(&mut self) {
+        if self.dec.is_some() {
+            let at = self.heard();
+            self.restart_at(at);
+        }
+    }
+
+    fn restart_at(&mut self, at: f64) {
+        let Some(d) = self.dec.as_mut() else { return };
+        let sr = d.info.sample_rate;
+        let _ = d.seek(at);
+        let ch = self.shared.channels.load(Ordering::Relaxed).max(1) as usize;
+        self.shared.swap_ring(Arc::new(crate::audio::ring::Ring::new(self.out_rate as usize * ch / 4, ch)));
+        self.written = 0;
+        self.state.ledger.lock().unwrap().mark(0, at);
+        self.xfading = false;
+        self.mix_buf.clear();
+        self.res = Some(
+            Resampler::new(eff_rate(sr, self.speed), self.out_rate, 2)
+                .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap()),
+        );
+        if let Some((_, nd, nres, _)) = self.next.as_mut() {
+            *nres = Resampler::new(eff_rate(nd.info.sample_rate, self.speed), self.out_rate, 2)
+                .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap());
         }
     }
 
@@ -184,11 +295,10 @@ impl Worker {
                 }
                 let (rg_t, rg_a) = (d.info.rg_track, d.info.rg_album);
                 self.dsp.set_rg_gains(rg_t, rg_a);
-                self.dsp.set_rate(d.info.sample_rate);
                 self.mix_buf.clear();
                 let dur = d.info.duration;
                 self.res = Some(
-                    Resampler::new(d.info.sample_rate, self.out_rate, 2)
+                    Resampler::new(eff_rate(d.info.sample_rate, self.speed), self.out_rate, 2)
                         .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap()),
                 );
                 self.dec = Some(d);
@@ -216,14 +326,11 @@ impl Worker {
         match path {
             Some(p) => match Decoder::open(&p) {
                 Ok(d) => {
-                    let res = Resampler::new(d.info.sample_rate, self.out_rate, 2)
+                    let res = Resampler::new(eff_rate(d.info.sample_rate, self.speed), self.out_rate, 2)
                         .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap());
-                    let mut nd = Dsp::new(d.info.sample_rate);
-                    let s = self.settings.settings.lock().unwrap();
-                    nd.set_eq(s.eq_enabled, &s.eq_gains);
-                    nd.set_replaygain(&s.replaygain, s.preamp_db);
+                    let mut nd = Dsp::new();
+                    nd.set_replaygain(&self.settings.settings.lock().unwrap().replaygain);
                     nd.set_rg_gains(d.info.rg_track, d.info.rg_album);
-                    drop(s);
                     self.next = Some((p, d, res, nd));
                 }
                 Err(e) => {
@@ -238,6 +345,7 @@ impl Worker {
     /// One feed step: decode, dsp, resample, ring. Returns true when it fed
     /// anything. Handles the gapless swap and the crossfade mix.
     fn feed(&mut self) -> bool {
+        let speed = self.speed;
         let dec = match self.dec.as_mut() {
             Some(d) => d,
             None => return false,
@@ -259,10 +367,9 @@ impl Worker {
         let mut eof = false;
         let stereo = if dec.next_chunk(&mut self.chunk) {
             let sr = dec.info.sample_rate;
-            if self.res.as_ref().map(|r| r.from_rate()) != Some(sr) {
-                self.dsp.set_rate(sr);
+            if self.res.as_ref().map(|r| r.from_rate()) != Some(eff_rate(sr, speed)) {
                 self.res = Some(
-                    Resampler::new(sr, self.out_rate, 2)
+                    Resampler::new(eff_rate(sr, speed), self.out_rate, 2)
                         .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap()),
                 );
             }
@@ -275,7 +382,7 @@ impl Worker {
         };
 
         // Crossfade: near the end, mix the next track in over the fade.
-        let (fade, _gapless) = {
+        let (fade, gapless) = {
             let s = self.settings.settings.lock().unwrap();
             (s.crossfade_seconds, s.gapless)
         };
@@ -288,14 +395,18 @@ impl Worker {
             self.write(&out);
             return true;
         }
+        // Gapless off: songs end on their own and the player starts the
+        // next one, with the short pause that brings.
+        if eof && !self.xfading && !gapless && fade <= 0.0 {
+            self.next = None;
+            self.next_path = None;
+        }
         if eof && !self.xfading {
-            if let Some((_, nd, nres, _)) = self.next.take() {
+            if let Some((_, nd, nres, ndsp)) = self.next.take() {
                 // Gapless step: the decoder becomes the next track; the ring
                 // keeps flowing so there is no gap.
                 let dur = nd.info.duration;
-                let (rg_t, rg_a) = (nd.info.rg_track, nd.info.rg_album);
-                self.dsp.set_rg_gains(rg_t, rg_a);
-                self.dsp.set_rate(nd.info.sample_rate);
+                self.dsp = ndsp;
                 self.res = Some(nres);
                 self.dec = Some(nd);
                 let elapsed = pos;
@@ -384,7 +495,7 @@ impl Worker {
                 let queued = self.mix_buf.len() / 2;
                 self.mix_buf.clear();
                 let at = (nd.frames_out as f64 / nd.info.sample_rate.max(1) as f64
-                    - (out.len() / 2) as f64 / self.out_rate.max(1) as f64)
+                    - (out.len() / 2) as f64 / self.out_rate.max(1) as f64 * self.speed)
                     .max(0.0);
                 let _ = queued;
                 self.dsp = ndsp;
@@ -459,13 +570,20 @@ fn note_underruns(shared: &Shared, seen: &mut u64, last: &mut Option<Instant>) {
     *last = Some(Instant::now());
 }
 
+/// Seconds between retries on a dead device: quick while a song plays,
+/// slower while nothing does, so an empty PC costs next to nothing.
+const RETRY_PLAYING: Duration = Duration::from_secs(2);
+const RETRY_IDLE: Duration = Duration::from_secs(5);
+/// How often a playing stream checks whether Windows moved its default.
+const DEFAULT_CHECK: Duration = Duration::from_secs(3);
+
 fn run(mut w: Worker) {
-    let mut dead_since: Option<Instant> = None;
+    let mut last_retry: Option<Instant> = None;
+    let mut last_check = Instant::now();
     let mut seen_underruns = w.shared.underruns.load(Ordering::Relaxed);
     let mut last_note: Option<Instant> = None;
     // The stream lives on this thread for as long as the worker runs.
-    let pref = w.settings.settings.lock().unwrap().device_id.clone();
-    let mut out = w.open_output(pref);
+    let mut out = w.open_output();
     loop {
         if let Some(cmd) = w.pending.take() {
             if !handle(&mut w, cmd, &mut out) {
@@ -473,9 +591,23 @@ fn run(mut w: Worker) {
             }
             continue;
         }
+        // Device gone (unplugged, or none at start): try again now and then,
+        // playing or not, and fall back to the default when the saved one
+        // stays away.
+        if !w.shared.alive.load(Ordering::Relaxed) {
+            let gap = if w.playing { RETRY_PLAYING } else { RETRY_IDLE };
+            if last_retry.map(|t| t.elapsed() >= gap).unwrap_or(true) {
+                last_retry = Some(Instant::now());
+                out = None;
+                out = w.open_output();
+            }
+        } else {
+            last_retry = None;
+        }
         // Block when there is nothing to play; otherwise poll lightly.
-        if !w.playing || w.dec.is_none() {
-            match w.rx.recv_timeout(Duration::from_millis(500)) {
+        if !w.playing || w.dec.is_none() || !w.shared.alive.load(Ordering::Relaxed) {
+            let wait = if w.shared.alive.load(Ordering::Relaxed) { 500 } else { 250 };
+            match w.rx.recv_timeout(Duration::from_millis(wait)) {
                 Ok(cmd) => {
                     if !handle(&mut w, cmd, &mut out) {
                         return;
@@ -497,18 +629,15 @@ fn run(mut w: Worker) {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
-        // Device came back or died: reopen, at most every 2 s.
-        if !w.shared.alive.load(Ordering::Relaxed) {
-            if dead_since.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
-                dead_since = Some(Instant::now());
-                let pref = w.settings.settings.lock().unwrap().device_id.clone();
+        // Following the Windows default: move with it when it changes.
+        if last_check.elapsed() >= DEFAULT_CHECK {
+            last_check = Instant::now();
+            if w.device_moved() {
                 out = None;
-                out = w.open_output(pref);
+                out = w.open_output();
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
         }
-        dead_since = None;
         note_underruns(&w.shared, &mut seen_underruns, &mut last_note);
 
         let fed = w.feed();
@@ -516,7 +645,6 @@ fn run(mut w: Worker) {
             continue;
         }
         // Sleep enough to keep the ring comfortably full without spinning.
-        let ch = w.shared.channels.load(Ordering::Relaxed).max(1) as usize;
         let used = w.shared.ring.read().unwrap().used_frames();
         let cap = w.shared.ring.read().unwrap().capacity_frames();
         let target = cap * 3 / 4;
@@ -527,7 +655,6 @@ fn run(mut w: Worker) {
         } else {
             20
         };
-        let _ = ch;
         std::thread::sleep(Duration::from_millis(ms));
     }
 }
@@ -542,6 +669,20 @@ fn pro_audio_thread() {
         let mut idx = 0u32;
         let _ = AvSetMmThreadCharacteristicsW(w!("Audio"), &mut idx);
     }
+}
+
+fn clamp_speed(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.5, 2.0) } else { 1.0 }
+}
+
+/// The rate the resampler reads a file at. Reading it faster than it was
+/// recorded plays it faster. Kept on a 25 Hz grid so the converter's block
+/// sizes stay small.
+fn eff_rate(sr: u32, speed: f64) -> u32 {
+    if (speed - 1.0).abs() < 1e-6 {
+        return sr;
+    }
+    (((sr as f64 * speed) / 25.0).round() * 25.0).max(8000.0) as u32
 }
 
 /// Handle one command. Returns false when the worker should exit.
@@ -579,17 +720,14 @@ fn handle(w: &mut Worker, cmd: Cmd, out: &mut Option<output::Output>) -> bool {
                 }
             }
         }
-        Cmd::Eq { enabled, gains } => {
-            w.dsp.set_eq(enabled, &gains);
+        Cmd::ReplayGain { mode } => {
+            w.dsp.set_replaygain(&mode);
             if let Some((_, _, _, nd)) = w.next.as_mut() {
-                nd.set_eq(enabled, &gains);
+                nd.set_replaygain(&mode);
             }
-        }
-        Cmd::ReplayGain { mode, preamp } => {
-            w.dsp.set_replaygain(&mode, preamp);
-            if let Some((_, _, _, nd)) = w.next.as_mut() {
-                nd.set_replaygain(&mode, preamp);
-            }
+            // Re-read the song from the heard spot so the new level is
+            // heard now, not after the buffered half second.
+            w.restart_here();
         }
         Cmd::Viz { on } => {
             w.viz_on = on;
@@ -600,11 +738,26 @@ fn handle(w: &mut Worker, cmd: Cmd, out: &mut Option<output::Output>) -> bool {
                 *w.state.bars.lock().unwrap() = [0.0; BARS];
             }
         }
-        Cmd::Reopen => {
-            let pref = w.settings.settings.lock().unwrap().device_id.clone();
-            // Let go of the old device before taking the new one.
+        Cmd::Speed { rate } => {
+            let rate = clamp_speed(rate);
+            if (rate - w.speed).abs() > 1e-6 {
+                // Where the ear is now, measured at the old speed, then the
+                // stream restarts there so the new speed is heard at once
+                // and the clock stays exact.
+                let at = w.heard();
+                w.speed = rate;
+                w.state.ledger.lock().unwrap().speed = rate;
+                w.restart_at(at);
+            }
+        }
+        Cmd::Reopen { reply } => {
+            // Let go of the old device before taking the new one; WASAPI
+            // will not always share an endpoint between two streams.
             *out = None;
-            *out = w.open_output(pref);
+            *out = w.open_output();
+            if let Some(r) = reply {
+                let _ = r.send(w.state.device.lock().unwrap().clone());
+            }
         }
     }
     true
@@ -628,7 +781,11 @@ impl Engine {
             cur: Mutex::new(Arc::clone(&shared)),
             volume: AtomicU32::new(1.0f32.to_bits()),
             bars: Mutex::new([0.0; BARS]),
-            device: Mutex::new((String::new(), 0, false)),
+            device: Mutex::new(DeviceStatus::default()),
+            eq: Arc::new({
+                let s = settings.settings.lock().unwrap();
+                EqControl::new(EqSpec::new(s.eq_enabled, &s.eq_gains, s.preamp_db))
+            }),
         });
         let mut w = Worker {
             rx,
@@ -638,7 +795,7 @@ impl Engine {
             settings: Arc::clone(&settings),
             dec: None,
             res: None,
-            dsp: Dsp::new(rate),
+            dsp: Dsp::new(),
             next: None,
             out_rate: rate,
             playing: false,
@@ -651,11 +808,13 @@ impl Engine {
             mix_buf: Vec::new(),
             out_buf: Vec::new(),
             pending: None,
+            speed: 1.0,
         };
         {
             let s = settings.settings.lock().unwrap();
-            w.dsp.set_eq(s.eq_enabled, &s.eq_gains);
-            w.dsp.set_replaygain(&s.replaygain, s.preamp_db);
+            w.dsp.set_replaygain(&s.replaygain);
+            w.speed = clamp_speed(s.speed);
+            state.ledger.lock().unwrap().speed = w.speed;
         }
         std::thread::Builder::new()
             .name("smp-audio".into())
@@ -682,17 +841,33 @@ impl Engine {
     pub fn seek(&self, seconds: f64) {
         let _ = self.tx.send(Cmd::Seek { seconds });
     }
+    /// EQ on or off and the band gains: heard on the device's next buffer.
     pub fn set_eq(&self, enabled: bool, gains: &[f64]) {
-        let _ = self.tx.send(Cmd::Eq { enabled, gains: gains.to_vec() });
+        let preamp = self.state.eq.get().preamp_db;
+        self.state.eq.set(EqSpec::new(enabled, gains, preamp));
     }
-    pub fn set_replaygain(&self, mode: &str, preamp: f64) {
-        let _ = self.tx.send(Cmd::ReplayGain { mode: mode.into(), preamp });
+    /// The loudness boost: heard on the device's next buffer.
+    pub fn set_preamp(&self, db: f64) {
+        self.state.eq.set_preamp(db);
+    }
+    /// The ReplayGain mode: the song is re-read from the heard spot, so the
+    /// new level is heard within a buffer.
+    pub fn set_replaygain(&self, mode: &str) {
+        let _ = self.tx.send(Cmd::ReplayGain { mode: mode.into() });
     }
     pub fn set_viz(&self, on: bool) {
         let _ = self.tx.send(Cmd::Viz { on });
     }
-    pub fn reopen(&self) {
-        let _ = self.tx.send(Cmd::Reopen);
+    pub fn set_speed(&self, rate: f64) {
+        let _ = self.tx.send(Cmd::Speed { rate });
+    }
+    /// Reopen the saved device (or the default) and wait for the result:
+    /// the device actually in use. None if the audio thread did not answer
+    /// in time.
+    pub fn reopen_wait(&self, timeout: Duration) -> Option<DeviceStatus> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Cmd::Reopen { reply: Some(tx) }).ok()?;
+        rx.recv_timeout(timeout).ok()
     }
     pub fn exit(&self) {
         let _ = self.tx.send(Cmd::Exit);
@@ -716,7 +891,7 @@ impl Engine {
         self.state.ledger.lock().unwrap().position(consumed, rate)
     }
 
-    pub fn device(&self) -> (String, u32, bool) {
+    pub fn device(&self) -> DeviceStatus {
         self.state.device.lock().unwrap().clone()
     }
 

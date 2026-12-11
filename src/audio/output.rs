@@ -4,10 +4,11 @@
 //! the callback: the ring, the scratch view and the gain state are all
 //! fixed when the stream opens.
 
+use crate::audio::dsp::{EqControl, EqSpec, LiveEq};
 use crate::audio::ring::Ring;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 /// Gain state shared between the player (writers) and the device callback.
 pub struct Shared {
@@ -79,9 +80,14 @@ pub struct Output {
     pub device_name: String,
     pub rate: u32,
     pub channels: u32,
+    /// The chosen device was missing or would not open, so this is the
+    /// Windows default instead.
+    pub fell_back: bool,
 }
 
-/// Output devices cpal can see, best first: (id = name, is_default).
+/// Output devices Windows has now, in its own order: (friendly name,
+/// is the Windows default). The name doubles as the id: cpal has no other
+/// stable handle for a device.
 pub fn list_devices() -> Vec<(String, bool)> {
     let host = cpal::default_host();
     let default = host.default_output_device().and_then(|d| d.name().ok());
@@ -97,10 +103,62 @@ pub fn list_devices() -> Vec<(String, bool)> {
     out
 }
 
-pub fn open(preferred: Option<&str>) -> Result<Output, String> {
+/// The name of the device Windows plays to by default right now. One quick
+/// question to Windows, cheap enough to ask every few seconds.
+pub fn default_device_name() -> Option<String> {
+    cpal::default_host().default_output_device().and_then(|d| d.name().ok())
+}
+
+/// A device name with the parts Windows changes on its own taken off:
+/// case, outer spaces, and the "2- " it puts in front when two devices
+/// share a name or a device is plugged into another port.
+fn plain_name(name: &str) -> String {
+    let t = name.trim();
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    let rest = if digits > 0 && t[digits..].starts_with("- ") { &t[digits + 2..] } else { t };
+    rest.trim().to_lowercase()
+}
+
+/// Find the saved device among the names Windows lists now: the exact id
+/// first, then the saved display name, then either with case, spaces and a
+/// "2- " prefix ignored. None when it is not plugged in.
+pub fn match_device(names: &[String], want_id: &str, want_name: Option<&str>) -> Option<usize> {
+    let want_id = want_id.trim();
+    let want_name = want_name.map(str::trim).filter(|n| !n.is_empty());
+    if want_id.is_empty() && want_name.is_none() {
+        return None;
+    }
+    if let Some(i) = names.iter().position(|n| n == want_id) {
+        return Some(i);
+    }
+    if let Some(w) = want_name {
+        if let Some(i) = names.iter().position(|n| n == w) {
+            return Some(i);
+        }
+    }
+    for w in [Some(want_id), want_name].into_iter().flatten() {
+        let w = plain_name(w);
+        if w.is_empty() {
+            continue;
+        }
+        if let Some(i) = names.iter().position(|n| plain_name(n) == w) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Open a stream on the saved device (by id, then by name), or on the
+/// Windows default when nothing is saved or the saved one is missing. The
+/// EQ control is shared so the new stream plays with the current EQ.
+pub fn open(
+    preferred: Option<&str>,
+    preferred_name: Option<&str>,
+    eq: Arc<EqControl>,
+) -> Result<Output, String> {
     let host = cpal::default_host();
     let mut last_err = String::from("no output device");
-    let mut try_device = |device: cpal::Device, name: String| -> Result<Output, String> {
+    let try_device = |device: cpal::Device, name: String| -> Result<Output, String> {
         let cfg = device
             .default_output_config()
             .map_err(|e| format!("{name}: {e}"))?;
@@ -115,12 +173,14 @@ pub fn open(preferred: Option<&str>) -> Result<Output, String> {
         let ring_frames = (rate as usize * channels as usize / 4).next_power_of_two();
         let shared = Shared::new(rate, channels as u32, ring_frames);
         let cb_shared = Arc::clone(&shared);
-        let mut scratch: Vec<f32> = Vec::new();
+        let cb_eq = Arc::clone(&eq);
+        let mut live = LiveEq::new(rate, channels as usize);
+        live.sync(&cb_eq);
         let stream = device
             .build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    fill(&cb_shared, data, &mut scratch);
+                    fill(&cb_shared, data, &mut live, &cb_eq);
                 },
                 {
                     let s = Arc::clone(&shared);
@@ -130,35 +190,45 @@ pub fn open(preferred: Option<&str>) -> Result<Output, String> {
             )
             .map_err(|e| format!("{name}: {e}"))?;
         stream.play().map_err(|e| format!("{name}: play {e}"))?;
-        Ok(Output { stream, shared, device_name: name, rate, channels: channels as u32 })
+        Ok(Output { stream, shared, device_name: name, rate, channels: channels as u32, fell_back: false })
     };
 
-    if let Some(want) = preferred {
-        if let Ok(devs) = host.output_devices() {
-            for d in devs {
-                if let Ok(name) = d.name() {
-                    if name == want {
-                        match try_device(d, name) {
-                            Ok(o) => return Ok(o),
-                            Err(e) => last_err = e,
-                        }
-                        break;
-                    }
+    let wanted = preferred.map(str::trim).filter(|p| !p.is_empty());
+    let mut fell_back = false;
+    if let Some(want) = wanted {
+        let mut devs: Vec<(cpal::Device, String)> = host
+            .output_devices()
+            .map(|it| it.filter_map(|d| d.name().ok().map(|n| (d, n))).collect())
+            .unwrap_or_default();
+        let names: Vec<String> = devs.iter().map(|(_, n)| n.clone()).collect();
+        match match_device(&names, want, preferred_name) {
+            Some(i) => {
+                let (d, name) = devs.swap_remove(i);
+                match try_device(d, name) {
+                    Ok(o) => return Ok(o),
+                    Err(e) => last_err = e,
                 }
             }
+            None => last_err = format!("{want} is not connected"),
         }
+        fell_back = true;
     }
-    // Preferred device missing or failed: the default one.
+    // Nothing saved, or the saved device is missing or failed: the default.
     if let Some(d) = host.default_output_device() {
         let name = d.name().unwrap_or_else(|_| "default".into());
-        return try_device(d, name).map_err(|e| { let _ = &mut last_err; e });
+        return try_device(d, name)
+            .map(|mut o| {
+                o.fell_back = fell_back;
+                o
+            })
+            .map_err(|e| if fell_back { format!("{last_err}; {e}") } else { e });
     }
     Err(last_err)
 }
 
 /// The device callback: read the ring, zero what is missing, apply the
 /// ramped fade and volume. One ring read lock per callback, nothing else.
-fn fill(shared: &Shared, data: &mut [f32], _scratch: &mut Vec<f32>) {
+fn fill(shared: &Shared, data: &mut [f32], live: &mut LiveEq, eq: &EqControl) {
     if !shared.alive.load(Ordering::Relaxed) {
         data.fill(0.0);
         return;
@@ -178,6 +248,9 @@ fn fill(shared: &Shared, data: &mut [f32], _scratch: &mut Vec<f32>) {
         shared.ring.read().unwrap().read(&mut data[..frames * ch])
     };
     data[n * ch..].fill(0.0);
+    // The EQ and preamp: a new setting lands on this very buffer.
+    live.sync(eq);
+    live.process(&mut data[..n * ch]);
     if target == 1.0 && cur == 1.0 && n < frames {
         shared.underruns.fetch_add(1, Ordering::Relaxed);
     }
@@ -215,32 +288,30 @@ pub fn is_dead(shared: &Shared) -> bool {
     !shared.alive.load(Ordering::Relaxed)
 }
 
-/// Keep the alive flag in a box the engine can hold across rebuilds.
-pub type SharedRef = Arc<Shared>;
-
-// The engine keeps one shared state per Output; when the device changes the
-// new Output brings its own. This mutex guards the rebuild.
-pub type RebuildGuard = Mutex<()>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flat() -> (LiveEq, EqControl) {
+        let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));
+        (LiveEq::new(48_000, 1), ctl)
+    }
 
     #[test]
     fn pause_without_fade_preserves_the_buffer() {
         let shared = Shared::new(48_000, 1, 16);
         shared.ring.read().unwrap().write(&[0.5, 0.75]);
         let mut sample = [0.0];
-        let mut scratch = Vec::new();
+        let (mut live, ctl) = flat();
         shared.set_playback(true, false);
-        fill(&shared, &mut sample, &mut scratch);
+        fill(&shared, &mut sample, &mut live, &ctl);
         assert_eq!(sample, [0.5]);
         shared.set_playback(false, false);
-        fill(&shared, &mut sample, &mut scratch);
+        fill(&shared, &mut sample, &mut live, &ctl);
         assert_eq!(sample, [0.0]);
         assert_eq!(shared.consumed.load(Ordering::Relaxed), 1);
         shared.set_playback(true, false);
-        fill(&shared, &mut sample, &mut scratch);
+        fill(&shared, &mut sample, &mut live, &ctl);
         assert_eq!(sample, [0.75]);
     }
 
@@ -254,7 +325,68 @@ mod tests {
         shared.volume.store(0.5f32.to_bits(), Ordering::Relaxed);
 
         let mut data = [0.0f32; 2];
-        fill(&shared, &mut data, &mut Vec::new());
+        let (mut live, ctl) = flat();
+        fill(&shared, &mut data, &mut live, &ctl);
         assert_eq!(data, [0.025, 0.1]);
+    }
+
+    #[test]
+    fn an_eq_change_reaches_audio_already_buffered() {
+        // Audio sitting in the ring is shaped by the EQ that is current when
+        // it is played, not when it was decoded.
+        let shared = Shared::new(48_000, 1, 16);
+        shared.ring.read().unwrap().write(&[0.5, 0.5]);
+        shared.set_playback(true, false);
+        let (mut live, ctl) = flat();
+        let mut s = [0.0f32];
+        fill(&shared, &mut s, &mut live, &ctl);
+        assert_eq!(s, [0.5]);
+        ctl.set(EqSpec::new(true, &[0.0; 10], -6.0));
+        fill(&shared, &mut s, &mut live, &ctl);
+        assert!((s[0] - 0.5 * 0.501_187).abs() < 1e-4, "got {}", s[0]);
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn device_matches_by_exact_id_first() {
+        let n = names(&["Speakers (Realtek(R) Audio)", "Headphones (Arctis 7)"]);
+        assert_eq!(match_device(&n, "Headphones (Arctis 7)", None), Some(1));
+        assert_eq!(match_device(&n, "Speakers (Realtek(R) Audio)", Some("whatever")), Some(0));
+    }
+
+    #[test]
+    fn device_matches_by_saved_name_when_the_id_changed() {
+        let n = names(&["Speakers (Realtek(R) Audio)", "Headphones (Arctis 7)"]);
+        assert_eq!(match_device(&n, "old-id-123", Some("Headphones (Arctis 7)")), Some(1));
+    }
+
+    #[test]
+    fn device_matches_through_the_windows_number_prefix() {
+        // Windows renames a device "2- Name" after a port change.
+        let n = names(&["Speakers (Realtek(R) Audio)", "2- Headphones (Arctis 7)"]);
+        assert_eq!(match_device(&n, "Headphones (Arctis 7)", None), Some(1));
+        let n = names(&["Headphones (arctis 7) "]);
+        assert_eq!(match_device(&n, "3- HEADPHONES (Arctis 7)", None), Some(0));
+    }
+
+    #[test]
+    fn device_missing_or_blank_finds_nothing() {
+        let n = names(&["Speakers (Realtek(R) Audio)"]);
+        assert_eq!(match_device(&n, "Headphones (Arctis 7)", Some("Headphones (Arctis 7)")), None);
+        assert_eq!(match_device(&n, "", None), None);
+        assert_eq!(match_device(&n, "  ", Some("")), None);
+        assert_eq!(match_device(&[], "Speakers", None), None);
+    }
+
+    #[test]
+    fn plain_name_only_strips_a_real_prefix() {
+        assert_eq!(plain_name("2- Speakers"), "speakers");
+        assert_eq!(plain_name("12- Speakers"), "speakers");
+        // A name that merely starts with a number keeps it.
+        assert_eq!(plain_name("5.1 Speakers"), "5.1 speakers");
+        assert_eq!(plain_name("2-Speakers"), "2-speakers");
     }
 }

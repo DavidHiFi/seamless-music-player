@@ -32,7 +32,7 @@
 :is(${S.selector}) { caret-color: ${S.top}; }
 :is(${S.selector}).${ON} { caret-color: transparent !important; }
 @keyframes rc-fade { 0%, 18% { opacity: 1 } 50%, 68% { opacity: 0 } 100% { opacity: 1 } }
-#rc-caret { position: fixed; z-index: 2147483000; pointer-events: none; display: none;
+#rc-caret { position: fixed; z-index: 2147483000; pointer-events: none; display: none; inset: auto; margin: 0; padding: 0; border: 0; overflow: visible;
 	width: ${clamp(S.width, 1, 4)}px; border-radius: ${clamp(S.width, 1, 4) / 2}px;
 	background: ${S.gradient ? `linear-gradient(180deg, ${S.top}, ${S.bottom})` : S.top};
 	${S.blink ? `animation: rc-fade ${S.blinkMs}ms ease-in-out infinite;` : ''} }`;
@@ -40,12 +40,26 @@
 	(document.head || document.documentElement).appendChild(style);
 	const caret = document.createElement('div');
 	caret.id = 'rc-caret';
+	caret.setAttribute('popover', 'manual');
 	(document.body || document.documentElement).appendChild(caret);
 
 	let lastEl = null, lastKey = '', shown = false, queued = false;
+	// A box inside a modal <dialog> or an open popover sits in the browser's top layer, above every z-index.
+	// The caret then joins the top layer too (as a manual popover), raised each time the focus moves in.
+	let layerEl = null;
+	const layerOf = (el) => { try { return el.closest('dialog:modal, [popover]:popover-open'); } catch (e) { return null; } };
+	const layerOff = () => { layerEl = null; try { if (caret.matches(':popover-open')) caret.hidePopover(); } catch (e) {} };
+	const layerOn = (el) => {
+		const l = layerOf(el);
+		if (!l) { if (layerEl) layerOff(); return; }
+		let open = false; try { open = caret.matches(':popover-open'); } catch (e) {}
+		if (l === layerEl && open) return;
+		layerEl = l;
+		try { if (open) caret.hidePopover(); caret.showPopover(); } catch (e) {}
+	};
 	const hide = () => {
 		if (!shown && !lastEl) return;
-		shown = false; caret.style.display = 'none';
+		shown = false; caret.style.display = 'none'; layerOff();
 		if (lastEl) lastEl.classList.remove(ON);
 		lastEl = null; lastKey = '';
 	};
@@ -60,6 +74,7 @@
 			lastKey = key;
 		}
 		if (!shown) { shown = true; caret.style.display = 'block'; }
+		layerOn(el);
 		if (lastEl && lastEl !== el) lastEl.classList.remove(ON);
 		if (!el.classList.contains(ON)) el.classList.add(ON);
 		lastEl = el;

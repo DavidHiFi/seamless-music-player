@@ -48,10 +48,16 @@ fn dwm_set<T>(h: HWND, attr: DWMWINDOWATTRIBUTE, v: &T) {
 }
 
 fn accent(h: HWND, state: u32, flags: u32, tint: u32) {
+    // Looked up once: the glass is set on every pop-up show and resize.
+    static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let Some(addr) = *SET.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("user32.dll")).ok()?;
+        GetProcAddress(lib, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr())).map(|f| f as usize)
+    }) else {
+        return;
+    };
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("user32.dll")) else { return };
-        let Some(f) = GetProcAddress(lib, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr())) else { return };
-        let set: extern "system" fn(HWND, *mut WinCompAttrData) -> i32 = std::mem::transmute(f);
+        let set: extern "system" fn(HWND, *mut WinCompAttrData) -> i32 = std::mem::transmute(addr);
         let mut policy = AccentPolicy { state, flags, gradient: tint, anim: 0 };
         let mut data = WinCompAttrData {
             attr: 19, // WCA_ACCENT_POLICY

@@ -28,8 +28,13 @@ pub struct Decoder {
     track_id: u32,
     pub info: TrackInfo,
     sample_buf: Option<SampleBuffer<f32>>,
-    /// Frames handed out so far since the last seek, for position sanity.
+    /// Where playback is in the track, in frames: counts up from the seek
+    /// point, so the crossfade knows how much of the song is left.
     pub frames_out: u64,
+    /// Frames still to throw away after a seek so the sound starts on the
+    /// exact spot asked for, not the start of the packet holding it.
+    skip: u64,
+    time_base: Option<symphonia::core::units::TimeBase>,
 }
 
 fn parse_gain(raw: &str) -> Option<f64> {
@@ -111,15 +116,30 @@ impl Decoder {
             },
             sample_buf: None,
             frames_out: 0,
+            skip: 0,
+            time_base: track.codec_params.time_base,
         })
     }
 
-    /// Seek to a time in seconds. Coarse mode lands on a packet boundary,
-    /// good enough for playback (Dopamine does the same).
+    /// Seek to a time in seconds, to the sample: the reader lands on the
+    /// packet holding that time and the frames before it are dropped as
+    /// they decode, so a seek, a speed change or a device switch carries on
+    /// from exactly where the ear was.
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
-        let to = SeekTo::Time { time: Time::from(seconds.max(0.0)), track_id: Some(self.track_id) };
-        self.format.seek(SeekMode::Coarse, to).map_err(|e| format!("seek: {e}"))?;
-        self.frames_out = 0;
+        let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        let to = SeekTo::Time { time: Time::from(seconds), track_id: Some(self.track_id) };
+        let seeked = self.format.seek(SeekMode::Accurate, to).map_err(|e| format!("seek: {e}"))?;
+        // The decoder holds state from before the jump; start it clean.
+        self.decoder.reset();
+        let gap = seeked.required_ts.saturating_sub(seeked.actual_ts);
+        self.skip = match self.time_base {
+            Some(tb) if gap > 0 => {
+                let t = tb.calc_time(gap);
+                ((t.seconds as f64 + t.frac) * self.info.sample_rate as f64).round() as u64
+            }
+            _ => 0,
+        };
+        self.frames_out = (seconds * self.info.sample_rate as f64) as u64;
         Ok(())
     }
 
@@ -170,8 +190,16 @@ impl Decoder {
             let buf = self.sample_buf.as_mut().unwrap();
             buf.copy_interleaved_ref(decoded);
             let samples = buf.samples();
-            out.extend_from_slice(samples);
-            self.frames_out += (samples.len() / ch) as u64;
+            let frames = (samples.len() / ch) as u64;
+            if self.skip >= frames {
+                // Still before the seek point: drop the whole packet.
+                self.skip -= frames;
+                continue;
+            }
+            let from = (self.skip as usize) * ch;
+            self.skip = 0;
+            out.extend_from_slice(&samples[from..]);
+            self.frames_out += frames - (from / ch) as u64;
             return true;
         }
     }

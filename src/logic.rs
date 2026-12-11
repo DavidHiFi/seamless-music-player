@@ -278,15 +278,36 @@ fn split_artist(artist: &str, separators: &[String], exceptions: &[String]) -> V
     pieces
 }
 
+/// How many bytes at the start of `tail` match `needle_low`, ignoring case,
+/// walking whole characters. Lowercasing can change a character's byte
+/// length ("İ" is 2 bytes, its lowercase 3), so offsets into a lowercased
+/// copy never line up with the original; this compares in step instead.
+fn match_ci(tail: &str, needle_low: &str) -> Option<usize> {
+    if needle_low.is_empty() {
+        return None;
+    }
+    let mut want = needle_low;
+    for (i, ch) in tail.char_indices() {
+        for low in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let l = low.encode_utf8(&mut buf);
+            want = want.strip_prefix(&*l)?;
+        }
+        if want.is_empty() {
+            return Some(i + ch.len_utf8());
+        }
+    }
+    None
+}
+
 fn replace_ignore_case(hay: &str, needle: &str, with: &str) -> String {
-    let hay_low = hay.to_lowercase();
     let needle_low = needle.to_lowercase();
     let mut out = String::new();
     let mut i = 0;
     while i < hay.len() {
-        if hay_low[i..].starts_with(&needle_low) {
+        if let Some(n) = match_ci(&hay[i..], &needle_low) {
             out.push_str(with);
-            i += needle.len();
+            i += n;
         } else {
             let ch_len = hay[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
             out.push_str(&hay[i..i + ch_len]);
@@ -296,9 +317,8 @@ fn replace_ignore_case(hay: &str, needle: &str, with: &str) -> String {
     out
 }
 
-/// Split on a fixed separator, case-insensitive, ASCII-safe on char bounds.
+/// Split on a fixed separator, case-insensitive, on char bounds.
 fn split_ignore_case(hay: &str, sep: &str) -> Vec<String> {
-    let hay_low = hay.to_lowercase();
     let sep_low = sep.to_lowercase();
     if sep_low.is_empty() {
         return vec![hay.to_string()];
@@ -306,18 +326,13 @@ fn split_ignore_case(hay: &str, sep: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut i = 0;
-    let bytes = hay.as_bytes();
     while i < hay.len() {
-        if hay_low[i..].starts_with(&sep_low) {
+        if let Some(n) = match_ci(&hay[i..], &sep_low) {
             out.push(hay[start..i].to_string());
-            i += sep.len();
+            i += n;
             start = i;
         } else {
-            i += 1;
-            // Stay on a char boundary for the next slice.
-            while i < hay.len() && !bytes.get(i).map(|b| (*b & 0xC0) != 0x80).unwrap_or(true) {
-                i += 1;
-            }
+            i += hay[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         }
     }
     out.push(hay[start..].to_string());
@@ -375,6 +390,9 @@ pub struct M3uEntry {
 
 pub fn read_m3u(body: &str, playlist_dir: &std::path::Path) -> Vec<M3uEntry> {
     let mut out = Vec::new();
+    // Files saved by Notepad and others start with a byte-order mark, which
+    // otherwise sticks to the first song's path and loses it.
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     for line in body.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -557,5 +575,24 @@ mod tests {
         let written = write_m3u(&paths);
         assert!(written.starts_with("#EXTM3U\n"));
         assert_eq!(read_m3u(&written, std::path::Path::new("C:\\")).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+
+    #[test]
+    fn case_matching_survives_wide_lowercase() {
+        // "İ" lowercases to two characters; the old byte offsets panicked here.
+        assert_eq!(split_ignore_case("İstanbul feat. Ömer", " FEAT. "), vec!["İstanbul", "Ömer"]);
+        assert_eq!(replace_ignore_case("İİ and İ", " AND ", "&"), "İİ&İ");
+        assert_eq!(split_ignore_case("a/b", ""), vec!["a/b"]);
+    }
+
+    #[test]
+    fn m3u_drops_the_byte_order_mark() {
+        let e = read_m3u("\u{feff}C:\\Music\\a.flac\r\n", std::path::Path::new("C:\\Music"));
+        assert_eq!(e[0].raw_path, "C:\\Music\\a.flac");
     }
 }

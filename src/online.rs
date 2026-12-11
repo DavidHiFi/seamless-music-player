@@ -642,14 +642,26 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
         "--no-warnings".into(),
         format!("ytsearch6:{query}"),
     ];
-    let Ok(child) = net::spawn_hidden(&net::yt_dlp_path(), &args) else {
+    let Ok(mut child) = net::spawn_hidden(&net::yt_dlp_path(), &args) else {
         let mut g = inner.lock().unwrap();
         g.results.searching_youtube = false;
         drop(g);
         emit(&inner, &events);
         return;
     };
-    let mut out = BufReader::new(child.stdout.unwrap());
+    let Some(stdout) = child.stdout.take() else { return };
+    // Its error text is read and dropped so a chatty run never blocks.
+    if let Some(err) = child.stderr.take() {
+        std::thread::Builder::new().name("online-yt-search-err".into()).spawn(move || {
+            let _ = std::io::copy(&mut BufReader::new(err), &mut std::io::sink());
+        }).ok();
+    }
+    // A newer search ends this one's yt-dlp copy instead of letting it run on.
+    if let Some(mut old) = search_child().lock().unwrap().replace(child) {
+        let _ = old.kill();
+        let _ = old.wait();
+    }
+    let mut out = BufReader::new(stdout);
     let mut line = String::new();
     let mut found: Vec<Value> = Vec::new();
     while out.read_line(&mut line).unwrap_or(0) > 0 {
@@ -671,6 +683,9 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
         line.clear();
     }
     if alive() {
+        if let Some(mut c) = search_child().lock().unwrap().take() {
+            let _ = c.wait();
+        }
         let mut g = inner.lock().unwrap();
         g.results.searching_youtube = false;
         drop(g);
@@ -732,9 +747,30 @@ impl Online {
         }
     }
 
+    /// Stop a job for real: the hidden yt-dlp copy is ended and any peer
+    /// transfer is withdrawn, then the page hears it is gone.
     pub fn cancel(&self, job_id: &str) {
-        let mut g = self.inner.lock().unwrap();
-        g.jobs.remove(job_id);
+        let job = self.inner.lock().unwrap().jobs.remove(job_id);
+        let Some(mut j) = job else { return };
+        stop_job(&mut j, Some(&self.slskd));
+        self.events.emit(
+            "download.progress",
+            json!({ "jobId": j.key, "key": j.key, "title": j.title, "state": "cancelled", "active": false }),
+        );
+    }
+
+    /// Quitting ends every running download, so no yt-dlp copy is left behind.
+    pub fn shutdown(&self) {
+        let jobs: Vec<Job> = self.inner.lock().unwrap().jobs.drain().map(|(_, j)| j).collect();
+        for mut j in jobs {
+            stop_job(&mut j, None);
+        }
+        self.run.fetch_add(1, Ordering::SeqCst);
+        if let Some(c) = search_child().lock().unwrap().take() {
+            let mut c = c;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 
     fn start_job(&self, rid: &str, res: &Value, mode: &str) -> Result<String, String> {
@@ -901,6 +937,31 @@ fn job_loop(
             return;
         }
     }
+}
+
+/// End a job's yt-dlp copy and withdraw its peer transfer when there is one.
+fn stop_job(j: &mut Job, slskd: Option<&net::Slskd>) {
+    j.active = false;
+    if let Some(c) = j.child.take() {
+        let mut c = c.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Some(slskd) = slskd {
+        for attempt in &j.tries {
+            if let Some(id) = &attempt.id {
+                let user = url_component(attempt.source["username"].as_str().unwrap_or(""));
+                let id = url_component(id);
+                let _ = slskd.api("DELETE", &format!("/transfers/downloads/{user}/{id}?remove=true"), None);
+            }
+        }
+    }
+}
+
+/// The one YouTube search running now. A new search or quitting ends it.
+fn search_child() -> &'static Mutex<Option<std::process::Child>> {
+    static C: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
 }
 
 /// Start the hidden yt-dlp child for a job's YouTube fallback.

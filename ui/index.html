@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Seamless Music Player</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -55,13 +56,13 @@
     </div>
     <div class="playbar-row">
       <div class="np">
-        <button id="npArt" class="np-art" title="Now playing page"></button>
+        <button id="npArt" class="np-art" title="Now playing page" aria-label="Open the now playing page"></button>
         <div class="np-meta">
           <div id="npTitle" class="np-title"></div>
           <div id="npArtist" class="np-artist"></div>
         </div>
         <button id="loveBtn" class="iconbtn" data-ic="heart" title="Love this song" aria-label="Love this song"></button>
-        <div id="rating" class="rating" title="Rating"></div>
+        <div id="rating" class="rating" title="Rating" role="radiogroup" aria-label="Rating"></div>
       </div>
       <div class="controls">
         <button id="shuffleBtn" class="iconbtn" data-ic="shuffle" title="Shuffle" aria-label="Shuffle"></button>
@@ -100,7 +101,7 @@
         <div id="npAlbum2" class="np-sub dim"></div>
       </div>
     </div>
-    <div class="np-lyrics glass" id="lyricsBox">
+    <div class="np-lyrics" id="lyricsBox">
       <div class="lyrics-head">
         <span id="lyricsSource" class="dim"></span>
       </div>
