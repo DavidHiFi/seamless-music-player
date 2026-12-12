@@ -6,7 +6,8 @@
 //! ssh, because the laptop cannot write the music share and heavy work
 //! belongs on the tower.
 
-#![windows_subsystem = "windows"]
+// A test run is a console program so its results can print; the app itself has no window.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod names;
 
@@ -22,21 +23,140 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const LISTEN: &str = "127.0.0.1:8332";
-const SLSKD_ADDR: &str = "192.168.0.11:5030";
-const SLSKD: &str = "http://192.168.0.11:5030/api/v0";
-const NAVIDROME: &str = "http://127.0.0.1:4533/rest";
-const WAKE_URL: &str = "http://127.0.0.1:8899/wake?machine=tower";
-const SSH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
-const SSH_TARGET: &str = "localuser@192.168.0.11";
-const YTDLP: &str = r"C:\Users\localuser\AppData\Local\Programs\Python\Python313\Scripts\yt-dlp.exe";
-const YT_FOLDER: &str = r"G:\Music\Downloads\YouTube";
-const YT_TEMP: &str = r"G:\Music Downloads\Incomplete";
 const PAGE: &str = include_str!("../web/index.html");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const ICON_180: &[u8] = include_bytes!("../web/icon-180.png");
 const ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
 const NO_WINDOW: u32 = 0x0800_0000;
+
+// ---------------------------------------------------------------------------
+// Settings: %LOCALAPPDATA%\music-search-phone\settings.json
+// ---------------------------------------------------------------------------
+
+/// Everything that differs between machines lives here, so moving the page to
+/// another laptop or tower is an edit to one file, not a rebuild. A missing
+/// file or key falls back to the default: the app always starts. Delete the
+/// file to go back to all defaults.
+struct Settings {
+    /// Where the page listens. Only this laptop reaches it.
+    listen: String,
+    /// The tower on the home network, and the Windows user ssh logs in as there.
+    tower_host: String,
+    ssh_user: String,
+    /// The ssh program, the tower's yt-dlp, and where YouTube downloads land.
+    ssh_exe: String,
+    yt_dlp: String,
+    yt_folder: String,
+    yt_temp: String,
+    /// slskd on the tower, the wake relay on this laptop, Navidrome here.
+    slskd_port: u16,
+    wake_url: String,
+    navidrome: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            listen: "127.0.0.1:8332".into(),
+            tower_host: "192.168.0.11".into(),
+            ssh_user: "localuser".into(),
+            ssh_exe: r"C:\Windows\System32\OpenSSH\ssh.exe".into(),
+            yt_dlp: r"C:\Users\localuser\AppData\Local\Programs\Python\Python313\Scripts\yt-dlp.exe".into(),
+            yt_folder: r"G:\Music\Downloads\YouTube".into(),
+            yt_temp: r"G:\Music Downloads\Incomplete".into(),
+            slskd_port: 5030,
+            wake_url: "http://127.0.0.1:8899/wake?machine=tower".into(),
+            navidrome: "http://127.0.0.1:4533/rest".into(),
+        }
+    }
+}
+
+impl Settings {
+    fn slskd_api(&self) -> String {
+        format!("http://{}:{}/api/v0", self.tower_host, self.slskd_port)
+    }
+
+    fn slskd_addr(&self) -> String {
+        format!("{}:{}", self.tower_host, self.slskd_port)
+    }
+
+    fn ssh_target(&self) -> String {
+        format!("{}@{}", self.ssh_user, self.tower_host)
+    }
+
+    /// One key at a time, each checked on its own: a bad value keeps its
+    /// default and never stops the others from loading.
+    fn apply(&mut self, v: &Value) {
+        fn text(v: &Value, key: &str, slot: &mut String) {
+            if let Some(s) = v[key].as_str() {
+                if !s.trim().is_empty() {
+                    *slot = s.trim().to_string();
+                }
+            }
+        }
+        text(v, "listen", &mut self.listen);
+        text(v, "tower_host", &mut self.tower_host);
+        text(v, "ssh_user", &mut self.ssh_user);
+        text(v, "ssh_exe", &mut self.ssh_exe);
+        text(v, "yt_dlp", &mut self.yt_dlp);
+        text(v, "yt_folder", &mut self.yt_folder);
+        text(v, "yt_temp", &mut self.yt_temp);
+        text(v, "wake_url", &mut self.wake_url);
+        text(v, "navidrome", &mut self.navidrome);
+        if let Some(p) = v["slskd_port"].as_u64() {
+            if (1..=65535).contains(&p) {
+                self.slskd_port = p as u16;
+            }
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    local_app_data().join("music-search-phone").join("settings.json")
+}
+
+/// Read the settings file. Missing: the defaults are written there so they
+/// can be edited. Corrupt: the file is kept (it may be fixable) and the app
+/// runs on the defaults.
+fn load_settings() -> Settings {
+    let path = settings_path();
+    let mut s = Settings::default();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => s.apply(&v),
+            Err(e) => log(&format!("settings.json is not valid JSON ({e}); using the defaults")),
+        },
+        Err(_) => write_settings(&s),
+    }
+    s
+}
+
+fn write_settings(s: &Settings) {
+    let path = settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let json = json!({
+        "listen": s.listen,
+        "tower_host": s.tower_host,
+        "ssh_user": s.ssh_user,
+        "ssh_exe": s.ssh_exe,
+        "yt_dlp": s.yt_dlp,
+        "yt_folder": s.yt_folder,
+        "yt_temp": s.yt_temp,
+        "slskd_port": s.slskd_port,
+        "wake_url": s.wake_url,
+        "navidrome": s.navidrome,
+    });
+    let body = serde_json::to_string_pretty(&json).unwrap_or_default();
+    let _ = std::fs::write(&path, body + "\n");
+}
+
+static SETTINGS: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
+
+fn cfg() -> &'static Settings {
+    SETTINGS.get_or_init(load_settings)
+}
 
 const PARALLEL_PEERS: usize = 3;
 const MAX_PEERS: usize = 8;
@@ -114,7 +234,7 @@ impl Slskd {
     }
 
     fn raw(&self, method: &str, route: &str, body: Option<&Value>, token: &str) -> Result<Value, String> {
-        let mut req = self.agent.request(method, &format!("{SLSKD}{route}")).set("Accept", "application/json");
+        let mut req = self.agent.request(method, &format!("{}{route}", cfg().slskd_api())).set("Accept", "application/json");
         if !token.is_empty() {
             req = req.set("Authorization", &format!("Bearer {token}"));
         }
@@ -180,7 +300,7 @@ fn nav(endpoint: &str, params: &[(&str, &str)]) -> Result<Value, String> {
     let pw = secret("navidrome.txt")?;
     let salt = format!("{:x}", now_ms() ^ 0x5bd1_e995);
     let token: String = Md5::digest(format!("{pw}{salt}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    let mut url = format!("{NAVIDROME}/{endpoint}?u=music&t={token}&s={salt}&v=1.16.1&c=music-search-phone&f=json");
+    let mut url = format!("{}/{endpoint}?u=music&t={token}&s={salt}&v=1.16.1&c=music-search-phone&f=json", cfg().navidrome);
     for (k, v) in params {
         url.push('&');
         url.push_str(k);
@@ -236,7 +356,7 @@ fn tower_up(sh: &Shared) -> bool {
             return g.1;
         }
     }
-    let up = SLSKD_ADDR
+    let up = cfg().slskd_addr()
         .parse()
         .ok()
         .map(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(1500)).is_ok())
@@ -253,7 +373,7 @@ fn wake(sh: &Shared) {
     *g = Some(Instant::now());
     log("tower asleep, asking the wake relay");
     thread::spawn(|| {
-        let _ = agent(20).get(WAKE_URL).call();
+        let _ = agent(20).get(&cfg().wake_url).call();
     });
 }
 
@@ -288,11 +408,12 @@ fn b64(bytes: &[u8]) -> String {
 /// Run a PowerShell script on the tower, hidden, output piped back.
 fn ssh_ps(script: &str) -> std::io::Result<Child> {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    Command::new(SSH)
+    let s = cfg();
+    Command::new(&s.ssh_exe)
         .args([
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-            SSH_TARGET,
         ])
+        .arg(s.ssh_target())
         .arg(format!("powershell -NoProfile -NonInteractive -EncodedCommand {}", b64(&utf16)))
         .creation_flags(NO_WINDOW)
         .stdin(Stdio::null())
@@ -304,7 +425,7 @@ fn ssh_ps(script: &str) -> std::io::Result<Child> {
 fn yt_args(args: &[String]) -> String {
     format!(
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONIOENCODING='utf-8'; & {} {}",
-        psq(YTDLP),
+        psq(&cfg().yt_dlp),
         args.iter().map(|a| psq(a)).collect::<Vec<_>>().join(" ")
     )
 }
@@ -870,12 +991,14 @@ fn youtube_fetch(sh: &Shared, id: u64, target: &str, tags: Option<(&str, &str)>)
         "--print", "after_move:path %(filepath)s",
         "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a", "--embed-metadata",
         "--parse-metadata", "uploader:(?P<uploader>.+?)(?: - Topic)?$",
-        "-P", YT_FOLDER, "-P",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    args.push(format!("temp:{YT_TEMP}"));
+    args.push("-P".into());
+    args.push(cfg().yt_folder.clone());
+    args.push("-P".into());
+    args.push(format!("temp:{}", cfg().yt_temp));
     args.push("-o".into());
     args.push("%(meta_artist,artist,uploader)s - %(meta_title,track,title)s.%(ext)s".into());
     if let Some((artist, title)) = tags {
@@ -1091,14 +1214,23 @@ fn handle(mut rq: tiny_http::Request, sh: Arc<Shared>) {
 }
 
 fn main() {
-    let server = match tiny_http::Server::http(LISTEN) {
-        Ok(s) => s,
+    let listen = cfg().listen.clone();
+    // A bad saved address must not stop the app: fall back to the default once.
+    let (server, bound) = match tiny_http::Server::http(&listen) {
+        Ok(s) => (s, listen.clone()),
         Err(e) => {
-            log(&format!("could not listen on {LISTEN}: {e}"));
-            return;
+            log(&format!("could not listen on {listen}: {e}"));
+            let fallback = Settings::default().listen;
+            match tiny_http::Server::http(&fallback) {
+                Ok(s) => (s, fallback),
+                Err(e) => {
+                    log(&format!("could not listen on {fallback} either: {e}"));
+                    return;
+                }
+            }
         }
     };
-    log(&format!("listening on {LISTEN}"));
+    log(&format!("listening on {bound}"));
     let sh = Arc::new(Shared {
         searches: Mutex::new(vec![]),
         jobs: Mutex::new(vec![]),
@@ -1110,5 +1242,62 @@ fn main() {
     for rq in server.incoming_requests() {
         let sh = Arc::clone(&sh);
         thread::spawn(move || handle(rq, sh));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_keep_the_current_addresses() {
+        let s = Settings::default();
+        assert_eq!(s.ssh_target(), "localuser@192.168.0.11");
+        assert_eq!(s.slskd_api(), "http://192.168.0.11:5030/api/v0");
+        assert_eq!(s.slskd_addr(), "192.168.0.11:5030");
+        assert_eq!(s.listen, "127.0.0.1:8332");
+    }
+
+    #[test]
+    fn a_partial_file_keeps_the_rest_of_the_defaults() {
+        let mut s = Settings::default();
+        s.apply(&json!({ "tower_host": "10.0.0.5", "slskd_port": 5040 }));
+        assert_eq!(s.tower_host, "10.0.0.5");
+        assert_eq!(s.slskd_addr(), "10.0.0.5:5040");
+        assert_eq!(s.ssh_target(), "localuser@10.0.0.5");
+        assert_eq!(s.listen, "127.0.0.1:8332");
+    }
+
+    #[test]
+    fn a_bad_value_keeps_its_default() {
+        let mut s = Settings::default();
+        s.apply(&json!({ "slskd_port": 0, "tower_host": "  ", "ssh_user": null, "listen": 7 }));
+        assert_eq!(s.slskd_port, 5030);
+        assert_eq!(s.tower_host, "192.168.0.11");
+        assert_eq!(s.ssh_user, "localuser");
+        assert_eq!(s.listen, "127.0.0.1:8332");
+    }
+
+    #[test]
+    fn every_value_can_be_changed() {
+        let mut s = Settings::default();
+        s.apply(&json!({
+            "listen": "127.0.0.1:9000",
+            "tower_host": "tower.lan",
+            "ssh_user": "someone",
+            "ssh_exe": "C:/ssh.exe",
+            "yt_dlp": "C:/yt-dlp.exe",
+            "yt_folder": "D:/Music",
+            "yt_temp": "D:/Temp",
+            "slskd_port": 1234,
+            "wake_url": "http://wake/",
+            "navidrome": "http://nav/rest",
+        }));
+        assert_eq!(s.listen, "127.0.0.1:9000");
+        assert_eq!(s.ssh_target(), "someone@tower.lan");
+        assert_eq!(s.slskd_api(), "http://tower.lan:1234/api/v0");
+        assert_eq!(s.yt_folder, "D:/Music");
+        assert_eq!(s.yt_temp, "D:/Temp");
+        assert_eq!(s.navidrome, "http://nav/rest");
     }
 }

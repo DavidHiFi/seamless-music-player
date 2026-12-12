@@ -4,3 +4,7 @@ reports/*.png
 !reports/ui-*.png
 dist/
 .playwright-cli/
+# Build logs; build-release.ps1 writes build-release.log beside itself.
+scripts/*.log
+scripts/*.err
+scripts/*.out
