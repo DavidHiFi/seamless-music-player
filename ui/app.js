@@ -2382,6 +2382,7 @@ async function screenSettings(root, token) {
   pb.appendChild(srow("Crossfade", "Blend the end of one song into the next", mkSlider(0, 12, 1, () => b.crossfade || 0, (v) => setSetting("behaviour.crossfade", v), "", (v) => (v ? v + " s" : "Off"))));
   pb.appendChild(srow("Fade when playing or pausing", "Ease the volume in and out when you start or pause", mkToggle(() => !!b.playbackFades, (v) => setSetting("behaviour.playbackFades", v))));
   pb.appendChild(srow("Remember playback", "Keep the queue and position after a restart", mkToggle(() => b.rememberPlayback !== false, (v) => setSetting("behaviour.rememberPlayback", v))));
+  pb.appendChild(srow("Add opened files to the library", "Files you open from Explorer join your library instead of just playing", mkToggle(() => !!b.addOpenedToLibrary, (v) => setSetting("behaviour.addOpenedToLibrary", v))));
   pb.appendChild(srow("Add to queue on double click", "Instead of playing the song straight away", mkToggle(() => b.enqueueByDefault, (v) => setSetting("behaviour.enqueueByDefault", v))));
   pb.appendChild(srow("Playback speed", "Faster or slower, and the pitch moves with it", mkCombo(
     SPEEDS.map((r) => ({ label: r === 1 ? "Normal" : r + "x", value: r })),

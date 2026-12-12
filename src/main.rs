@@ -7,6 +7,8 @@
 
 mod audio;
 mod discord;
+mod filetypes;
+mod instance;
 mod library;
 mod logic;
 mod lyrics;
@@ -29,6 +31,7 @@ use scrobble::Scrobbler;
 use serde_json::{json, Value};
 use settings::{app_dir, SettingsFile};
 use smtc::Smtc;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -62,6 +65,8 @@ pub enum UserEvent {
     Menu(MenuEvent),
     Loaded,
     Show,
+    /// Files to open, from the first launch or from a second one.
+    OpenFiles(Vec<PathBuf>),
     Quit,
     /// A main-window open (true) or close finished its move.
     WinAnimDone(u64, bool),
@@ -914,6 +919,26 @@ fn save_rect(settings: &SettingsFile, window: &Window) {
     settings.update(|s| s.window = Some(r));
 }
 
+/// One line per file a launch hands to the player, in `open.log`: a file
+/// that arrives from Explorer or a second launch leaves a trace with its
+/// time, and the headless open test reads it.
+fn log_open(paths: &[PathBuf]) {
+    use std::io::Write;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(settings::app_dir().join("open.log"))
+    {
+        for p in paths {
+            let _ = writeln!(f, "{now} open {}", p.to_string_lossy());
+        }
+    }
+}
+
 /// One line per close or quit in `close.log`, with what was in front and
 /// whether the owner touched anything, so an unexpected close can be traced.
 fn log_close(why: &str) {
@@ -949,8 +974,9 @@ fn close_requested(settings: &SettingsFile, window: &Window, webview: &WebView, 
 
 /// A second launch: signal the running copy to show itself.
 fn signal_running_copy() {
+    let name = instance::show_event_name();
     unsafe {
-        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\Smp.Show")) {
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, &name) {
             let _ = SetEvent(h);
         }
     }
@@ -972,13 +998,36 @@ fn main() {
     if args.iter().any(|a| a == "--import-dry-run") {
         std::process::exit(migrate::dry_run_cli());
     }
+    if let Some(at) = args.iter().position(|a| a == "--decode-test") {
+        let files: Vec<String> =
+            args[at + 1..].iter().filter(|a| !a.starts_with("--")).cloned().collect();
+        std::process::exit(selftest::decode_test(&files));
+    }
+    if args.iter().any(|a| a == "--register-file-types") {
+        std::process::exit(filetypes::register_cli());
+    }
+    if args.iter().any(|a| a == "--verify-file-types") {
+        std::process::exit(filetypes::verify_cli());
+    }
     let hidden_arg = args.iter().any(|a| a == "--hidden");
+    // Everything that is not a flag is a file to open, like Explorer's
+    // "Open with" passes it.
+    let files: Vec<PathBuf> = args
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(|a| PathBuf::from(a.as_str()))
+        .filter(|p| p.is_file())
+        .collect();
 
-    // One copy only: a second launch brings the first one forward.
+    // One copy only: a second launch hands its files to the first, or just
+    // brings it forward when there are none.
+    let mutex_name = instance::mutex_name();
     unsafe {
-        let m = CreateMutexW(None, true, w!("Local\\Smp.App"));
+        let m = CreateMutexW(None, true, &mutex_name);
         if m.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
-            signal_running_copy();
+            if files.is_empty() || !instance::send_files(&files) {
+                signal_running_copy();
+            }
             return;
         }
         std::mem::forget(m);
@@ -1238,7 +1287,8 @@ fn main() {
     {
         let p = event_loop.create_proxy();
         std::thread::Builder::new().name("single-instance".into()).spawn(move || unsafe {
-            if let Ok(h) = CreateEventW(None, false, false, w!("Local\\Smp.Show")) {
+            let name = instance::show_event_name();
+            if let Ok(h) = CreateEventW(None, false, false, &name) {
                 loop {
                     if WaitForSingleObject(h, 0xFFFFFFFF) == WAIT_OBJECT_0 {
                         let _ = p.send_event(UserEvent::Show);
@@ -1248,7 +1298,18 @@ fn main() {
         }).ok();
     }
 
+    // The open-files listener: a second launch hands its files over here.
+    {
+        let p = event_loop.create_proxy();
+        std::thread::Builder::new().name("open-pipe".into()).spawn(move || {
+            instance::serve(move |paths| {
+                let _ = p.send_event(UserEvent::OpenFiles(paths));
+            });
+        }).ok();
+    }
+
     let anim_proxy = event_loop.create_proxy();
+    let mut initial_files = files;
     event_loop.run(move |event, _, cf| {
         let now = Instant::now();
         let mut wake = now + Duration::from_millis(1000);
@@ -1313,6 +1374,24 @@ fn main() {
                     } else {
                         let _ = webview.evaluate_script("window.__smpHidden&&window.__smpHidden(true)");
                     }
+                }
+                if !initial_files.is_empty() {
+                    // Opening a file is an explicit act: show the window
+                    // unless the launch said --hidden.
+                    if !hidden_arg {
+                        show(&window, &webview, &settings, &anim_proxy);
+                    }
+                    log_open(&initial_files);
+                    let _ = player.play_files(&std::mem::take(&mut initial_files));
+                }
+            }
+            Event::UserEvent(UserEvent::OpenFiles(paths)) => {
+                if !hidden_arg && (!window.is_visible() || window.is_minimized()) {
+                    show(&window, &webview, &settings, &anim_proxy);
+                }
+                log_open(&paths);
+                if let Err(e) = player.play_files(&paths) {
+                    eprintln!("open files: {e}");
                 }
             }
             Event::UserEvent(UserEvent::WinAnimDone(gen, opened)) => {

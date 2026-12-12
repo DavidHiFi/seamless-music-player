@@ -76,6 +76,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
     pub start_hidden: bool,
+    /// Add files opened from outside the library to it. Off by default.
+    pub add_opened_to_library: bool,
     // Appearance
     pub font_family: String,
     pub font_weight: String,
@@ -127,6 +129,7 @@ impl Default for Settings {
             close_to_tray: false,
             minimize_to_tray: false,
             start_hidden: false,
+            add_opened_to_library: false,
             font_family: "FiraCode Nerd Font".into(),
             font_weight: "500".into(),
             blur_amount: 30.0,
@@ -244,6 +247,9 @@ impl Settings {
             "close_to_tray" => self.close_to_tray = value.as_bool().unwrap_or(false),
             "minimize_to_tray" => self.minimize_to_tray = value.as_bool().unwrap_or(false),
             "start_hidden" => self.start_hidden = value.as_bool().unwrap_or(false),
+            "add_opened_to_library" => {
+                self.add_opened_to_library = value.as_bool().unwrap_or(false)
+            }
             "font_family" => {
                 if let Some(v) = value.as_str() { self.font_family = v.to_string() }
             }
@@ -319,6 +325,7 @@ impl Settings {
         behaviour.insert("gapless".into(), self.gapless.into());
         behaviour.insert("crossfade".into(), self.crossfade_seconds.into());
         behaviour.insert("playbackFades".into(), self.playback_fades.into());
+        behaviour.insert("addOpenedToLibrary".into(), self.add_opened_to_library.into());
         behaviour.insert("scrobble".into(), (self.scrobble_lastfm || self.scrobble_listenbrainz).into());
         behaviour.insert("scrobbleLastfm".into(), self.scrobble_lastfm.into());
         behaviour.insert("scrobbleListenbrainz".into(), self.scrobble_listenbrainz.into());
@@ -386,6 +393,7 @@ fn page_alias(key: &str) -> Option<&'static str> {
         "behaviour.gapless" => "gapless",
         "behaviour.crossfade" => "crossfade_seconds",
         "behaviour.playbackFades" => "playback_fades",
+        "behaviour.addOpenedToLibrary" => "add_opened_to_library",
         "appearance.fontFamily" => "font_family",
         "appearance.fontWeight" => "font_weight",
         "appearance.blur" => "blur_amount",

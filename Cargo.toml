@@ -1,6 +1,6 @@
 [package]
 name = "seamless-music-player"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Seamless Music Player: a fast Windows music player with a library, gapless playback, crossfade, EQ, lyrics, scrobbling, Discord status and online search, for Windows."
@@ -29,6 +29,12 @@ windows = { version = "0.58", features = [
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_Pipes",
+  "Win32_System_IO",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_Storage_FileSystem",
+  "Win32_Media_MediaFoundation",
+  "Win32_Security_Authorization",
   "Win32_UI_Controls",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
@@ -44,7 +50,8 @@ rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 lofty = "0.22"
 notify = "7"
 notify-debouncer-full = "0.4"
-symphonia = { version = "0.5", features = ["mp3", "flac", "aac", "isomp4", "alac", "pcm", "vorbis", "wav"] }
+symphonia = { version = "0.5", features = ["mp1", "mp2", "mp3", "flac", "aac", "isomp4", "alac", "pcm", "vorbis", "wav", "aiff"] }
+opus-pure = "0.2"
 rubato = "0.16"
 cpal = "0.15"
 realfft = "3"

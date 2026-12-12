@@ -4,7 +4,7 @@
 //! the callback: the ring, the scratch view and the gain state are all
 //! fixed when the stream opens.
 
-use crate::audio::dsp::{EqControl, EqSpec, LiveEq};
+use crate::audio::dsp::{EqControl, LiveEq};
 use crate::audio::ring::Ring;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -291,6 +291,7 @@ pub fn is_dead(shared: &Shared) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::dsp::EqSpec;
 
     fn flat() -> (LiveEq, EqControl) {
         let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));

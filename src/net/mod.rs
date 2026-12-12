@@ -4,7 +4,6 @@
 //! music-search.service.ts so the behaviour matches line for line.
 
 use serde_json::{json, Value};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 // ---- slskd REST ----

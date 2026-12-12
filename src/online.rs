@@ -11,7 +11,6 @@ use crate::net;
 use crate::settings::SettingsFile;
 use crate::Events;
 use serde_json::{json, Value};
-use sha2::Digest;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};

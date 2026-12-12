@@ -4,7 +4,7 @@
 //! and the Dopamine import on a temp copy of its database.
 
 use crate::logic;
-use serde_json::{json, Value};
+use serde_json::json;
 
 struct Checker {
     pass: usize,
@@ -32,6 +32,59 @@ fn stage(mark: &str) {
     let path = std::env::temp_dir().join("smp-selftest-stages.txt");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{mark}");
+    }
+}
+
+/// --decode-test <file>...: open each file through the app's own decoder
+/// (symphonia first, Media Foundation after), decode a couple of seconds and
+/// report the backend, rate, channels, frames and peak. 0 when all decoded.
+pub fn decode_test(files: &[String]) -> i32 {
+    if files.is_empty() {
+        println!("decode-test: no files given");
+        return 2;
+    }
+    let mut fails = 0;
+    for f in files {
+        let path = std::path::Path::new(f);
+        match crate::audio::decode::Decoder::open(path) {
+            Ok(mut d) => {
+                let mut out = Vec::new();
+                let mut frames = 0u64;
+                let mut peak = 0.0f32;
+                let target = d.info.sample_rate as u64 * 2;
+                while frames < target {
+                    out.clear();
+                    if !d.next_chunk(&mut out) {
+                        break;
+                    }
+                    for s in &out {
+                        peak = peak.max(s.abs());
+                    }
+                    frames += (out.len() / d.info.channels.max(1)) as u64;
+                }
+                if frames == 0 {
+                    fails += 1;
+                    println!("FAIL {f}: opened but no audio decoded");
+                } else {
+                    println!(
+                        "OK {f} backend={} rate={} channels={} frames={} peak={peak:.3}",
+                        d.backend_name(),
+                        d.info.sample_rate,
+                        d.info.channels,
+                        frames
+                    );
+                }
+            }
+            Err(e) => {
+                fails += 1;
+                println!("FAIL {f}: {e}");
+            }
+        }
+    }
+    if fails == 0 {
+        0
+    } else {
+        1
     }
 }
 

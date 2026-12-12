@@ -4,6 +4,8 @@
 pub mod decode;
 pub mod dsp;
 pub mod engine;
+pub mod mf;
+pub mod opus;
 pub mod output;
 pub mod resample;
 pub mod ring;

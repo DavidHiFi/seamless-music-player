@@ -91,6 +91,14 @@ struct Sleep {
     end_of_song: bool,
 }
 
+/// One file opened from outside: a library song once it is in the library,
+/// otherwise a plain file played with its tags.
+#[derive(Clone)]
+enum OpenItem {
+    Id(i64),
+    Path(PathBuf),
+}
+
 pub struct Player {
     pub events: Arc<Events>,
     pub lib: Arc<Library>,
@@ -102,6 +110,9 @@ pub struct Player {
     sleep: Mutex<Sleep>,
     /// The track id preloaded into the engine as the next one.
     next_id: Mutex<Option<i64>>,
+    /// Files opened from outside (Explorer, the command line) still waiting
+    /// after the one playing now, in the order they were opened.
+    opened: Mutex<Vec<OpenItem>>,
     pub viz_visible: AtomicBool,
     /// The page shows the visualiser.
     viz_wanted: AtomicBool,
@@ -150,6 +161,7 @@ impl Player {
             order_before_shuffle: Mutex::new(Vec::new()),
             sleep: Mutex::new(sleep),
             next_id: Mutex::new(None),
+            opened: Mutex::new(Vec::new()),
             viz_visible: AtomicBool::new(false),
             viz_wanted: AtomicBool::new(false),
             window_seen: AtomicBool::new(true),
@@ -248,6 +260,7 @@ impl Player {
 
     pub fn play(&self, track_ids: &[i64], start: usize) -> Result<Value, String> {
         self.bump();
+        self.opened.lock().unwrap().clear();
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
         st.queue = track_ids.to_vec();
@@ -282,6 +295,7 @@ impl Player {
     /// Play files that are not in the library, like a streamed online song.
     pub fn play_paths(&self, paths: &[PathBuf], artwork_url: Option<&str>) -> Result<Value, String> {
         self.bump();
+        self.opened.lock().unwrap().clear();
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
         st.queue.clear();
@@ -308,6 +322,107 @@ impl Player {
         drop(st);
         self.push_state();
         Ok(json!({ "ok": true }))
+    }
+
+    /// Open files from Explorer or the command line. A file inside a library
+    /// folder (or already in the library) plays like a library song;
+    /// anything else still plays and shows its tag title, artist, album and
+    /// cover. "Add opened files to the library" (off by default) also
+    /// indexes files from outside. The rest of the list follows in order.
+    pub fn play_files(&self, paths: &[PathBuf]) -> Result<Value, String> {
+        let paths: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+        if paths.is_empty() {
+            return Err("No file to play".into());
+        }
+        if self.settings.settings.lock().unwrap().add_opened_to_library {
+            self.lib.add_files(&paths);
+        }
+        // A file inside a watched folder belongs to the library even before a
+        // scan reaches it.
+        for p in &paths {
+            if self.lib.track_id_by_path(p).is_none() && self.lib.folder_contains(p) {
+                self.lib.add_files(std::slice::from_ref(p));
+            }
+        }
+        let mut items: Vec<OpenItem> = Vec::new();
+        let mut all_library = true;
+        for p in &paths {
+            match self.lib.track_id_by_path(p) {
+                Some(id) => items.push(OpenItem::Id(id)),
+                None => {
+                    all_library = false;
+                    items.push(OpenItem::Path(p.clone()));
+                }
+            }
+        }
+        if all_library {
+            let ids: Vec<i64> = items
+                .iter()
+                .filter_map(|i| match i {
+                    OpenItem::Id(id) => Some(*id),
+                    OpenItem::Path(_) => None,
+                })
+                .collect();
+            return self.play(&ids, 0);
+        }
+        let first = items.remove(0);
+        *self.opened.lock().unwrap() = items;
+        self.play_item(&first);
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Play one opened file: a library song by id, or a file with its tags.
+    fn play_item(&self, item: &OpenItem) {
+        match item {
+            OpenItem::Id(id) => {
+                let mut st = self.state.lock().unwrap();
+                self.count_leaving(st.track_id, st.position);
+                st.queue = vec![*id];
+                st.index = 0;
+                st.playing = true;
+                st.position = 0.0;
+                self.start_track(&mut st, *id, 0.0);
+                drop(st);
+                self.refresh_next();
+                self.push_state();
+            }
+            OpenItem::Path(path) => {
+                let track = crate::library::external_track(path);
+                let mut st = self.state.lock().unwrap();
+                self.count_leaving(st.track_id, st.position);
+                st.queue.clear();
+                st.index = 0;
+                st.playing = true;
+                st.position = 0.0;
+                st.track_id = None;
+                st.duration = track["duration"].as_f64().unwrap_or(0.0);
+                st.track = Some(track);
+                drop(st);
+                // A preloaded library song must not follow a file from outside.
+                self.engine.set_next(None);
+                self.engine.play(path, 0.0);
+                self.push_state();
+            }
+        }
+    }
+
+    /// Play the next opened file when one waits. True when it started one.
+    fn advance_opened(&self) -> bool {
+        let next = {
+            let mut o = self.opened.lock().unwrap();
+            if o.is_empty() {
+                None
+            } else {
+                Some(o.remove(0))
+            }
+        };
+        match next {
+            Some(item) => {
+                self.play_item(&item);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn toggle(&self) -> Result<Value, String> {
@@ -343,6 +458,10 @@ impl Player {
     /// this is the UI and media-key path.
     pub fn next(&self) -> Result<Value, String> {
         self.bump();
+        // Files opened from outside first, in the order they were opened.
+        if self.advance_opened() {
+            return Ok(json!({ "ok": true }));
+        }
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
         if st.queue.is_empty() {
@@ -511,12 +630,21 @@ impl Player {
             Some(id) => {
                 st.playing = true;
                 self.start_track(&mut st, id, 0.0);
+                drop(st);
+                self.refresh_next();
+                self.push_state();
             }
-            None => return,
+            None => {
+                // A file from outside the library repeats by its path.
+                let path = st.track.as_ref().and_then(|t| t["path"].as_str()).map(String::from);
+                let Some(path) = path else { return };
+                st.playing = true;
+                st.position = 0.0;
+                drop(st);
+                self.engine.play(Path::new(&path), 0.0);
+                self.push_state();
+            }
         }
-        drop(st);
-        self.refresh_next();
-        self.push_state();
     }
 
     pub fn set_loop(&self, mode: &str) -> Result<Value, String> {
@@ -885,7 +1013,7 @@ fn ticker_loop(p: Arc<Player>) {
                     } else if again {
                         p.replay_current();
                     } else {
-                        p.next();
+                        let _ = p.next();
                     }
                 }
                 crate::audio::engine::EngineEv::Device(st) => {

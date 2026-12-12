@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS kv (
 
 /// Extensions the scanner accepts.
 const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aiff", "aif", "wma", "ape", "mpc", "wv",
+    "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wav", "aiff", "aif", "wma", "amr",
+    "mka", "ac3", "ape", "mpc", "wv", "tta",
 ];
 
 pub fn now_secs() -> i64 {
@@ -225,6 +226,24 @@ impl Library {
             .prepare(&format!("SELECT {} FROM tracks WHERE id = ?1", Self::TRACK_COLS))
             .ok()?;
         st.query_row(params![id], Self::track_row).ok()
+    }
+
+    /// The id of the library row for this exact file, when it is in the
+    /// library (paths match case-blind, like every other path check).
+    pub fn track_id_by_path(&self, path: &Path) -> Option<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM tracks WHERE path = ?1 COLLATE NOCASE",
+            params![path.to_string_lossy()],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    /// True when the file sits inside one of the watched folders.
+    pub fn folder_contains(&self, path: &Path) -> bool {
+        let p = path.to_string_lossy();
+        self.folders_paths().iter().any(|f| is_under(&p, f))
     }
 
     pub fn tracks_by_ids(&self, ids: &[i64]) -> Vec<Value> {
@@ -1340,6 +1359,40 @@ pub fn read_tags(path: &Path) -> FileMeta {
         serde_json::from_str::<Vec<String>>(&meta.album_artists_json).unwrap_or_default();
     meta.album_key = logic::album_key(&meta.album, &album_artists);
     meta
+}
+
+/// The track shape the page reads for a file played outside the library,
+/// filled from its own tags, so an Explorer-opened song still shows its
+/// title, artist, album, length and cover.
+pub fn external_track(path: &Path) -> Value {
+    let meta = read_tags(path);
+    let parse = |s: &str| -> Vec<String> { serde_json::from_str(s).unwrap_or_default() };
+    let artists = parse(&meta.artists_json);
+    let album_artists = parse(&meta.album_artists_json);
+    let genres = parse(&meta.genres_json);
+    json!({
+        "id": Value::Null,
+        "path": path.to_string_lossy(),
+        "title": meta.title,
+        "artists": artists,
+        "albumArtists": album_artists,
+        "album": meta.album,
+        "albumKey": meta.album_key,
+        "genres": genres,
+        "year": meta.year,
+        "trackNo": meta.track_no,
+        "discNo": meta.disc_no,
+        "duration": meta.duration,
+        "bitrate": meta.bitrate,
+        "sampleRate": meta.sample_rate,
+        "rating": 0,
+        "love": false,
+        "playCount": 0,
+        "skipCount": 0,
+        "dateAdded": 0,
+        "lastPlayed": Value::Null,
+        "artworkId": meta.artwork_id,
+    })
 }
 
 /// A LIKE pattern for everything inside `dir` (and nothing beside it), with
