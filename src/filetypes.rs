@@ -25,10 +25,11 @@ use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTA
 pub const APP_NAME: &str = "Seamless Music Player";
 
 /// Every extension the player owns. .mid/.midi is not here: it is not a song
-/// to play, it is an instrument score.
+/// to play, it is an instrument score. ac3, wv and tta are not here either:
+/// neither symphonia, opus nor Media Foundation can read them on this machine.
 pub const EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wma", "aiff", "aif", "amr",
-    "mka", "ac3", "ape", "mpc", "wv", "tta",
+    "mka", "ape", "mpc",
 ];
 
 /// A friendly type name per extension for the Open with dialog and Settings.
@@ -668,9 +669,13 @@ mod tests {
     fn extension_list_covers_the_asked_set() {
         for ext in [
             "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif", "m4b", "amr",
-            "mka", "ac3", "ape", "mpc", "wv", "tta",
+            "mka", "ape", "mpc",
         ] {
             assert!(EXTENSIONS.contains(&ext), "{ext} missing");
+        }
+        // No decoder here reads these, so they are not claimed.
+        for ext in ["ac3", "wv", "tta"] {
+            assert!(!EXTENSIONS.contains(&ext), "{ext} has no decoder");
         }
     }
 
