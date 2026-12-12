@@ -37,7 +37,7 @@ Everything that differs between machines is in
 | `navidrome` | `http://127.0.0.1:4533/rest` | Navidrome's API, on this laptop |
 
 A missing file or key uses the default. A bad value keeps its default and the app still
-starts. Delete the file to go back to every default.
+starts. Delete the file to go back to every default. Restart the program after editing.
 
 ## Build
 
