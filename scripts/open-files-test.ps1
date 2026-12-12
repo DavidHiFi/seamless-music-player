@@ -8,7 +8,7 @@ param(
     [string]$File = "$env:TEMP\smp-formats\test.wav"
 )
 $ErrorActionPreference = "Stop"
-if (-not (Test-Path $File)) { throw "no test file at $File: run audio-formats-test.ps1 -GenerateOnly first" }
+if (-not (Test-Path $File)) { throw "no test file at ${File}: run audio-formats-test.ps1 -GenerateOnly first" }
 $Dir = [IO.Path]::GetFullPath($Dir)
 Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Dir | Out-Null
