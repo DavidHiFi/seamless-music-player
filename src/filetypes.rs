@@ -25,11 +25,12 @@ use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTA
 pub const APP_NAME: &str = "Seamless Music Player";
 
 /// Every extension the player owns. .mid/.midi is not here: it is not a song
-/// to play, it is an instrument score. ac3, wv and tta are not here either:
-/// neither symphonia, opus nor Media Foundation can read them on this machine.
+/// to play, it is an instrument score. ac3, wv, tta, ape and mpc are not here
+/// either: neither symphonia, opus nor Media Foundation can read them on this
+/// machine (proved by the format test; symphonia ships no such codec at all).
 pub const EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wma", "aiff", "aif", "amr",
-    "mka", "ape", "mpc",
+    "mka",
 ];
 
 /// A friendly type name per extension for the Open with dialog and Settings.
@@ -48,11 +49,6 @@ fn type_name(ext: &str) -> String {
         "aiff" | "aif" => "AIFF audio",
         "amr" => "AMR audio",
         "mka" => "Matroska audio",
-        "ac3" => "AC-3 audio",
-        "ape" => "Monkey's audio",
-        "mpc" => "Musepack audio",
-        "wv" => "WavPack audio",
-        "tta" => "TTA audio",
         _ => "audio",
     };
     format!("{what} ({APP_NAME})")
@@ -643,6 +639,12 @@ mod tests {
             assert!(prog_id(ext).starts_with("SeamlessMusicPlayer."));
         }
         assert!(!EXTENSIONS.contains(&"mid"));
+        // No decoder on this machine reads these (symphonia ships no such
+        // codec, and Media Foundation refuses them too), so we never claim
+        // them as a default we cannot play.
+        for ext in ["ac3", "wv", "tta", "ape", "mpc"] {
+            assert!(!EXTENSIONS.contains(&ext), "{ext} must stay unclaimed");
+        }
     }
 
     #[test]
@@ -669,12 +671,12 @@ mod tests {
     fn extension_list_covers_the_asked_set() {
         for ext in [
             "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif", "m4b", "amr",
-            "mka", "ape", "mpc",
+            "mka",
         ] {
             assert!(EXTENSIONS.contains(&ext), "{ext} missing");
         }
         // No decoder here reads these, so they are not claimed.
-        for ext in ["ac3", "wv", "tta"] {
+        for ext in ["ac3", "wv", "tta", "ape", "mpc"] {
             assert!(!EXTENSIONS.contains(&ext), "{ext} has no decoder");
         }
     }

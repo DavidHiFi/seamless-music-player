@@ -65,10 +65,10 @@ CREATE TABLE IF NOT EXISTS kv (
 
 /// Extensions the scanner accepts. Only formats this machine really decodes
 /// (symphonia, opus or Media Foundation - `--decode-test` proves one): ac3,
-/// wv and tta have no reader here.
+/// wv, tta, ape and mpc have no reader here.
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wav", "aiff", "aif", "wma", "amr",
-    "mka", "ape", "mpc",
+    "mka",
 ];
 
 pub fn now_secs() -> i64 {
