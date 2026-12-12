@@ -54,3 +54,13 @@ Whole-change rollback: `git checkout fcf0455 -- src ui Cargo.toml`, rebuild, rei
 - Seek thumb stays inside its bar.
 - Rule added to the rice coverage list: a slider thumb stays fully inside the rounded track end at 0% and 100%.
 
+
+## Follow-up fixes, 2026-12-13 (owner-reported)
+
+- Focus flicker: gaining focus no longer rebuilds the window glass; only a real resize does. That rebuild flashed the whole window on every click in or out.
+- Volume bar restyled to match the seek bar: thin track, gradient fill up to the thumb, thumb stays inside the ends.
+- Bottom artefacts: seek fill now grows by width instead of scaling, play bar bottom corners removed, more bottom padding.
+- Heart and stars bigger by default, plus a Heart and star size slider in Appearance (80 to 150 percent).
+- One stale self-test fixed: ape and mpc are no longer claimed, matching the lack of a decoder.
+
+Verified on the running app: seek thumb inside its bar at 0 and 100 percent, volume fill correct at 0/50/100, size slider grows heart and stars (22 to 33px and 18 to 27px at 150 percent). All 79 self-tests pass. Saved as commit a101286, not uploaded.
