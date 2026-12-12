@@ -33,6 +33,9 @@ const YTDLP: &str = r"C:\Users\localuser\AppData\Local\Programs\Python\Python313
 const YT_FOLDER: &str = r"G:\Music\Downloads\YouTube";
 const YT_TEMP: &str = r"G:\Music Downloads\Incomplete";
 const PAGE: &str = include_str!("../web/index.html");
+const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
+const ICON_180: &[u8] = include_bytes!("../web/icon-180.png");
+const ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
 const NO_WINDOW: u32 = 0x0800_0000;
 
 const PARALLEL_PEERS: usize = 3;
@@ -906,7 +909,7 @@ fn youtube_fetch(sh: &Shared, id: u64, target: &str, tags: Option<(&str, &str)>)
     }
     let started = Instant::now();
     let mut path: Option<String> = None;
-    let mut read = |path: &mut Option<String>| {
+    let read = |path: &mut Option<String>| {
         for l in std::mem::take(&mut *lock(&lines)) {
             if let Some(p) = l.strip_prefix("download:pct ") {
                 if let Ok(n) = p.trim().trim_end_matches('%').trim().parse::<f64>() {
@@ -1025,6 +1028,14 @@ fn respond(rq: tiny_http::Request, code: u16, kind: &str, body: String, cache: &
     let _ = rq.respond(resp);
 }
 
+fn respond_bytes(rq: tiny_http::Request, kind: &str, body: &'static [u8]) {
+    let resp = tiny_http::Response::from_data(body)
+        .with_header(header("Content-Type", kind))
+        .with_header(header("Cache-Control", "max-age=86400"))
+        .with_header(header("X-Content-Type-Options", "nosniff"));
+    let _ = rq.respond(resp);
+}
+
 fn param<'a>(qs: &'a str, name: &str) -> &'a str {
     qs.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v)).unwrap_or("")
 }
@@ -1068,7 +1079,12 @@ fn handle(mut rq: tiny_http::Request, sh: Arc<Shared>) {
             let list: Vec<Value> = lock(&sh.jobs).iter().rev().map(|j| j.to_json()).collect();
             json!({ "ok": true, "jobs": list })
         }
-        ("GET", "/health") => json!({ "ok": true }),
+        ("GET", "/manifest.webmanifest") => {
+            return respond(rq, 200, "application/manifest+json", MANIFEST.to_string(), "max-age=3600");
+        }
+        ("GET", "/icon-180.png") => return respond_bytes(rq, "image/png", ICON_180),
+        ("GET", "/icon-512.png") => return respond_bytes(rq, "image/png", ICON_512),
+        ("GET", "/health") => json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
         _ => return respond(rq, 404, "text/plain", "Not here".into(), "no-store"),
     };
     respond(rq, 200, "application/json; charset=utf-8", reply.to_string(), "no-store");

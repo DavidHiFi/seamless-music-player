@@ -1,6 +1,6 @@
 [package]
 name = "music-search-phone"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "The phone page for Music Search: search Soulseek and YouTube, tap Add, it lands in the library."

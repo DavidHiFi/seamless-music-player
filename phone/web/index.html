@@ -6,9 +6,13 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#181825">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Music Search">
 <title>Music Search</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="icon" type="image/png" href="/icon-180.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
@@ -17,36 +21,66 @@
   --base: #1E1E2E; --mantle: #181825; --crust: #11111B;
   --s0: #313244; --s1: #45475A; --s2: #585B70;
   --text: #CDD6F4; --sub: #A6ADC8; --muted: #7F849C;
-  --blue: #89B4FA; --mauve: #CBA6F7; --green: #A6E3A1; --red: #F38BA8; --peach: #FAB387;
+  --blue: #89B4FA; --mauve: #CBA6F7; --lav: #B4BEFE; --green: #A6E3A1; --red: #F38BA8; --peach: #FAB387;
   --edge: 2px solid var(--s1);
   --grad: linear-gradient(135deg, var(--blue), var(--mauve));
   --speed: 1;
-  --open: calc(160ms * var(--speed));
-  --close: calc(120ms * var(--speed));
+  --open: calc(180ms * var(--speed));
+  --close: calc(140ms * var(--speed));
+  --m-op: 0; --m-tf: translateY(8px);
+  --wrap: 1080px; --fs: 14px;
   color-scheme: dark;
+  scrollbar-color: var(--s1) var(--crust);
 }
+/* Motion styles: Fade + slide (default), Pure fade, Pop, Slide only. */
+html[data-mstyle="fade"] { --m-op: 0; --m-tf: translateY(0); }
+html[data-mstyle="pop"] { --m-op: 0; --m-tf: scale(.96); }
+html[data-mstyle="slide"] { --m-op: 1; --m-tf: translateY(14px); }
+
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: var(--crust); }
+::-webkit-scrollbar-thumb { background: var(--s1); border-radius: 999px; border: 2px solid var(--crust); }
+::-webkit-scrollbar-thumb:hover { background: var(--s2); }
 body {
   margin: 0; min-height: 100vh; background: var(--crust); color: var(--text);
-  font: 14px/1.45 "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+  font: var(--fs)/1.45 "Fira Code", ui-monospace, Menlo, Consolas, monospace;
   -webkit-tap-highlight-color: transparent;
 }
+body.locked { overflow: hidden; }
 button, input { font: inherit; color: inherit; }
-.wrap { max-width: 640px; margin: 0 auto; padding: 0 16px calc(96px + env(safe-area-inset-bottom)); }
+button { cursor: pointer; }
+.wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 16px calc(96px + env(safe-area-inset-bottom)); }
 
-/* Docked header: light blur is allowed here, it pushes nothing and floats over the list. */
+/* Docked header: light blur is allowed on a docked bar. */
 header {
   position: sticky; top: 0; z-index: 5;
   padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
   background: rgb(24 24 37 / .62);
   -webkit-backdrop-filter: blur(24px) saturate(1.3); backdrop-filter: blur(24px) saturate(1.3);
-  border-bottom: 1px solid var(--s0);
+  border-bottom: var(--edge);
 }
-header .in { max-width: 608px; margin: 0 auto; }
+header .in { max-width: calc(var(--wrap) - 32px); margin: 0 auto; }
 .brand { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; }
 .brand h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
 .brand .dot { width: 10px; height: 10px; border-radius: 999px; background: var(--grad); flex: none; }
+.grow { flex: 1; }
+
+/* One set of states for every control: rest edge, gradient edge on hover, mauve when pressed,
+   lavender when chosen. The fill never changes. */
+.btn, .clear, .icon-btn, .pill {
+  border: var(--edge); background: var(--base); color: var(--text);
+  transition: border-color var(--open) ease, color var(--open) ease;
+}
+:is(.btn, .clear, .icon-btn, .pill)[aria-pressed="true"] { border-color: var(--lav); color: var(--lav); }
+:is(.btn, .clear, .icon-btn, .pill):hover:not(:disabled) { border-color: transparent; background: linear-gradient(var(--base), var(--base)) padding-box, var(--grad) border-box; }
+:is(.btn, .clear, .icon-btn, .pill):active:not(:disabled) { border-color: var(--mauve); background: var(--base); }
+:is(.btn, .clear, .icon-btn, .pill):focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / .45); }
+
+.icon-btn { width: 38px; height: 38px; border-radius: 999px; padding: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--sub); flex: none; }
+.icon-btn svg { width: 18px; height: 18px; }
+.icon-btn:hover { color: var(--text); }
 
 .field { position: relative; }
 .field svg.lens { position: absolute; left: 14px; top: 50%; width: 18px; height: 18px; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
@@ -62,143 +96,206 @@ header .in { max-width: 608px; margin: 0 auto; }
 .field input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgb(137 180 250 / .25); background: var(--mantle); }
 .clear {
   position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
-  width: 34px; height: 34px; border-radius: 999px; border: var(--edge); background: var(--base);
-  display: none; align-items: center; justify-content: center; cursor: pointer; padding: 0; color: var(--sub);
+  width: 34px; height: 34px; border-radius: 999px;
+  display: none; align-items: center; justify-content: center; padding: 0; color: var(--sub);
 }
 .clear svg { width: 14px; height: 14px; }
 .has-text .clear { display: flex; }
-.clear:hover { border-color: transparent; background: linear-gradient(var(--s0), var(--s0)) padding-box, var(--grad) border-box; color: var(--text); }
-.clear:active { border-color: var(--mauve); background: var(--s0); }
-.clear:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / .45); }
+.clear:hover { color: var(--text); }
 
 .status { display: flex; align-items: center; gap: 8px; min-height: 20px; margin-top: 10px; color: var(--sub); font-size: 12.5px; }
-.spin { width: 14px; height: 14px; border-radius: 999px; border: 2px solid var(--s1); border-top-color: var(--blue); animation: spin .8s linear infinite; flex: none; display: none; }
-.busy .spin { display: block; }
-@keyframes spin { to { transform: rotate(360deg); } }
+.pulse { width: 10px; height: 10px; border-radius: 999px; background: var(--grad); flex: none; display: none; animation: pulse calc(1200ms * var(--speed)) ease-in-out infinite; }
+.busy .pulse { display: block; }
+@keyframes pulse { 50% { opacity: .35; transform: scale(.75); } }
 
 section { margin-top: 22px; }
-section[hidden] { display: none; }
-.head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 2px 10px; }
+section[hidden], [hidden] { display: none !important; }
+.head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 2px 10px; min-height: 32px; }
 .head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--sub); text-transform: uppercase; letter-spacing: .8px; }
-.list { display: flex; flex-direction: column; gap: 8px; }
+.head h2 .count { color: var(--muted); font-weight: 500; margin-left: 6px; letter-spacing: 0; }
+.list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 8px; }
 
 .row {
-  position: relative; display: flex; align-items: center; gap: 12px; min-height: 64px;
-  padding: 10px 10px 10px 14px; background: var(--base); border: var(--edge); border-radius: 14px; overflow: hidden;
+  position: relative; display: flex; align-items: center; gap: 12px; min-height: 64px; min-width: 0;
+  padding: 10px 10px 10px 14px; background: var(--base); border: var(--edge); border-radius: 16px; overflow: hidden;
 }
 .row.enter { animation: rowIn var(--open) ease-out both; }
-@keyframes rowIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes rowIn { from { opacity: var(--m-op); transform: var(--m-tf); } to { opacity: 1; transform: none; } }
 .info { flex: 1; min-width: 0; }
 .title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-titles="2"] .title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
+html[data-titles="all"] .title { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+/* fills stop at the inside of the edge, so a curve never shows a fill sliver past its edge */
+.icon-btn, .btn, .clear, .pill, .row, .chip, .note, input[type=search], input[type=text], .sheet, dialog, #sheet, .toast { background-clip: padding-box; }
 .meta { color: var(--sub); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.meta.ok { color: var(--green); }
+.meta.err { color: var(--red); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .chip {
   display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px;
-  border: var(--edge); background: var(--mantle); color: var(--sub); font-size: 11.5px; white-space: nowrap;
+  border: var(--edge); background: var(--base); background-clip: padding-box; color: var(--sub); font-size: 11.5px; white-space: nowrap;
 }
 .chip.lossless { color: var(--mauve); }
 .chip.have { color: var(--green); }
-.chip.bad { color: var(--red); }
 
 .btn {
   flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  height: 38px; min-width: 76px; padding: 0 14px; border-radius: 999px; border: var(--edge);
-  background: var(--base); cursor: pointer; white-space: nowrap; font-weight: 500; font-size: 13px;
-  transition: background-color var(--open) ease, color var(--open) ease, border-color var(--open) ease;
+  height: 38px; min-width: 76px; padding: 0 14px; border-radius: 999px;
+  white-space: nowrap; font-weight: 500; font-size: 13px;
 }
 .btn svg { width: 15px; height: 15px; flex: none; }
-.btn:hover { border-color: transparent; background: linear-gradient(var(--s0), var(--s0)) padding-box, var(--grad) border-box; }
-.btn:active { border-color: var(--mauve); background: var(--s0); }
-.btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / .45); }
-.btn.add { background: var(--blue); border-color: var(--blue); color: var(--crust); }
-.btn.add:hover { border-color: transparent; background: linear-gradient(var(--blue), var(--blue)) padding-box, var(--grad) border-box; }
-.btn.add:active { background: var(--mauve); border-color: var(--mauve); }
+.btn.add { color: var(--blue); border-color: var(--blue); }
+.btn.add:active:not(:disabled) { border-color: var(--mauve); color: var(--mauve); }
 .btn.working { color: var(--blue); cursor: default; }
 .btn.done { color: var(--green); cursor: default; }
 .btn.retry { color: var(--red); }
-.btn:disabled { color: var(--muted); cursor: default; }
+.btn:disabled { cursor: default; }
+.btn.add:disabled { color: var(--muted); border-color: var(--s1); }
 .btn.small { height: 32px; min-width: 0; font-size: 12px; padding: 0 12px; }
+
+.pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill { height: 32px; max-width: 100%; padding: 0 12px; border-radius: 999px; font-size: 12.5px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pill:hover { color: var(--text); }
 
 .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: transparent; }
 .bar i { display: block; height: 100%; width: 0; background: var(--grad); transition: width calc(400ms * var(--speed)) ease; }
 
+/* Loading: skeleton rows, never a spinner over the content. */
+.skel { min-height: 64px; border: var(--edge); border-radius: 16px; background: var(--base); padding: 15px 14px; display: flex; flex-direction: column; gap: 10px; }
+.skel i { display: block; height: 10px; border-radius: 999px; background: linear-gradient(90deg, var(--s0) 0%, var(--s1) 50%, var(--s0) 100%); background-size: 200% 100%; animation: shimmer calc(1400ms * var(--speed)) linear infinite; }
+.skel i:nth-child(1) { width: 62%; }
+.skel i:nth-child(2) { width: 36%; }
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
 .note {
-  margin-top: 18px; padding: 14px 16px; border: var(--edge); border-radius: 14px; background: var(--base);
+  margin-top: 18px; padding: 14px 16px; border: var(--edge); border-radius: 16px; background: var(--base);
   color: var(--sub); font-size: 13px;
 }
 .note b { color: var(--text); font-weight: 600; display: block; margin-bottom: 2px; }
 .note.warn b { color: var(--peach); }
 .note.bad b { color: var(--red); }
 
-footer { margin-top: 34px; display: flex; flex-direction: column; gap: 12px; align-items: flex-start; color: var(--muted); font-size: 12px; }
-footer a { color: var(--blue); text-decoration: none; border-bottom: 1px solid rgb(137 180 250 / .35); }
+footer { margin-top: 34px; display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: center; color: var(--muted); font-size: 12px; }
+footer a { color: var(--blue); text-decoration: none; border-bottom: 2px solid rgb(137 180 250 / .35); }
 footer a:hover { color: var(--mauve); border-bottom-color: var(--mauve); }
 footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / .45); border-radius: 4px; }
-.prefs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.seg { display: inline-flex; border: var(--edge); border-radius: 999px; background: var(--mantle); padding: 2px; gap: 2px; }
-.seg button { height: 28px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; color: var(--sub); cursor: pointer; font-size: 12px; }
-.seg button:hover { background: var(--s0); color: var(--text); }
-.seg button[aria-pressed="true"] { background: var(--s0); color: var(--text); box-shadow: inset 0 0 0 2px var(--blue); }
-.seg button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--blue); }
+
+/* Settings panel: opaque Mocha, never see-through. */
+.scrim { position: fixed; inset: 0; z-index: 10; background: rgb(17 17 27 / .8); opacity: 0; transition: opacity var(--close) ease-in; }
+.scrim.show { opacity: 1; transition: opacity var(--open) ease-out; }
+.sheet {
+  position: fixed; z-index: 11; left: 50%; top: 50%; width: min(680px, calc(100% - 32px));
+  max-height: calc(100dvh - 48px); overflow: auto; overscroll-behavior: contain;
+  background: var(--base); border: var(--edge); border-radius: 16px; box-shadow: 0 18px 50px rgb(0 0 0 / .5);
+  transform: translate(-50%, -50%) var(--m-tf); opacity: var(--m-op);
+  transition: opacity var(--close) ease-in, transform var(--close) ease-in;
+}
+.sheet.show { transform: translate(-50%, -50%); opacity: 1; transition: opacity var(--open) ease-out, transform var(--open) ease-out; }
+.sheet-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 10px; padding: 14px 14px 12px 18px; background: var(--base); border-bottom: 2px solid var(--s0); }
+.sheet-head h2 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; }
+.sheet-body { padding: 4px 18px 18px; }
+.set { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; padding: 14px 0; border-top: 2px solid var(--s0); }
+.set:first-child { border-top: 0; }
+.set-text { flex: 1 1 200px; min-width: 0; }
+.set-text b { display: block; font-weight: 500; font-size: 13.5px; }
+.set-text span { display: block; color: var(--sub); font-size: 12px; margin-top: 2px; }
+.set .pills { justify-content: flex-end; }
+.sheet-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 14px; border-top: 2px solid var(--s0); color: var(--muted); font-size: 12px; }
+.keys { color: var(--sub); }
+.keys kbd { font: inherit; display: inline-block; min-width: 22px; padding: 0 6px; text-align: center; border: var(--edge); border-radius: 6px; background: var(--mantle); color: var(--text); }
+@media (max-width: 560px) {
+  .sheet { left: 8px; right: 8px; width: auto; top: auto; bottom: calc(8px + env(safe-area-inset-bottom)); max-height: calc(100dvh - 24px - env(safe-area-inset-top)); transform: var(--m-tf); }
+  .sheet.show { transform: none; }
+  .set .pills { justify-content: flex-start; }
+}
 
 /* Toast: opaque, never see-through. */
 .toast {
   position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); z-index: 9;
-  width: min(560px, calc(100% - 32px)); transform: translate(-50%, 8px); opacity: 0; pointer-events: none;
+  width: min(560px, calc(100% - 32px)); transform: translate(-50%, 0) var(--m-tf); opacity: 0; pointer-events: none;
   display: flex; align-items: center; gap: 12px; padding: 12px 14px;
-  background: var(--base); border: var(--edge); border-radius: 14px; box-shadow: 0 10px 30px rgb(0 0 0 / .45);
+  background: var(--base); border: var(--edge); border-radius: 16px; box-shadow: 0 10px 30px rgb(0 0 0 / .45);
   transition: opacity var(--close) ease-in, transform var(--close) ease-in;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; transition: opacity var(--open) ease-out, transform var(--open) ease-out; }
-.toast .tick { width: 28px; height: 28px; border-radius: 999px; flex: none; display: flex; align-items: center; justify-content: center; background: var(--mantle); border: 2px solid var(--green); color: var(--green); }
+.toast .tick { width: 28px; height: 28px; border-radius: 999px; flex: none; display: flex; align-items: center; justify-content: center; background: var(--mantle); background-clip: padding-box; border: 2px solid var(--green); color: var(--green); }
+.toast.bad .tick { border-color: var(--red); color: var(--red); }
 .toast .tick svg { width: 14px; height: 14px; }
 .toast p { margin: 0; flex: 1; min-width: 0; font-size: 13px; }
 .toast p span { color: var(--sub); display: block; font-size: 12px; }
 
+/* One styled tooltip for the whole page (no browser title tips). */
+.tip { position: fixed; z-index: 30; max-width: 260px; padding: 6px 10px; border: var(--edge); border-radius: 10px; background: var(--base); color: var(--text); font-size: 12px; pointer-events: none; opacity: 0; box-shadow: 0 8px 24px rgb(0 0 0 / .45); transition: opacity var(--close) ease-in; }
+.tip.show { opacity: 1; transition: opacity var(--open) ease-out; }
+
 .still *, .still *::before, .still *::after { animation: none !important; transition: none !important; }
-.still .spin { animation: spin .8s linear infinite !important; }
-@media (prefers-reduced-motion: reduce) {
-  .row.enter { animation: none; }
-  .toast, .toast.show { transition: opacity var(--open) linear; transform: translate(-50%, 0); }
-}
 </style>
 </head>
 <body>
 <header>
   <div class="in">
-    <div class="brand"><span class="dot"></span><h1>Music Search</h1></div>
+    <div class="brand">
+      <span class="dot"></span><h1>Music Search</h1><span class="grow"></span>
+      <button class="icon-btn" id="openSettings" type="button" aria-label="Settings" data-tip="Settings (,)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
+    </div>
     <form class="field" id="form" autocomplete="off" role="search">
       <svg class="lens" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
       <input id="q" type="search" enterkeyhint="search" placeholder="Song, artist or album" aria-label="Search for music" spellcheck="false" autocapitalize="off" autocorrect="off">
-      <button class="clear" id="clear" type="button" aria-label="Clear search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      <button class="clear" id="clear" type="button" aria-label="Clear search" data-tip="Clear search (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </form>
-    <div class="status" id="status"><span class="spin"></span><span id="statusText">Search for a song, then tap Add.</span></div>
+    <div class="status" id="status"><span class="pulse"></span><span id="statusText">Search for a song, then tap Add.</span></div>
   </div>
 </header>
 
 <main class="wrap">
+  <div class="note bad" id="offline" hidden><b>You are offline</b>Searches and adds start again when the phone is back online.</div>
   <section id="jobsBox" hidden>
-    <div class="head"><h2>Your adds</h2><button class="btn small" id="clearDone" type="button">Clear done</button></div>
+    <div class="head"><h2>Your adds<span class="count" id="jobsCount"></span></h2><button class="btn small" id="clearDone" type="button">Clear done</button></div>
     <div class="list" id="jobs"></div>
   </section>
+  <section id="recentBox" hidden>
+    <div class="head"><h2>Recent searches</h2><button class="btn small" id="clearRecent" type="button">Clear</button></div>
+    <div class="pills" id="recent"></div>
+  </section>
   <div id="notes"></div>
-  <section id="songsBox" hidden><div class="head"><h2>Songs</h2></div><div class="list" id="songs"></div></section>
-  <section id="albumsBox" hidden><div class="head"><h2>Albums</h2></div><div class="list" id="albums"></div></section>
-  <section id="videosBox" hidden><div class="head"><h2>From YouTube</h2></div><div class="list" id="videos"></div></section>
+  <section id="filters" hidden>
+    <div class="pills" role="group" aria-label="Filter the results">
+      <button class="pill" type="button" data-f="f.lossless" data-tip="Only show lossless songs and albums">Lossless only</button>
+      <button class="pill" type="button" data-f="f.hideLib" data-tip="Hide anything already in your library">Hide what I have</button>
+      <button class="pill" type="button" data-f="f.yt" data-tip="Show or hide the YouTube results">YouTube</button>
+    </div>
+  </section>
+  <section id="skel" hidden aria-hidden="true"><div class="list"><div class="skel"><i></i><i></i></div><div class="skel"><i></i><i></i></div><div class="skel"><i></i><i></i></div><div class="skel"><i></i><i></i></div></div></section>
+  <section id="songsBox" hidden><div class="head"><h2>Songs<span class="count" id="songsCount"></span></h2></div><div class="list" id="songs"></div></section>
+  <section id="albumsBox" hidden><div class="head"><h2>Albums<span class="count" id="albumsCount"></span></h2></div><div class="list" id="albums"></div></section>
+  <section id="videosBox" hidden><div class="head"><h2>From YouTube<span class="count" id="videosCount"></span></h2></div><div class="list" id="videos"></div></section>
   <footer>
     <a id="full" href="#">Full Soulseek page</a>
-    <div class="prefs">
-      <span>Motion</span>
-      <div class="seg" id="motion"><button type="button" data-v="on">On</button><button type="button" data-v="off">Off</button></div>
-      <div class="seg" id="speed"><button type="button" data-v="1.6">Slow</button><button type="button" data-v="1">Normal</button><button type="button" data-v="0.6">Fast</button></div>
-    </div>
+    <button class="btn small" id="openSettings2" type="button">Settings</button>
+    <span id="ver"></span>
   </footer>
 </main>
+
+<div class="scrim" id="scrim" hidden></div>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
+  <div class="sheet-head">
+    <h2 id="sheetTitle">Settings</h2>
+    <button class="icon-btn" id="sheetClose" type="button" aria-label="Close settings" data-tip="Close (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <div class="sheet-body">
+    <div id="setList"></div>
+    <div class="sheet-foot">
+      <span class="keys"><kbd>/</kbd> search &nbsp; <kbd>Esc</kbd> clear or close &nbsp; <kbd>,</kbd> settings</span>
+      <button class="btn small" id="resetAll" type="button">Reset all settings</button>
+    </div>
+  </div>
+</div>
 
 <div class="toast" id="toast" role="status" aria-live="polite">
   <span class="tick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></span>
   <p id="toastText"></p>
 </div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
 
 <script>
 // rice-caret.js: the house typing caret for any web page or Electron window.
@@ -426,23 +523,137 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
   };
   const store = {
     get(k, d) { try { const v = localStorage.getItem('ms.' + k); return v === null ? d : v; } catch { return d; } },
-    set(k, v) { try { localStorage.setItem('ms.' + k, v); } catch {} }
+    set(k, v) { try { localStorage.setItem('ms.' + k, v); } catch {} },
+    del(k) { try { localStorage.removeItem('ms.' + k); } catch {} }
   };
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const norm = s => (s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
-  // Motion settings
+  // ---------- settings ----------
   const prefersStill = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  function applyMotion() {
-    const on = store.get('motion', prefersStill ? 'off' : 'on') === 'on';
-    const speed = store.get('speed', '1');
-    document.documentElement.classList.toggle('still', !on);
-    document.documentElement.style.setProperty('--speed', on ? speed : '0');
-    for (const b of $('motion').children) b.setAttribute('aria-pressed', String(b.dataset.v === (on ? 'on' : 'off')));
-    for (const b of $('speed').children) b.setAttribute('aria-pressed', String(b.dataset.v === speed));
+  const DEF = {
+    motion: prefersStill ? 'off' : 'on', mstyle: 'fade-slide', speed: '1', auto: 'on', delay: '900',
+    recent: 'on', width: 'wide', text: '14', titles: '2', caret: 'on',
+    'f.lossless': 'off', 'f.hideLib': 'off', 'f.yt': 'on'
+  };
+  const LISTS = ['recentList'];
+  const SETTINGS = [
+    { k: 'motion', label: 'Motion', help: 'Rows, panels and notices move in. Off keeps everything still.', opts: [['on', 'On'], ['off', 'Off']] },
+    { k: 'mstyle', label: 'Motion style', opts: [['fade-slide', 'Fade + slide'], ['fade', 'Pure fade'], ['pop', 'Pop'], ['slide', 'Slide only']] },
+    { k: 'speed', label: 'Motion speed', opts: [['0.5', 'Very quick'], ['0.75', 'Quick'], ['1', 'Normal'], ['1.5', 'Relaxed'], ['2', 'Slow']] },
+    { k: 'auto', label: 'Search as I type', help: 'Off: press Search or Enter to look.', opts: [['on', 'On'], ['off', 'Off']] },
+    { k: 'delay', label: 'Pause before it searches', help: 'How long it waits after you stop typing.', opts: [['500', 'Short'], ['900', 'Normal'], ['1500', 'Long']] },
+    { k: 'recent', label: 'Remember recent searches', help: 'Kept on this phone only.', opts: [['on', 'On'], ['off', 'Off']] },
+    { k: 'width', label: 'Page width on big screens', opts: [['narrow', 'Narrow'], ['normal', 'Normal'], ['wide', 'Wide']] },
+    { k: 'text', label: 'Text size', opts: [['13', 'Small'], ['14', 'Normal'], ['16', 'Large']] },
+    { k: 'titles', label: 'Long song names', help: 'How much of a long name shows before it is cut off.', opts: [['1', 'One line'], ['2', 'Two lines'], ['all', 'Whole name']] },
+    { k: 'caret', label: 'Typing cursor', opts: [['on', 'Blue to purple'], ['off', 'Plain']] }
+  ];
+  const get = k => store.get(k, DEF[k]);
+
+  function renderSettings() {
+    const box = $('setList');
+    if (!box.children.length) {
+      for (const s of SETTINGS) {
+        const row = el('div', 'set');
+        const t = el('div', 'set-text'); t.appendChild(el('b', '', s.label)); if (s.help) t.appendChild(el('span', '', s.help));
+        const p = el('div', 'pills'); p.setAttribute('role', 'group'); p.setAttribute('aria-label', s.label);
+        for (const [v, name] of s.opts) { const b = el('button', 'pill', name); b.type = 'button'; b.dataset.k = s.k; b.dataset.v = v; p.appendChild(b); }
+        row.append(t, p); box.appendChild(row);
+      }
+    }
+    for (const b of box.querySelectorAll('button[data-k]')) b.setAttribute('aria-pressed', String(get(b.dataset.k) === b.dataset.v));
+    for (const b of document.querySelectorAll('#filters [data-f]')) b.setAttribute('aria-pressed', String(get(b.dataset.f) === 'on'));
   }
-  $('motion').addEventListener('click', e => { const v = e.target.dataset && e.target.dataset.v; if (v) { store.set('motion', v); applyMotion(); } });
-  $('speed').addEventListener('click', e => { const v = e.target.dataset && e.target.dataset.v; if (v) { store.set('speed', v); applyMotion(); } });
-  applyMotion();
+
+  function apply() {
+    const r = document.documentElement;
+    const on = get('motion') === 'on';
+    r.classList.toggle('still', !on);
+    r.dataset.mstyle = get('mstyle');
+    r.style.setProperty('--speed', on ? get('speed') : '0');
+    r.style.setProperty('--wrap', { narrow: '640px', normal: '780px', wide: '1080px' }[get('width')] || '1080px');
+    r.style.setProperty('--fs', (parseInt(get('text'), 10) || 14) + 'px');
+    r.dataset.titles = get('titles');
+    if (window.riceCaret) { const want = get('caret') === 'on'; if (window.riceCaret.get().on !== want) window.riceCaret.set({ on: want }); }
+    renderSettings();
+  }
+  $('setList').addEventListener('click', e => {
+    const b = e.target.closest('button[data-k]'); if (!b) return;
+    store.set(b.dataset.k, b.dataset.v); apply();
+    if (b.dataset.k === 'recent') renderRecent();
+  });
+  $('resetAll').addEventListener('click', () => {
+    for (const k of Object.keys(DEF)) store.del(k);
+    if (window.riceCaret) window.riceCaret.reset();
+    apply(); renderResults(); describe(); renderRecent();
+    toast('Settings are back to the defaults.', 'Recent searches were kept.');
+  });
+  apply();
+
+  // ---------- settings panel ----------
+  let lastFocus = null, sheetGen = 0;
+  const sheetOpen = () => !$('sheet').hidden && $('sheet').classList.contains('show');
+  function openSheet(e) {
+    hideTip(); sheetGen++;
+    // a tap on iPhone does not focus the button, so remember the button itself
+    const from = e && e.currentTarget && e.currentTarget.focus ? e.currentTarget : null;
+    lastFocus = from || document.activeElement;
+    $('scrim').hidden = false; $('sheet').hidden = false;
+    document.body.classList.add('locked');
+    void $('sheet').offsetWidth;
+    $('scrim').classList.add('show'); $('sheet').classList.add('show');
+    $('sheetClose').focus({ preventScroll: true });
+  }
+  function closeSheet() {
+    if ($('sheet').hidden) return;
+    const g = ++sheetGen;
+    $('scrim').classList.remove('show'); $('sheet').classList.remove('show');
+    document.body.classList.remove('locked'); hideTip();
+    const ms = (parseFloat(getComputedStyle($('sheet')).transitionDuration) || 0) * 1000;
+    setTimeout(() => { if (g === sheetGen) { $('sheet').hidden = true; $('scrim').hidden = true; } }, ms + 30);
+    if (lastFocus && lastFocus.focus && document.contains(lastFocus)) lastFocus.focus({ preventScroll: true });
+  }
+  $('openSettings').addEventListener('click', openSheet);
+  $('openSettings2').addEventListener('click', openSheet);
+  $('sheetClose').addEventListener('click', closeSheet);
+  $('scrim').addEventListener('click', closeSheet);
+  $('sheet').addEventListener('keydown', e => {
+    if (e.key !== 'Tab') return;
+    const f = [...$('sheet').querySelectorAll('button:not([disabled])')].filter(b => b.offsetParent !== null);
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+
+  // ---------- tooltip ----------
+  const tip = $('tip'); let tipTimer = 0, tipFor = null;
+  function placeTip(t) {
+    if (!t.isConnected || (t.closest('.sheet') == null && sheetOpen())) return;
+    tip.textContent = t.dataset.tip; tip.hidden = false;
+    const r = t.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+    const x = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2));
+    let y = r.bottom + 8; if (y + h > innerHeight - 8) y = r.top - h - 8;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+    requestAnimationFrame(() => tip.classList.add('show'));
+  }
+  function hideTip() { clearTimeout(tipTimer); tipFor = null; tip.classList.remove('show'); tip.hidden = true; }
+  document.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'mouse') return;
+    const t = e.target.closest && e.target.closest('[data-tip]');
+    if (t === tipFor) return;
+    hideTip();
+    if (t) { tipFor = t; tipTimer = setTimeout(() => placeTip(t), 450); }
+  });
+  document.addEventListener('pointerout', e => { const t = e.target.closest && e.target.closest('[data-tip]'); if (t && !t.contains(e.relatedTarget)) hideTip(); });
+  document.addEventListener('pointerdown', hideTip, true);
+  document.addEventListener('focusin', e => { const t = e.target.closest && e.target.closest('[data-tip]'); if (t && t.matches(':focus-visible')) { hideTip(); tipFor = t; placeTip(t); } });
+  document.addEventListener('focusout', hideTip);
+  addEventListener('scroll', hideTip, { passive: true, capture: true });
+
   $('full').href = 'https://' + location.hostname + ':10332/';
+  fetch('/health', { cache: 'no-store' }).then(r => r.json()).then(h => { if (h.version) $('ver').textContent = 'Version ' + h.version; }).catch(() => {});
 
   async function api(path, body) {
     const opt = body === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
@@ -450,23 +661,24 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
     if (!r.ok) throw new Error('http ' + r.status);
     return r.json();
   }
-  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-  const norm = s => (s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
-  // Status line
   function status(text, busy) { $('statusText').textContent = text; $('status').classList.toggle('busy', !!busy); }
 
-  // Toast
+  // ---------- toast ----------
   let toastTimer = 0;
-  function toast(main, sub) {
+  function toast(main, sub, bad) {
     const p = $('toastText'); p.textContent = main;
-    if (sub) { const s = el('span', '', sub); p.appendChild(s); }
+    if (sub) p.appendChild(el('span', '', sub));
+    $('toast').classList.toggle('bad', !!bad);
+    $('toast').querySelector('.tick').innerHTML = bad ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 7v6M12 17h0"/></svg>' : ICON.tick;
     $('toast').classList.add('show');
     clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), 5200);
   }
+  const toastProblem = text => toast(text, '', true);
   $('toast').addEventListener('click', () => $('toast').classList.remove('show'));
 
-  // Notes (start, nothing found, asleep, problems)
+  // ---------- notes ----------
+  const HELP = { title: 'How it works', text: 'Type a song or artist. Tap Add and it downloads to your library. You get a notice when it is ready to play in Amperfy.' };
   function notes(list) {
     const box = $('notes'); box.replaceChildren();
     for (const n of list) { const d = el('div', 'note ' + (n.kind || '')); d.appendChild(el('b', '', n.title)); d.appendChild(document.createTextNode(n.text)); box.appendChild(d); }
@@ -479,10 +691,11 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
   function setButton(btn, row, item, job, inLib) {
     let cls = 'btn add', html = ICON.plus, label = 'Add', disabled = false, pct = 0;
     if (job && job.state === 'working') { cls = 'btn working'; html = ''; label = 'Adding ' + (job.percent || 0) + '%'; pct = job.percent || 0; disabled = true; }
-    else if (job && job.state === 'ready') { cls = 'btn done'; html = ICON.tick; label = 'Added'; disabled = true; pct = 0; }
+    else if (job && job.state === 'ready') { cls = 'btn done'; html = ICON.tick; label = 'Added'; disabled = true; }
     else if (job && job.state === 'failed') { cls = 'btn retry'; html = ICON.again; label = 'Retry'; }
     else if (inLib) { cls = 'btn done'; html = ICON.tick; label = 'In library'; disabled = true; }
     if (item.kind === 'album' && !job && !inLib) label = 'Add album';
+    if (pendingAdd.has(row.dataset.k)) { cls = 'btn working'; html = ''; label = 'Starting'; disabled = true; }
     const sig = cls + '|' + label;
     if (btn.dataset.sig !== sig) {
       btn.className = cls; btn.disabled = disabled; btn.innerHTML = html; btn.appendChild(document.createTextNode(label)); btn.dataset.sig = sig;
@@ -494,6 +707,7 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
   function renderJobs() {
     const box = $('jobs');
     $('jobsBox').hidden = jobs.length === 0;
+    $('jobsCount').textContent = jobs.length ? String(jobs.length) : '';
     $('clearDone').hidden = !jobs.some(j => j.state !== 'working');
     const keep = new Set();
     for (const j of jobs) {
@@ -505,11 +719,12 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
         row.appendChild(info);
         const btn = el('button', 'btn'); btn.type = 'button'; row.appendChild(btn);
         const bar = el('div', 'bar'); bar.appendChild(el('i')); row.appendChild(bar);
-        btn.addEventListener('click', () => { const jj = jobs.find(x => 'job' + x.id === k); if (jj && jj.state === 'failed') retry(jj.id); });
+        btn.addEventListener('click', () => { const jj = jobs.find(x => 'job' + x.id === k); if (jj && jj.state === 'failed') retry(jj.id, btn); });
       }
       row.querySelector('.title').textContent = j.title + (j.artist ? ' · ' + j.artist : '');
-      row.querySelector('.meta').textContent = j.state === 'working' ? j.label + ' · ' + j.source : j.label;
-      row.querySelector('.meta').style.color = j.state === 'ready' ? 'var(--green)' : j.state === 'failed' ? 'var(--red)' : '';
+      const meta = row.querySelector('.meta');
+      meta.textContent = j.state === 'working' ? j.label + ' · ' + j.source : j.label;
+      meta.className = 'meta' + (j.state === 'ready' ? ' ok' : j.state === 'failed' ? ' err' : '');
       setButton(row.querySelector('.btn'), row, { title: j.title, kind: j.kind }, j, false);
       box.appendChild(row);
     }
@@ -533,21 +748,23 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
     if (jobs.some(j => j.state === 'working')) jobsTimer = setTimeout(pollJobs, 1500);
   }
 
-  async function addItem(item) {
+  // A second tap while an add is starting does nothing.
+  const pendingAdd = new Set();
+  async function addItem(k) {
+    if (pendingAdd.has(k)) return;
+    pendingAdd.add(k); renderResults();
     try {
-      const r = await api('/api/add', { search: current, result: item.resultId });
-      if (!r.ok) { toastProblem(r.error || 'Could not add that.'); return; }
-    } catch { toastProblem('The laptop did not answer. Try again.'); return; }
-    pollJobs();
+      const r = await api('/api/add', { search: current, result: k });
+      if (!r.ok) toastProblem(r.error || 'Could not add that.');
+    } catch { toastProblem(navigator.onLine ? 'The laptop did not answer. Try again.' : 'You are offline. Try again when you are back online.'); }
+    await pollJobs();
+    pendingAdd.delete(k); renderResults();
   }
-  async function retry(id) {
+  async function retry(id, btn) {
+    if (btn) btn.disabled = true;
     try { const r = await api('/api/retry', { job: id }); if (!r.ok) toastProblem(r.error || 'Could not start it again.'); } catch { toastProblem('The laptop did not answer.'); }
+    if (btn) btn.dataset.sig = '';
     pollJobs();
-  }
-  function toastProblem(text) {
-    const t = $('toast'); t.querySelector('.tick').style.borderColor = 'var(--red)'; t.querySelector('.tick').style.color = 'var(--red)';
-    toast(text);
-    setTimeout(() => { t.querySelector('.tick').style.borderColor = ''; t.querySelector('.tick').style.color = ''; }, 5400);
   }
   $('clearDone').addEventListener('click', async () => {
     const ids = jobs.filter(j => j.state !== 'working').map(j => j.id);
@@ -556,7 +773,7 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
   });
 
   // ---------- results ----------
-  let current = 0, snap = null, searchTimer = 0, lastQuery = '';
+  let current = 0, snap = null, searchTimer = 0, lastQuery = '', searching = false;
 
   function chipsFor(item) {
     const c = [];
@@ -566,10 +783,18 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
     if (item.duration) c.push([item.duration, '']);
     return c;
   }
+  function filtered(list, kind) {
+    let a = list || [];
+    if (kind === 'video' && get('f.yt') === 'off') return [];
+    if (get('f.lossless') === 'on') a = a.filter(i => i.lossless);
+    if (get('f.hideLib') === 'on') a = a.filter(i => !i.inLibrary);
+    return a;
+  }
 
   function renderList(boxId, items, kind) {
     const box = $(boxId); const keep = new Set();
     $(boxId + 'Box').hidden = items.length === 0;
+    $(boxId + 'Count').textContent = items.length ? String(items.length) : '';
     for (const raw of items) {
       const item = Object.assign({ kind }, raw);
       const k = item.resultId; keep.add(k);
@@ -583,7 +808,7 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
         const bar = el('div', 'bar'); bar.appendChild(el('i')); row.appendChild(bar);
         btn.addEventListener('click', () => {
           const j = jobFor(k);
-          if (j && j.state === 'failed') retry(j.id); else if (!j) addItem({ resultId: k });
+          if (j && j.state === 'failed') retry(j.id, btn); else if (!j) addItem(k);
         });
       }
       row.querySelector('.title').textContent = item.title || 'Unknown';
@@ -598,26 +823,33 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
     for (const r of [...box.children]) if (!keep.has(r.dataset.k)) r.remove();
   }
 
+  let shown = 0, total = 0;
   function renderResults() {
-    if (!snap) { renderList('songs', [], 'song'); renderList('albums', [], 'album'); renderList('videos', [], 'video'); return; }
-    renderList('songs', snap.songs || [], 'song');
-    renderList('albums', snap.albums || [], 'album');
-    renderList('videos', snap.videos || [], 'video');
+    const s = snap || {};
+    const songs = filtered(s.songs, 'song'), albums = filtered(s.albums, 'album'), videos = filtered(s.videos, 'video');
+    renderList('songs', songs, 'song'); renderList('albums', albums, 'album'); renderList('videos', videos, 'video');
+    shown = songs.length + albums.length + videos.length;
+    total = (s.songs || []).length + (s.albums || []).length + (s.videos || []).length;
+    $('filters').hidden = !snap;
+    $('skel').hidden = !(searching && shown === 0);
+    renderSettings();
   }
 
   function describe() {
     if (!snap) return;
     const busy = snap.peersBusy || snap.ytBusy;
-    const n = (snap.songs || []).length + (snap.albums || []).length + (snap.videos || []).length;
+    const hidden = total - shown;
+    const more = hidden > 0 ? ', ' + hidden + ' hidden by filters' : '';
     const list = [];
     if (snap.asleep) {
       status('Waking the tower', true);
       list.push({ kind: 'warn', title: 'The tower is asleep', text: 'Waking it now. This search runs again by itself once it is up, in about a minute.' });
     } else if (busy) {
-      status(n ? 'Still looking, ' + n + ' found so far' : 'Looking on Soulseek and YouTube', true);
+      status(total ? 'Still looking, ' + shown + ' found so far' + more : 'Looking on Soulseek and YouTube', true);
     } else {
-      status(n ? n + ' found. Tap Add on the one you want.' : 'Nothing found.', false);
-      if (!n) list.push({ title: 'Nothing found', text: 'Try fewer words, or just the artist and song name.' });
+      status(shown ? shown + ' found' + more + '. Tap Add on the one you want.' : total ? 'Nothing left after the filters' + more + '.' : 'Nothing found.', false);
+      if (!total) list.push({ title: 'Nothing found', text: 'Try fewer words, or just the artist and song name.' });
+      else if (!shown) list.push({ title: 'The filters hide everything', text: 'Tap a lit filter above to turn it off.' });
     }
     if (snap.problem) list.push({ kind: 'bad', title: 'Soulseek trouble', text: snap.problem + ' YouTube results still show below.' });
     notes(list);
@@ -628,12 +860,14 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
     try {
       const r = await api('/api/search?id=' + id);
       if (id !== current) return;
-      if (!r.ok) { status('That search expired. Search again.', false); return; }
-      snap = r; renderResults(); describe();
-      if (r.asleep) { waitForTower(); return; }
+      if (!r.ok) { searching = false; renderResults(); status('That search expired. Search again.', false); return; }
+      snap = r;
+      searching = !!(r.peersBusy || r.ytBusy);
+      renderResults(); describe();
+      if (r.asleep) { searching = false; renderResults(); waitForTower(); return; }
       if (r.peersBusy || r.ytBusy || !r.libDone) setTimeout(() => pollSearch(id), 1000);
     } catch {
-      status('The laptop did not answer. Trying again.', true);
+      status(navigator.onLine ? 'The laptop did not answer. Trying again.' : 'Offline. Trying again when you are back.', true);
       setTimeout(() => pollSearch(id), 2500);
     }
   }
@@ -642,38 +876,121 @@ footer a:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(137 180 250 / 
   function waitForTower() {
     clearTimeout(towerTimer);
     towerTimer = setTimeout(async () => {
-      try { const s = await api('/api/status'); if (s.tower) { run(lastQuery, true); return; } } catch {}
+      try { const s = await api('/api/status'); if (s.tower) { run(lastQuery, true, true); return; } } catch {}
       waitForTower();
     }, 5000);
   }
 
-  async function run(q, force) {
-    q = q.trim();
-    if (q.length < 2) return;
-    if (!force && norm(q) === norm(lastQuery) && snap) return;
-    lastQuery = q; clearTimeout(towerTimer);
-    status('Looking on Soulseek and YouTube', true); notes([]);
-    try {
-      const r = await api('/api/search', { q });
-      if (!r.ok) { status(r.error || 'Could not search.', false); return; }
-      current = r.id; snap = null; renderResults();
-      pollSearch(r.id);
-    } catch { status('The laptop did not answer. Try again.', false); }
+  // ---------- address bar (?q=) and back button ----------
+  const urlQuery = () => new URLSearchParams(location.search).get('q') || '';
+  function setUrl(q, typed) {
+    if (urlQuery() === (q || '')) return;
+    const url = q ? '?q=' + encodeURIComponent(q) : location.pathname;
+    if (typed && urlQuery()) history.replaceState({ q }, '', url); else history.pushState({ q }, '', url);
   }
 
+  async function run(q, force, fromHistory, typed) {
+    q = (q || '').trim();
+    if (q.length < 2) return;
+    if (!force && norm(q) === norm(lastQuery) && snap) return;
+    lastQuery = q; clearTimeout(towerTimer); hideTip();
+    if (!fromHistory) setUrl(q, typed);
+    document.title = q + ' · Music Search';
+    status('Looking on Soulseek and YouTube', true); notes([]);
+    current = 0; snap = null; searching = true; renderResults(); renderRecent();
+    try {
+      const r = await api('/api/search', { q });
+      if (!r.ok) { searching = false; renderResults(); status(r.error || 'Could not search.', false); return; }
+      current = r.id; remember(q);
+      pollSearch(r.id);
+    } catch {
+      searching = false; renderResults();
+      status(navigator.onLine ? 'The laptop did not answer. Try again.' : 'You are offline.', false);
+    }
+  }
+
+  function resetSearch(push) {
+    input.value = ''; syncClear(); clearTimeout(searchTimer); clearTimeout(towerTimer);
+    current = 0; snap = null; lastQuery = ''; searching = false;
+    renderResults(); notes([HELP]); renderRecent(); status('Search for a song, then tap Add.', false);
+    document.title = 'Music Search';
+    if (push) setUrl('', false);
+  }
+
+  // ---------- recent searches ----------
+  function recentList() { try { const l = JSON.parse(store.get('recentList', '[]')); return Array.isArray(l) ? l.filter(x => typeof x === 'string') : []; } catch { return []; } }
+  function remember(q) {
+    if (get('recent') !== 'on') return;
+    const l = recentList().filter(x => norm(x) !== norm(q)); l.unshift(q);
+    store.set('recentList', JSON.stringify(l.slice(0, 8)));
+  }
+  function renderRecent() {
+    const l = get('recent') === 'on' ? recentList() : [];
+    $('recentBox').hidden = !(l.length && !snap && !searching && !input.value.trim());
+    $('recent').replaceChildren(...l.map(q => {
+      const b = el('button', 'pill', q); b.type = 'button'; b.dataset.tip = 'Search for ' + q;
+      b.addEventListener('click', () => { input.value = q; syncClear(); run(q, true); });
+      return b;
+    }));
+  }
+  $('clearRecent').addEventListener('click', () => {
+    const before = store.get('recentList', '[]');
+    store.del('recentList'); renderRecent();
+    toast('Recent searches cleared.', 'Tap here within 5 seconds to bring them back.');
+    const undo = () => { store.set('recentList', before); renderRecent(); $('toast').classList.remove('show'); };
+    $('toast').addEventListener('click', undo, { once: true });
+    setTimeout(() => $('toast').removeEventListener('click', undo), 5200);
+  });
+
+  // ---------- filters ----------
+  $('filters').addEventListener('click', e => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    store.set(b.dataset.f, get(b.dataset.f) === 'on' ? 'off' : 'on');
+    renderResults(); describe();
+  });
+
+  // ---------- typing ----------
   const input = $('q');
   function syncClear() { $('form').classList.toggle('has-text', input.value.length > 0); }
   input.addEventListener('input', () => {
-    syncClear(); clearTimeout(searchTimer);
-    if (input.value.trim().length >= 2) searchTimer = setTimeout(() => run(input.value), 900);
+    syncClear(); clearTimeout(searchTimer); renderRecent();
+    if (get('auto') === 'on' && input.value.trim().length >= 2) searchTimer = setTimeout(() => run(input.value, false, false, true), parseInt(get('delay'), 10) || 900);
   });
   $('form').addEventListener('submit', e => { e.preventDefault(); clearTimeout(searchTimer); input.blur(); run(input.value, true); });
-  $('clear').addEventListener('click', () => {
-    input.value = ''; syncClear(); clearTimeout(searchTimer); clearTimeout(towerTimer);
-    current = 0; snap = null; lastQuery = ''; renderResults(); notes([]); status('Search for a song, then tap Add.', false); input.focus();
+  $('clear').addEventListener('click', () => { resetSearch(true); input.focus(); });
+
+  addEventListener('popstate', () => {
+    const q = urlQuery();
+    input.value = q; syncClear();
+    if (q) run(q, true, true); else resetSearch(false);
   });
 
-  notes([{ title: 'How it works', text: 'Type a song or artist. Tap Add and it downloads to your library. You get a notice when it is ready to play in Amperfy.' }]);
+  // ---------- keys ----------
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      hideTip();
+      if (!$('sheet').hidden) { e.preventDefault(); closeSheet(); return; }
+      if (document.activeElement === input && input.value) { e.preventDefault(); resetSearch(true); }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const a = document.activeElement;
+    if (a && (a.matches('input, textarea') || a.isContentEditable)) return;
+    if (!$('sheet').hidden) return;
+    if (e.key === '/') { e.preventDefault(); input.focus(); input.select(); }
+    else if (e.key === ',') { e.preventDefault(); openSheet(); }
+  });
+
+  // ---------- offline ----------
+  function netNote() { $('offline').hidden = navigator.onLine; }
+  addEventListener('offline', netNote);
+  addEventListener('online', () => { netNote(); pollJobs(); if (lastQuery && !snap) run(lastQuery, true, true); });
+  netNote();
+
+  // ---------- start ----------
+  const q0 = urlQuery();
+  if (q0) { input.value = q0; syncClear(); history.replaceState({ q: q0 }, '', location.href); run(q0, true, true); }
+  else { notes([HELP]); renderRecent(); }
   pollJobs();
 })();
 </script>
