@@ -62,7 +62,7 @@ If you used Dopamine before, the first start brings over your library, plays, ra
 > Soulseek search needs [slskd](https://github.com/slskd/slskd) running on the same PC. Video search uses [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 > [!IMPORTANT]
-> This is the first release, and a full rewrite. Tell me about anything that behaves differently from what you expect.
+> This is a full rewrite. Tell me about anything that behaves differently from what you expect.
 
 <details>
 <summary><b>Build from source</b></summary>
