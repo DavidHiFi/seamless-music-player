@@ -585,7 +585,7 @@ body:has(#page:focus-visible)::after {
 .playbtn:hover .inner { background: var(--grad); color: var(--crust); }
 
 /* One heart everywhere: filled red, same as the player bar and Songs table. */
-.badge-love { color: var(--red); width: 14px; height: 14px; }
+.badge-love { color: var(--red); width: calc(16px * var(--icon-k, 1)); height: calc(16px * var(--icon-k, 1)); }
 .badge-love svg { fill: currentColor; }
 
 /* quality chip on online rows */
@@ -1321,9 +1321,8 @@ body:has(#page:focus-visible)::after {
 /* ---------- playbar ---------- */
 .playbar {
   flex: 0 0 auto;
-  padding: 0 var(--gutter) 6px;
+  padding: 0 var(--gutter) 12px;
   background: linear-gradient(transparent, rgba(17, 17, 27, 0.55) 34%);
-  border-radius: 0 0 12px 12px;
 }
 .wave-row { display: flex; align-items: center; gap: 10px; padding: 2px 2px 4px; }
 .wave-time { flex: 0 0 44px; color: var(--ov1); font-size: 11px; }
@@ -1347,10 +1346,8 @@ body:has(#page:focus-visible)::after {
 .wave-fill {
   position: absolute; inset: 0;
   border-radius: 999px;
+  right: auto; width: 0;
   background: var(--grad-90);
-  transform-origin: left center;
-  transform: scaleX(0);
-  will-change: transform;
 }
 .wave-thumb {
   position: absolute; top: 50%; left: 0;
@@ -1384,7 +1381,7 @@ body:has(#page:focus-visible)::after {
   background: linear-gradient(135deg, var(--s0), var(--s1));
   display: flex; align-items: center; justify-content: center;
   color: var(--ov0); overflow: hidden;
-  box-shadow: 0 4px 14px rgba(17, 17, 27, 0.5);
+  box-shadow: 0 2px 8px rgba(17, 17, 27, 0.35);
 }
 .np-art .ic { width: 18px; height: 18px; }
 .np-meta { min-width: 0; flex: 1; overflow: hidden; }
@@ -1395,13 +1392,13 @@ body:has(#page:focus-visible)::after {
 /* heart and stars run about a quarter bigger than before; the bar keeps its height */
 .np .iconbtn { width: 34px; height: 34px; flex: none; }
 .np.idle #loveBtn, .np.idle .rating { display: none; }
-.np .iconbtn .ic { width: 18px; height: 18px; }
+.np .iconbtn .ic { width: calc(22px * var(--icon-k, 1)); height: calc(22px * var(--icon-k, 1)); }
 
 .rating { display: flex; align-items: center; gap: 2px; margin-left: 2px; flex: none; }
 .star { width: 16px; height: 16px; color: var(--ov0); display: inline-flex; cursor: pointer; }
-.star.sm { width: 11px; height: 11px; }
-/* the play bar stars run a quarter bigger than the old 11px */
-#rating .star { width: 14px; height: 14px; }
+.star.sm { width: calc(15px * var(--icon-k, 1)); height: calc(15px * var(--icon-k, 1)); }
+/* "Heart and star size" in Appearance scales these through --icon-k */
+#rating .star { width: calc(18px * var(--icon-k, 1)); height: calc(18px * var(--icon-k, 1)); }
 .star .ic { width: 100%; height: 100%; }
 .star.on { color: var(--yellow); }
 .star.on .ic svg { fill: currentColor; }
@@ -1415,18 +1412,28 @@ body:has(#page:focus-visible)::after {
 .controls .iconbtn.big .ic { width: 22px; height: 22px; }
 
 .utils { display: flex; align-items: center; gap: 4px; }
-/* Same track as the settings sliders: a 2px resting edge, gradient on hover. */
+/* Same look as the seek bar: a thin track, the blue to mauve fill up to the
+   thumb, and the thumb always inside the track ends. JS sets --vp (0 to 1). */
 .vol {
-  -webkit-appearance: none; appearance: none; width: 92px; height: 14px; border-radius: 999px;
-  border: var(--edge-width) solid transparent;
-  background: linear-gradient(var(--crust), var(--crust)) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
-  cursor: pointer;
+  -webkit-appearance: none; appearance: none; width: 92px; height: 18px;
+  background: transparent; border: none; outline: none; cursor: pointer; margin: 0;
 }
-.vol:hover, .vol:focus-visible { background: linear-gradient(var(--crust), var(--crust)) padding-box, var(--grad) border-box; box-shadow: none; }
-.vol::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 10px; height: 10px; border-radius: 999px; background: var(--text); }
-.vol:hover::-webkit-slider-thumb { box-shadow: 0 0 6px 1px rgba(137, 180, 250, 0.6); }
-.vol:active::-webkit-slider-thumb { background: var(--mauve); }
-.vol::-moz-range-thumb { width: 10px; height: 10px; border: none; border-radius: 999px; background: var(--text); }
+.vol::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 999px;
+  background: var(--grad-90) left center / calc(6px + var(--vp, 0.64) * (100% - 12px)) 100% no-repeat, var(--s0);
+  transition: background-color 140ms ease-out;
+}
+.vol:hover::-webkit-slider-runnable-track, .vol:focus-visible::-webkit-slider-runnable-track {
+  background: var(--grad-90) left center / calc(6px + var(--vp, 0.64) * (100% - 12px)) 100% no-repeat, var(--s1);
+}
+.vol::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4px;
+  border-radius: 999px; background: var(--text);
+  box-shadow: 0 0 6px rgba(137, 180, 250, 0.45);
+  transition: transform 140ms ease-out, box-shadow 140ms ease-out;
+}
+.vol:hover::-webkit-slider-thumb, .vol:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 8px rgba(137, 180, 250, 0.7); transform: scale(1.1); }
+.vol:active::-webkit-slider-thumb { background: var(--mauve); transform: scale(1.15); }
 .vol-value {
   width: 52px; height: 24px; padding: 0 4px;
   border-radius: 7px;
@@ -1458,11 +1465,11 @@ body:has(#page:focus-visible)::after {
 .np-bg { position: absolute; inset: 0; overflow: hidden; z-index: 0; }
 .np-bg img {
   width: 100%; height: 100%; object-fit: cover;
-  /* "Blur amount" (16-30) drives this: half, so the default 22 keeps the old 10px look */
-  filter: blur(calc(var(--blur) * 0.5)) brightness(0.55) saturate(1.15);
+  /* "Blur amount" drives this straight 1:1, so the slider visibly changes the cover */
+  filter: blur(var(--blur)) brightness(0.55) saturate(1.15);
   transform: scale(1.08);
 }
-.np-tint { position: absolute; inset: 0; z-index: 1; background: linear-gradient(rgba(17, 17, 27, 0.25), rgba(17, 17, 27, 0.55)); }
+.np-tint { position: absolute; inset: 0; z-index: 1; background: linear-gradient(rgba(17, 17, 27, 0.72), rgba(17, 17, 27, 0.55)); }
 .np-head {
   position: relative; z-index: 3;
   display: flex; align-items: center; gap: 10px;

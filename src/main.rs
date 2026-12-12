@@ -1762,9 +1762,9 @@ fn main() {
             Event::WindowEvent { window_id, event: WindowEvent::Focused(true), .. }
                 if window_id == window.id() =>
             {
-                // Windows can drop the blur on a focus change; put it back
-                // once things settle (one call, not one per event).
-                glass_at = Some(Instant::now() + Duration::from_millis(60));
+                // Nothing to redo: the glass holds through focus changes, and
+                // rebuilding it here flashed the whole window on every click
+                // into or out of the app (owner, 2026-12-12).
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. }
                 if window_id == window.id() =>

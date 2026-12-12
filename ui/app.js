@@ -570,6 +570,7 @@ function applySettings() {
   r.style.setProperty("--font", `"${fam}", monospace`);
   r.style.setProperty("--enh-font-weight", String(ap.fontWeight || 500));
   r.style.setProperty("--blur", (ap.blur || 22) + "px");
+  r.style.setProperty("--icon-k", String((Number(ap.iconSize) || 100) / 100));
   const mo = st.motion || {};
   const g = st._motion || {};
   const LEVELS = ["veryquick", "quick", "normal", "relaxed", "slow"];
@@ -2278,8 +2279,10 @@ async function screenSettings(root, token) {
     [[400, "Regular"], [500, "Medium"], [600, "Semi bold"], [700, "Bold"]].map(([w, l]) => ({ label: l, value: w })),
     () => Number((st.appearance || {}).fontWeight) || 500,
     (v) => setSetting("appearance.fontWeight", v), 196)));
-  ap.appendChild(srow("Blur amount", "How strong the frosted glass is", mkSlider(16, 30, 1,
+  ap.appendChild(srow("Blur amount", "How soft the now playing cover looks", mkSlider(4, 30, 1,
     () => ap0.blur || 22, (v) => setSetting("appearance.blur", v), " px")));
+  ap.appendChild(srow("Heart and star size", "How big the heart and stars are in the play bar and song lists", mkSlider(80, 150, 5,
+    () => Number(ap0.iconSize) || 100, (v) => setSetting("appearance.iconSize", v), "%")));
   ap.appendChild(srow("Zoom", "Ctrl with plus, minus or 0", mkSlider(50, 200, 10,
     () => Math.round(zoomNow() * 100), (v) => setZoom(v / 100), "%")));
   ap.appendChild(srow("Title bar", "Windows bar or the app's own bar", mkCombo(
@@ -2763,6 +2766,7 @@ function updatePlaybar() {
   setIf($("#volBtn"), icon(p.volume === 0 ? "mute" : "volume"));
   const volumePercent = Math.round((p.volume || 0) * 100);
   if (document.activeElement !== $("#volSlider")) $("#volSlider").value = volumePercent;
+  volFill();
   if (document.activeElement !== $("#volValue")) $("#volValue").value = volumePercent + "%";
   $("#volSlider").setAttribute("aria-valuetext", volumePercent + "%");
   tipIf($("#volSlider"), "Volume, " + volumePercent + "%");
@@ -2799,11 +2803,15 @@ function livePosition() {
   const dt = (performance.now() - posAnchor.at) / 1000;
   return Math.min(p.duration, Math.max(0, posAnchor.pos + dt * (p.speed || 1)));
 }
+function volFill() {
+  const sl = $("#volSlider");
+  if (sl) sl.style.setProperty("--vp", String((Number(sl.value) || 0) / 100));
+}
 function renderProgress(pos) {
   const dur = S.player.duration || 0;
   const ratio = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
   const fill = $("#waveFill");
-  if (fill) fill.style.transform = `scaleX(${ratio})`;
+  if (fill) fill.style.width = (ratio * 100) + "%";
   const thumb = $("#waveThumb");
   if (thumb) {
     // The thumb centres on the position, so at the very start or end it
@@ -3347,6 +3355,7 @@ function wireControls() {
     S.player.volume = v / 100;
     const sl = $("#volSlider");
     sl.value = v;
+    volFill();
     sl.setAttribute("aria-valuetext", v + "%");
     sl.title = "Volume, " + v + "%";
     if (document.activeElement !== $("#volValue")) $("#volValue").value = v + "%";
@@ -3356,7 +3365,7 @@ function wireControls() {
   };
   const volNow = () => Math.round((S.player.volume || 0) * 100);
   const volStep = (up) => setVolume(up ? Math.floor(volNow() / 5) * 5 + 5 : Math.ceil(volNow() / 5) * 5 - 5);
-  $("#volSlider").addEventListener("input", (e) => setVolume(e.target.value));
+  $("#volSlider").addEventListener("input", (e) => { volFill(); setVolume(e.target.value); });
   $("#volSlider").addEventListener("keydown", (e) => {
     const up = e.key === "ArrowUp" || e.key === "ArrowRight" || e.key === "PageUp";
     const down = e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "PageDown";
