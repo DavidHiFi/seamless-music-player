@@ -15,8 +15,9 @@ use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::ToSocketAddrs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,16 +32,21 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------------------
 // Settings: %LOCALAPPDATA%\music-search-phone\settings.json
+// Overridable via MSP_* environment variables and CLI flags.
 // ---------------------------------------------------------------------------
 
 /// Everything that differs between machines lives here, so moving the page to
-/// another laptop or tower is an edit to one file, not a rebuild. A missing
-/// file or key falls back to the default: the app always starts. Delete the
-/// file to go back to all defaults.
+/// another laptop or tower is a config edit (or env/CLI override), not a
+/// rebuild. A missing file or key falls back to the default: the app always
+/// starts. Run with `--reset-settings` (or delete the file) to go back to all
+/// defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Settings {
     /// Where the page listens. Only this laptop reaches it.
     listen: String,
-    /// The tower on the home network, and the Windows user ssh logs in as there.
+    /// The tower host (IP or hostname), and the optional ssh username.
+    /// Empty `ssh_user` lets OpenSSH pick the user from `~/.ssh/config` or the
+    /// current Windows account.
     tower_host: String,
     ssh_user: String,
     /// The ssh program, the tower's yt-dlp, and where YouTube downloads land.
@@ -50,38 +56,185 @@ struct Settings {
     yt_temp: String,
     /// slskd on the tower, the wake relay on this laptop, Navidrome here.
     slskd_port: u16,
+    slskd_user: String,
     wake_url: String,
     navidrome: String,
+    navidrome_user: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             listen: "127.0.0.1:8332".into(),
-            tower_host: "192.168.0.11".into(),
-            ssh_user: "localuser".into(),
+            tower_host: "127.0.0.1".into(),
+            ssh_user: String::new(),
             ssh_exe: r"C:\Windows\System32\OpenSSH\ssh.exe".into(),
-            yt_dlp: r"C:\Users\localuser\AppData\Local\Programs\Python\Python313\Scripts\yt-dlp.exe".into(),
-            yt_folder: r"G:\Music\Downloads\YouTube".into(),
-            yt_temp: r"G:\Music Downloads\Incomplete".into(),
+            yt_dlp: "yt-dlp.exe".into(),
+            yt_folder: r"Music\Downloads\YouTube".into(),
+            yt_temp: r"Music\Downloads\Incomplete".into(),
             slskd_port: 5030,
+            slskd_user: "music".into(),
             wake_url: "http://127.0.0.1:8899/wake?machine=tower".into(),
             navidrome: "http://127.0.0.1:4533/rest".into(),
+            navidrome_user: "music".into(),
         }
     }
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct CliOptions {
+    config: Option<PathBuf>,
+    listen: Option<String>,
+    tower_host: Option<String>,
+    ssh_user: Option<String>,
+    ssh_exe: Option<String>,
+    yt_dlp: Option<String>,
+    yt_folder: Option<String>,
+    yt_temp: Option<String>,
+    slskd_port: Option<u16>,
+    slskd_user: Option<String>,
+    wake_url: Option<String>,
+    navidrome: Option<String>,
+    navidrome_user: Option<String>,
+    reset_settings: bool,
+    print_settings: bool,
+    help: bool,
+}
+
+const USAGE: &str = "\
+music-search-phone [OPTIONS]
+
+Settings load in order: defaults < settings.json < MSP_* env vars < CLI flags.
+
+Options:
+  --config <path>          Path to settings.json (env: MSP_CONFIG)
+  --listen <host:port>     HTTP listen address (env: MSP_LISTEN)
+  --tower-host <host>      Tower IP or hostname (env: MSP_TOWER_HOST)
+  --ssh-user <user>        SSH username on the tower; empty uses ssh config (env: MSP_SSH_USER)
+  --ssh-exe <path>         Path to ssh.exe (env: MSP_SSH_EXE)
+  --yt-dlp <path>          yt-dlp command or path on the tower (env: MSP_YT_DLP)
+  --yt-folder <path>       YouTube download folder on the tower (env: MSP_YT_FOLDER)
+  --yt-temp <path>         yt-dlp temp folder on the tower (env: MSP_YT_TEMP)
+  --slskd-port <port>      slskd API port on the tower (env: MSP_SLSKD_PORT)
+  --slskd-user <user>      slskd username (env: MSP_SLSKD_USER)
+  --wake-url <url>         Wake relay URL; empty disables wake calls (env: MSP_WAKE_URL)
+  --navidrome <url>        Navidrome Subsonic API base URL (env: MSP_NAVIDROME)
+  --navidrome-user <user>  Navidrome username (env: MSP_NAVIDROME_USER)
+  --reset-settings         Overwrite settings.json with defaults and exit
+  --print-settings         Print effective settings as JSON and exit
+  -h, --help               Show this help text and exit
+";
+
+fn parse_port(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let p: u16 = trimmed.parse().map_err(|_| format!("invalid slskd port '{trimmed}': expected 1..=65535"))?;
+    if p == 0 {
+        return Err("invalid slskd port '0': expected 1..=65535".into());
+    }
+    Ok(p)
+}
+
+fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
+    let mut cli = CliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg.as_str(), None),
+        };
+        let next_val = |flag: &str, inline: Option<&str>, i: &mut usize| -> Result<String, String> {
+            if let Some(v) = inline {
+                Ok(v.to_string())
+            } else if *i + 1 < args.len() {
+                *i += 1;
+                Ok(args[*i].clone())
+            } else {
+                Err(format!("missing value for {flag}"))
+            }
+        };
+        let non_empty = |flag: &str, v: String| -> Result<String, String> {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                Err(format!("{flag} cannot be empty"))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        };
+        match flag {
+            "-h" | "--help" => cli.help = true,
+            "--reset-settings" => cli.reset_settings = true,
+            "--print-settings" => cli.print_settings = true,
+            "--config" => {
+                let v = non_empty(flag, next_val(flag, inline_val, &mut i)?)?;
+                cli.config = Some(PathBuf::from(v));
+            }
+            "--listen" => cli.listen = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--tower-host" => cli.tower_host = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--ssh-user" => cli.ssh_user = Some(next_val(flag, inline_val, &mut i)?.trim().to_string()),
+            "--ssh-exe" => cli.ssh_exe = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--yt-dlp" => cli.yt_dlp = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--yt-folder" => cli.yt_folder = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--yt-temp" => cli.yt_temp = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--slskd-port" => {
+                let raw = next_val(flag, inline_val, &mut i)?;
+                cli.slskd_port = Some(parse_port(&raw)?);
+            }
+            "--slskd-user" => cli.slskd_user = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--wake-url" => cli.wake_url = Some(next_val(flag, inline_val, &mut i)?.trim().to_string()),
+            "--navidrome" => cli.navidrome = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            "--navidrome-user" => cli.navidrome_user = Some(non_empty(flag, next_val(flag, inline_val, &mut i)?)?),
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(cli)
+}
+
 impl Settings {
+    fn formatted_host(&self) -> String {
+        if self.tower_host.contains(':') && !self.tower_host.starts_with('[') {
+            format!("[{}]", self.tower_host)
+        } else {
+            self.tower_host.clone()
+        }
+    }
+
     fn slskd_api(&self) -> String {
-        format!("http://{}:{}/api/v0", self.tower_host, self.slskd_port)
+        format!("http://{}:{}/api/v0", self.formatted_host(), self.slskd_port)
     }
 
     fn slskd_addr(&self) -> String {
-        format!("{}:{}", self.tower_host, self.slskd_port)
+        format!("{}:{}", self.formatted_host(), self.slskd_port)
     }
 
     fn ssh_target(&self) -> String {
-        format!("{}@{}", self.ssh_user, self.tower_host)
+        if self.ssh_user.is_empty() {
+            self.tower_host.clone()
+        } else {
+            format!("{}@{}", self.ssh_user, self.tower_host)
+        }
+    }
+
+    fn navidrome_base(&self) -> &str {
+        self.navidrome.trim_end_matches('/')
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "listen": self.listen,
+            "tower_host": self.tower_host,
+            "ssh_user": self.ssh_user,
+            "ssh_exe": self.ssh_exe,
+            "yt_dlp": self.yt_dlp,
+            "yt_folder": self.yt_folder,
+            "yt_temp": self.yt_temp,
+            "slskd_port": self.slskd_port,
+            "slskd_user": self.slskd_user,
+            "wake_url": self.wake_url,
+            "navidrome": self.navidrome,
+            "navidrome_user": self.navidrome_user,
+        })
     }
 
     /// One key at a time, each checked on its own: a bad value keeps its
@@ -94,68 +247,150 @@ impl Settings {
                 }
             }
         }
+        fn opt_text(v: &Value, key: &str, slot: &mut String) {
+            if let Some(s) = v[key].as_str() {
+                *slot = s.trim().to_string();
+            }
+        }
         text(v, "listen", &mut self.listen);
         text(v, "tower_host", &mut self.tower_host);
-        text(v, "ssh_user", &mut self.ssh_user);
+        opt_text(v, "ssh_user", &mut self.ssh_user);
         text(v, "ssh_exe", &mut self.ssh_exe);
         text(v, "yt_dlp", &mut self.yt_dlp);
         text(v, "yt_folder", &mut self.yt_folder);
         text(v, "yt_temp", &mut self.yt_temp);
-        text(v, "wake_url", &mut self.wake_url);
+        text(v, "slskd_user", &mut self.slskd_user);
+        opt_text(v, "wake_url", &mut self.wake_url);
         text(v, "navidrome", &mut self.navidrome);
+        text(v, "navidrome_user", &mut self.navidrome_user);
         if let Some(p) = v["slskd_port"].as_u64() {
             if (1..=65535).contains(&p) {
                 self.slskd_port = p as u16;
             }
         }
     }
+
+    /// Environment overrides (`MSP_*`), applied on top of `settings.json`.
+    fn apply_env(&mut self, get_env: impl Fn(&str) -> Option<String>) {
+        let mut text = |key: &str, slot: &mut String| {
+            if let Some(s) = get_env(key) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    *slot = t.to_string();
+                }
+            }
+        };
+        let mut opt_text = |key: &str, slot: &mut String| {
+            if let Some(s) = get_env(key) {
+                *slot = s.trim().to_string();
+            }
+        };
+        text("MSP_LISTEN", &mut self.listen);
+        text("MSP_TOWER_HOST", &mut self.tower_host);
+        opt_text("MSP_SSH_USER", &mut self.ssh_user);
+        text("MSP_SSH_EXE", &mut self.ssh_exe);
+        text("MSP_YT_DLP", &mut self.yt_dlp);
+        text("MSP_YT_FOLDER", &mut self.yt_folder);
+        text("MSP_YT_TEMP", &mut self.yt_temp);
+        text("MSP_SLSKD_USER", &mut self.slskd_user);
+        opt_text("MSP_WAKE_URL", &mut self.wake_url);
+        text("MSP_NAVIDROME", &mut self.navidrome);
+        text("MSP_NAVIDROME_USER", &mut self.navidrome_user);
+        if let Some(raw) = get_env("MSP_SLSKD_PORT") {
+            if let Ok(p) = parse_port(&raw) {
+                self.slskd_port = p;
+            }
+        }
+    }
+
+    /// CLI flag overrides, applied last.
+    fn apply_cli(&mut self, cli: &CliOptions) {
+        if let Some(v) = &cli.listen { self.listen = v.clone(); }
+        if let Some(v) = &cli.tower_host { self.tower_host = v.clone(); }
+        if let Some(v) = &cli.ssh_user { self.ssh_user = v.clone(); }
+        if let Some(v) = &cli.ssh_exe { self.ssh_exe = v.clone(); }
+        if let Some(v) = &cli.yt_dlp { self.yt_dlp = v.clone(); }
+        if let Some(v) = &cli.yt_folder { self.yt_folder = v.clone(); }
+        if let Some(v) = &cli.yt_temp { self.yt_temp = v.clone(); }
+        if let Some(v) = cli.slskd_port { self.slskd_port = v; }
+        if let Some(v) = &cli.slskd_user { self.slskd_user = v.clone(); }
+        if let Some(v) = &cli.wake_url { self.wake_url = v.clone(); }
+        if let Some(v) = &cli.navidrome { self.navidrome = v.clone(); }
+        if let Some(v) = &cli.navidrome_user { self.navidrome_user = v.clone(); }
+    }
 }
 
-fn settings_path() -> PathBuf {
-    local_app_data().join("music-search-phone").join("settings.json")
+fn app_data_dir(get_env: &impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(d) = get_env("MSP_DATA_DIR").filter(|v| !v.trim().is_empty()) {
+        return PathBuf::from(d.trim());
+    }
+    get_env("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("music-search-phone")
 }
 
-/// Read the settings file. Missing: the defaults are written there so they
-/// can be edited. Corrupt: the file is kept (it may be fixable) and the app
-/// runs on the defaults.
-fn load_settings() -> Settings {
-    let path = settings_path();
+fn resolve_settings_path(cli: &CliOptions, get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(p) = &cli.config {
+        return p.clone();
+    }
+    if let Some(p) = get_env("MSP_CONFIG").filter(|v| !v.trim().is_empty()) {
+        return PathBuf::from(p.trim());
+    }
+    app_data_dir(&get_env).join("settings.json")
+}
+
+/// Write `settings.json` atomically via a sibling temp file, so a crash never
+/// leaves a truncated config behind.
+fn write_settings_to(path: &Path, s: &Settings) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let body = serde_json::to_string_pretty(&s.to_json()).unwrap_or_default() + "\n";
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body.as_bytes())?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn reset_settings_at(path: &Path) -> std::io::Result<Settings> {
+    let s = Settings::default();
+    write_settings_to(path, &s)?;
+    Ok(s)
+}
+
+/// Read the settings file, then layer env vars and CLI flags on top.
+/// Missing file: defaults are written there so they can be edited.
+/// Corrupt file: kept intact (it may be fixable) while the app runs on defaults.
+fn load_settings_from(path: &Path, cli: &CliOptions, get_env: impl Fn(&str) -> Option<String>) -> Settings {
     let mut s = Settings::default();
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) => s.apply(&v),
             Err(e) => log(&format!("settings.json is not valid JSON ({e}); using the defaults")),
         },
-        Err(_) => write_settings(&s),
+        Err(_) => {
+            let _ = write_settings_to(path, &s);
+        }
     }
+    s.apply_env(get_env);
+    s.apply_cli(cli);
     s
-}
-
-fn write_settings(s: &Settings) {
-    let path = settings_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let json = json!({
-        "listen": s.listen,
-        "tower_host": s.tower_host,
-        "ssh_user": s.ssh_user,
-        "ssh_exe": s.ssh_exe,
-        "yt_dlp": s.yt_dlp,
-        "yt_folder": s.yt_folder,
-        "yt_temp": s.yt_temp,
-        "slskd_port": s.slskd_port,
-        "wake_url": s.wake_url,
-        "navidrome": s.navidrome,
-    });
-    let body = serde_json::to_string_pretty(&json).unwrap_or_default();
-    let _ = std::fs::write(&path, body + "\n");
 }
 
 static SETTINGS: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
 
 fn cfg() -> &'static Settings {
-    SETTINGS.get_or_init(load_settings)
+    SETTINGS.get_or_init(|| {
+        let cli = CliOptions::default();
+        let path = resolve_settings_path(&cli, |k| std::env::var(k).ok());
+        load_settings_from(&path, &cli, |k| std::env::var(k).ok())
+    })
 }
 
 const PARALLEL_PEERS: usize = 3;
@@ -183,7 +418,7 @@ fn local_app_data() -> PathBuf {
 }
 
 fn log(msg: &str) {
-    let dir = local_app_data().join("music-search-phone");
+    let dir = app_data_dir(&|k| std::env::var(k).ok());
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("log.txt");
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
@@ -195,7 +430,13 @@ fn log(msg: &str) {
 }
 
 fn secret(name: &str) -> Result<String, String> {
-    std::fs::read_to_string(local_app_data().join("signin-doors").join(name))
+    // Key files live in `signin-doors` under the data dir override when one is
+    // set (MSP_DATA_DIR), else directly under LOCALAPPDATA as before.
+    let base = match std::env::var("MSP_DATA_DIR") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => local_app_data(),
+    };
+    std::fs::read_to_string(base.join("signin-doors").join(name))
         .map(|s| s.trim().to_string())
         .map_err(|_| format!("key file {name} missing"))
 }
@@ -257,7 +498,7 @@ impl Slskd {
     }
 
     fn sign_in(&self) -> Result<String, String> {
-        let body = json!({ "username": "music", "password": secret("slskd.txt")? });
+        let body = json!({ "username": cfg().slskd_user, "password": secret("slskd.txt")? });
         let v = self.raw("POST", "/session", Some(&body), "")?;
         let token = v["token"].as_str().unwrap_or("").to_string();
         if token.is_empty() {
@@ -300,7 +541,11 @@ fn nav(endpoint: &str, params: &[(&str, &str)]) -> Result<Value, String> {
     let pw = secret("navidrome.txt")?;
     let salt = format!("{:x}", now_ms() ^ 0x5bd1_e995);
     let token: String = Md5::digest(format!("{pw}{salt}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    let mut url = format!("{}/{endpoint}?u=music&t={token}&s={salt}&v=1.16.1&c=music-search-phone&f=json", cfg().navidrome);
+    let mut url = format!(
+        "{}/{endpoint}?u={}&t={token}&s={salt}&v=1.16.1&c=music-search-phone&f=json",
+        cfg().navidrome_base(),
+        enc(&cfg().navidrome_user)
+    );
     for (k, v) in params {
         url.push('&');
         url.push_str(k);
@@ -356,16 +601,22 @@ fn tower_up(sh: &Shared) -> bool {
             return g.1;
         }
     }
-    let up = cfg().slskd_addr()
-        .parse()
+    let up = cfg()
+        .slskd_addr()
+        .to_socket_addrs()
         .ok()
-        .map(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(1500)).is_ok())
-        .unwrap_or(false);
+        .and_then(|mut addrs| {
+            addrs.find(|a| std::net::TcpStream::connect_timeout(a, Duration::from_millis(1500)).is_ok())
+        })
+        .is_some();
     *lock(&sh.tower) = (Instant::now(), up);
     up
 }
 
 fn wake(sh: &Shared) {
+    if cfg().wake_url.is_empty() {
+        return;
+    }
     let mut g = lock(&sh.woke);
     if g.map(|t| t.elapsed() < Duration::from_secs(180)).unwrap_or(false) {
         return;
@@ -422,11 +673,22 @@ fn ssh_ps(script: &str) -> std::io::Result<Child> {
         .spawn()
 }
 
-fn yt_args(args: &[String]) -> String {
+fn yt_args_with_prefix(yt_dlp: &str, prefix: &str, args: &[String]) -> String {
     format!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONIOENCODING='utf-8'; & {} {}",
-        psq(&cfg().yt_dlp),
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $env:PYTHONIOENCODING='utf-8'; & {}{prefix} {}",
+        psq(yt_dlp),
         args.iter().map(|a| psq(a)).collect::<Vec<_>>().join(" ")
+    )
+}
+
+fn yt_args(args: &[String]) -> String {
+    yt_args_with_prefix(&cfg().yt_dlp, "", args)
+}
+
+fn yt_fetch_script(yt_dlp: &str, args: &[String]) -> String {
+    format!(
+        "$ff=(Get-ChildItem \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\*FFmpeg*\\*\\bin\\ffmpeg.exe\" -ErrorAction SilentlyContinue | Select-Object -First 1).DirectoryName; $ffArgs=@(); if ($ff) {{ $ffArgs=@('--ffmpeg-location', $ff) }}; {}",
+        yt_args_with_prefix(yt_dlp, " @ffArgs", args)
     )
 }
 
@@ -1005,10 +1267,7 @@ fn youtube_fetch(sh: &Shared, id: u64, target: &str, tags: Option<(&str, &str)>)
         args.extend(names::tag_args(artist, title));
     }
     args.push(target.to_string());
-    let script = format!(
-        "$ff=(Get-ChildItem \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg*\\*\\bin\\ffmpeg.exe\" -ErrorAction SilentlyContinue | Select-Object -First 1).DirectoryName; {} --ffmpeg-location $ff",
-        yt_args(&args)
-    );
+    let script = yt_fetch_script(&cfg().yt_dlp, &args);
     let mut child = ssh_ps(&script).map_err(|_| "Could not reach the tower.".to_string())?;
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let reader = child.stdout.take().map(|out| {
@@ -1062,7 +1321,7 @@ fn youtube_fetch(sh: &Shared, id: u64, target: &str, tags: Option<(&str, &str)>)
         log(&format!("job {id}: youtube gave nothing: {}", lock(&last_err)));
         return Err("YouTube had nothing for this one.".into());
     };
-    let stem = path.rsplit('\\').next().unwrap_or(&path);
+    let stem = path.rsplit(['\\', '/']).next().unwrap_or(&path);
     let stem = stem.rsplit_once('.').map(|(s, _)| s).unwrap_or(stem);
     let (artist, title) = match stem.split_once(" - ") {
         Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
@@ -1214,6 +1473,40 @@ fn handle(mut rq: tiny_http::Request, sh: Arc<Shared>) {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_cli(&raw_args) {
+        Ok(c) => c,
+        Err(e) => {
+            log(&format!("bad CLI args: {e}"));
+            eprintln!("error: {e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if cli.help {
+        print!("{USAGE}");
+        return;
+    }
+    let path = resolve_settings_path(&cli, |k| std::env::var(k).ok());
+    if cli.reset_settings {
+        match reset_settings_at(&path) {
+            Ok(_) => {
+                log(&format!("settings reset to defaults at {}", path.display()));
+                println!("Reset settings to defaults at {}", path.display());
+                return;
+            }
+            Err(e) => {
+                log(&format!("failed to reset settings at {}: {e}", path.display()));
+                eprintln!("error: could not reset {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+    }
+    let settings = load_settings_from(&path, &cli, |k| std::env::var(k).ok());
+    let _ = SETTINGS.set(settings);
+    if cli.print_settings {
+        println!("{}", serde_json::to_string_pretty(&cfg().to_json()).unwrap_or_default());
+        return;
+    }
     let listen = cfg().listen.clone();
     // A bad saved address must not stop the app: fall back to the default once.
     let (server, bound) = match tiny_http::Server::http(&listen) {
@@ -1248,23 +1541,36 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("msp-test-{name}-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
 
     #[test]
-    fn defaults_keep_the_current_addresses() {
+    fn defaults_contain_no_personal_ip_or_username() {
         let s = Settings::default();
-        assert_eq!(s.ssh_target(), "localuser@192.168.0.11");
-        assert_eq!(s.slskd_api(), "http://192.168.0.11:5030/api/v0");
-        assert_eq!(s.slskd_addr(), "192.168.0.11:5030");
+        assert_eq!(s.tower_host, "127.0.0.1");
+        assert_eq!(s.ssh_user, "");
+        assert_eq!(s.ssh_target(), "127.0.0.1");
+        assert_eq!(s.slskd_api(), "http://127.0.0.1:5030/api/v0");
+        assert_eq!(s.slskd_addr(), "127.0.0.1:5030");
         assert_eq!(s.listen, "127.0.0.1:8332");
+        assert_eq!(s.yt_dlp, "yt-dlp.exe");
+        assert!(!s.yt_dlp.contains('\\') && !s.yt_dlp.contains('/'));
+        assert!(!s.yt_folder.contains(':'));
+        assert!(!s.yt_temp.contains(':'));
     }
 
     #[test]
     fn a_partial_file_keeps_the_rest_of_the_defaults() {
         let mut s = Settings::default();
-        s.apply(&json!({ "tower_host": "10.0.0.5", "slskd_port": 5040 }));
-        assert_eq!(s.tower_host, "10.0.0.5");
-        assert_eq!(s.slskd_addr(), "10.0.0.5:5040");
-        assert_eq!(s.ssh_target(), "localuser@10.0.0.5");
+        s.apply(&json!({ "tower_host": "tower.lan", "ssh_user": "alice", "slskd_port": 5040 }));
+        assert_eq!(s.tower_host, "tower.lan");
+        assert_eq!(s.slskd_addr(), "tower.lan:5040");
+        assert_eq!(s.ssh_target(), "alice@tower.lan");
         assert_eq!(s.listen, "127.0.0.1:8332");
     }
 
@@ -1273,8 +1579,8 @@ mod tests {
         let mut s = Settings::default();
         s.apply(&json!({ "slskd_port": 0, "tower_host": "  ", "ssh_user": null, "listen": 7 }));
         assert_eq!(s.slskd_port, 5030);
-        assert_eq!(s.tower_host, "192.168.0.11");
-        assert_eq!(s.ssh_user, "localuser");
+        assert_eq!(s.tower_host, "127.0.0.1");
+        assert_eq!(s.ssh_user, "");
         assert_eq!(s.listen, "127.0.0.1:8332");
     }
 
@@ -1290,14 +1596,136 @@ mod tests {
             "yt_folder": "D:/Music",
             "yt_temp": "D:/Temp",
             "slskd_port": 1234,
+            "slskd_user": "dj",
             "wake_url": "http://wake/",
-            "navidrome": "http://nav/rest",
+            "navidrome": "http://nav/rest/",
+            "navidrome_user": "listener",
         }));
         assert_eq!(s.listen, "127.0.0.1:9000");
         assert_eq!(s.ssh_target(), "someone@tower.lan");
         assert_eq!(s.slskd_api(), "http://tower.lan:1234/api/v0");
+        assert_eq!(s.slskd_user, "dj");
         assert_eq!(s.yt_folder, "D:/Music");
         assert_eq!(s.yt_temp, "D:/Temp");
-        assert_eq!(s.navidrome, "http://nav/rest");
+        assert_eq!(s.navidrome_base(), "http://nav/rest");
+        assert_eq!(s.navidrome_user, "listener");
+    }
+
+    #[test]
+    fn ipv6_host_is_bracketed_in_slskd_urls() {
+        let mut s = Settings::default();
+        s.apply(&json!({ "tower_host": "::1", "slskd_port": 5030 }));
+        assert_eq!(s.slskd_addr(), "[::1]:5030");
+        assert_eq!(s.slskd_api(), "http://[::1]:5030/api/v0");
+    }
+
+    #[test]
+    fn env_and_cli_override_settings_file_in_precedence_order() {
+        let dir = temp_dir("precedence");
+        let cfg_path = dir.join("settings.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "tower_host": "from-file.lan",
+                "ssh_user": "fileuser",
+                "slskd_port": 5031,
+                "listen": "127.0.0.1:8333"
+            }"#,
+        )
+        .unwrap();
+
+        let env: HashMap<&str, &str> = [
+            ("MSP_TOWER_HOST", "from-env.lan"),
+            ("MSP_SSH_USER", "envuser"),
+            ("MSP_SLSKD_PORT", "5032"),
+        ]
+        .into_iter()
+        .collect();
+        let cli = parse_cli(&[
+            "--tower-host".into(),
+            "from-cli.lan".into(),
+            "--slskd-port=5033".into(),
+        ])
+        .unwrap();
+
+        let s = load_settings_from(&cfg_path, &cli, |k| env.get(k).map(|v| v.to_string()));
+        assert_eq!(s.listen, "127.0.0.1:8333"); // from file
+        assert_eq!(s.ssh_user, "envuser"); // env beats file
+        assert_eq!(s.tower_host, "from-cli.lan"); // cli beats env
+        assert_eq!(s.slskd_port, 5033); // cli beats env
+        assert_eq!(s.ssh_target(), "envuser@from-cli.lan");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_settings_restores_defaults_on_disk() {
+        let dir = temp_dir("reset");
+        let cfg_path = dir.join("settings.json");
+        std::fs::write(&cfg_path, r#"{"tower_host":"custom.lan","ssh_user":"bob","slskd_port":9999}"#).unwrap();
+
+        let reset = reset_settings_at(&cfg_path).unwrap();
+        assert_eq!(reset, Settings::default());
+
+        let reloaded = load_settings_from(&cfg_path, &CliOptions::default(), |_| None);
+        assert_eq!(reloaded, Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_settings_works_with_a_bare_filename() {
+        // --config with no directory part (parent is "") must still reset.
+        let name = format!("msp-bare-test-{}-{}.json", std::process::id(), now_ms());
+        let path = PathBuf::from(&name);
+        let result = reset_settings_at(&path);
+        let reloaded = result.as_ref().ok().map(|_| load_settings_from(&path, &CliOptions::default(), |_| None));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension(format!("json.tmp.{}", std::process::id())));
+        assert!(result.is_ok(), "bare-filename reset failed");
+        assert_eq!(reloaded, Some(Settings::default()));
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_kept_and_defaults_used() {
+        let dir = temp_dir("corrupt");
+        let cfg_path = dir.join("settings.json");
+        let broken = "{ not valid json";
+        std::fs::write(&cfg_path, broken).unwrap();
+
+        let loaded = load_settings_from(&cfg_path, &CliOptions::default(), |_| None);
+        assert_eq!(loaded, Settings::default());
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_cli_handles_flags_and_rejects_bad_values() {
+        let ok = parse_cli(&[
+            "--config=C:/tmp/s.json".into(),
+            "--ssh-user".into(),
+            "".into(),
+            "--wake-url=".into(),
+            "--reset-settings".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.config, Some(PathBuf::from("C:/tmp/s.json")));
+        assert_eq!(ok.ssh_user, Some(String::new()));
+        assert_eq!(ok.wake_url, Some(String::new()));
+        assert!(ok.reset_settings);
+
+        assert!(parse_cli(&["--slskd-port".into(), "0".into()]).is_err());
+        assert!(parse_cli(&["--slskd-port".into(), "abc".into()]).is_err());
+        assert!(parse_cli(&["--tower-host".into(), "   ".into()]).is_err());
+        assert!(parse_cli(&["--unknown-flag".into()]).is_err());
+    }
+
+    #[test]
+    fn yt_fetch_script_guards_null_ffmpeg_location() {
+        let script = yt_fetch_script("yt-dlp.exe", &["--no-playlist".into(), "ytsearch1:test".into()]);
+        assert!(script.contains("*FFmpeg*"));
+        assert!(script.contains("if ($ff) { $ffArgs=@('--ffmpeg-location', $ff) }"));
+        assert!(script.contains("& 'yt-dlp.exe' @ffArgs '--no-playlist' 'ytsearch1:test'"));
     }
 }

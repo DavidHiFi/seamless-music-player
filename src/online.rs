@@ -68,7 +68,9 @@ struct Job {
     child: Option<Arc<Mutex<std::process::Child>>>,
     lines: Arc<Mutex<Vec<String>>>,
     youtube_reader: Option<std::thread::JoinHandle<()>>,
+    youtube_err_reader: Option<std::thread::JoinHandle<()>>,
     youtube_path: Option<String>,
+    youtube_error: Option<String>,
     target: Option<PathBuf>,
 }
 
@@ -821,7 +823,9 @@ impl Online {
             child: None,
             lines: Arc::new(Mutex::new(Vec::new())),
             youtube_reader: None,
+            youtube_err_reader: None,
             youtube_path: None,
+            youtube_error: None,
             target,
         };
         {
@@ -1004,6 +1008,9 @@ fn start_youtube(j: &mut Job) {
         "%(title)s.%(ext)s".into(),
         target,
     ];
+    if let Some(loc) = net::ffmpeg_location() {
+        args.splice(args.len() - 1..args.len() - 1, ["--ffmpeg-location".into(), loc]);
+    }
     if let Some(tags) = &j.tags {
         args.splice(args.len() - 1..args.len() - 1, net::tag_args(tags));
     }
@@ -1021,10 +1028,15 @@ fn start_youtube(j: &mut Job) {
                 }).ok();
             }
             if let Some(err) = child.stderr.take() {
-                std::thread::Builder::new().name("online-yt-err".into()).spawn(move || {
+                let lines = Arc::clone(&j.lines);
+                j.youtube_err_reader = std::thread::Builder::new().name("online-yt-err".into()).spawn(move || {
                     let mut r = BufReader::new(err);
                     let mut l = String::new();
                     while r.read_line(&mut l).unwrap_or(0) > 0 {
+                        // Keep the real failure reason for the toast.
+                        if l.starts_with("ERROR") {
+                            lines.lock().unwrap().push(format!("enherr {}", l.trim()));
+                        }
                         l.clear();
                     }
                 }).ok();
@@ -1043,9 +1055,14 @@ fn start_youtube(j: &mut Job) {
 /// Read the YouTube child's progress lines; finish the job when it lands.
 fn tick_youtube(j: &mut Job, now: u128) {
     let Some(child) = &j.child else { return };
-    let done = child.lock().unwrap().try_wait().is_ok_and(|s| s.is_some());
+    let st = child.lock().unwrap().try_wait().ok().flatten();
+    let done = st.is_some();
+    let ok = st.as_ref().map(|s| s.success()).unwrap_or(false);
     if done {
         if let Some(reader) = j.youtube_reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(reader) = j.youtube_err_reader.take() {
             let _ = reader.join();
         }
     }
@@ -1059,6 +1076,8 @@ fn tick_youtube(j: &mut Job, now: u128) {
             }
         } else if l.starts_with("enhpath ") {
             j.youtube_path = Some(l.trim_start_matches("enhpath ").trim().to_string());
+        } else if let Some(e) = l.strip_prefix("enherr ") {
+            j.youtube_error = Some(e.trim().to_string());
         }
     }
     let stalled = now.saturating_sub(j.requested_at) > STALL_MS * 3 && j.percent == 0;
@@ -1074,7 +1093,15 @@ fn tick_youtube(j: &mut Job, now: u128) {
         }
         let Some(path) = j.youtube_path.clone().filter(|p| Path::new(p).exists()) else {
             j.failed = true;
-            j.label = "Nothing came back from YouTube".into();
+            j.label = match &j.youtube_error {
+                Some(e) => {
+                    let e = e.strip_prefix("ERROR: ").unwrap_or(e);
+                    let e: String = e.chars().take(160).collect();
+                    format!("YouTube: {e}")
+                }
+                None if ok => "Nothing came back from YouTube".into(),
+                None => "YouTube download failed".into(),
+            };
             return;
         };
         finish(j, &[PathBuf::from(path)]);

@@ -59,14 +59,22 @@ impl Slskd {
         (value("username"), value("password"))
     }
 
-    /// The download and incomplete folders from slskd.yml, with Dopamine's
-    /// fallbacks so a fresh setup behaves the same way.
+    /// Fallback download and incomplete folders when `slskd.yml` is missing or
+    /// omits them: inside the user's Music folder, or the app data folder.
+    fn default_folders() -> (String, String) {
+        let base = dirs::audio_dir().unwrap_or_else(crate::settings::app_dir);
+        (
+            base.join("Downloads").to_string_lossy().into_owned(),
+            base.join("Incomplete").to_string_lossy().into_owned(),
+        )
+    }
+
+    /// The download and incomplete folders from slskd.yml, with generic
+    /// per-user fallbacks so a fresh setup works on any machine.
     pub fn read_folders() -> (String, String) {
+        let (default_downloads, default_incomplete) = Self::default_folders();
         let Ok(body) = std::fs::read_to_string(SLSKD_CONFIG_PATH) else {
-            return (
-                "G:\\Music\\Downloads".into(),
-                "G:\\Music Downloads\\Incomplete".into(),
-            );
+            return (default_downloads, default_incomplete);
         };
         let value = |name: &str, fallback: &str| -> String {
             for line in body.lines() {
@@ -78,8 +86,8 @@ impl Slskd {
             fallback.into()
         };
         (
-            value("downloads", "G:\\Music\\Downloads"),
-            value("incomplete", "G:\\Music Downloads\\Incomplete"),
+            value("downloads", &default_downloads),
+            value("incomplete", &default_incomplete),
         )
     }
 
@@ -202,6 +210,37 @@ pub fn yt_dlp_path() -> String {
     }
 }
 
+/// Folder holding ffmpeg.exe, passed as `--ffmpeg-location`: the WinGet
+/// FFmpeg package first, then PATH. Passing it beats a stale folder in the
+/// user's own yt-dlp config, which otherwise kills every download at
+/// post-processing (owner, 2026-12-13).
+pub fn ffmpeg_location() -> Option<String> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let pkgs = PathBuf::from(&local).join("Microsoft").join("WinGet").join("Packages");
+    if let Ok(rd) = std::fs::read_dir(&pkgs) {
+        for e in rd.flatten() {
+            if !e.file_name().to_string_lossy().starts_with("yt-dlp.FFmpeg_") {
+                continue;
+            }
+            if let Ok(rd2) = std::fs::read_dir(e.path()) {
+                for e2 in rd2.flatten() {
+                    let bin = e2.path().join("bin");
+                    if bin.join("ffmpeg.exe").exists() {
+                        return Some(bin.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.join("ffmpeg.exe").exists() {
+            return Some(dir.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
 /// Spawn any child program hidden. CREATE_NO_WINDOW so a console never
 /// flashes on the owner's screen.
 pub fn spawn_hidden(program: &str, args: &[String]) -> std::io::Result<std::process::Child> {
@@ -241,10 +280,12 @@ pub fn tag_args(tags: &Value) -> Vec<String> {
 
 // ---- name parsing, ported from music-search.service.ts ----
 
+// Matches the formats our decoders can actually read (ape, wv, ac3, tta and mpc
+// have no decoder on Windows and are excluded from filetypes.rs and library.rs too).
 pub const AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "wma", "ape", "aiff", "aif", "alac", "wv",
+    "flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "wma", "aiff", "aif", "alac",
 ];
-pub const LOSSLESS_EXTENSIONS: &[&str] = &["flac", "wav", "ape", "aiff", "aif", "alac", "wv"];
+pub const LOSSLESS_EXTENSIONS: &[&str] = &["flac", "wav", "aiff", "aif", "alac"];
 
 pub fn is_audio_file(filename: &str) -> bool {
     ext_of(filename).is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.as_str()))
@@ -374,4 +415,33 @@ pub fn most_common(values: &[String]) -> String {
         .max_by_key(|(_, n)| *n)
         .map(|(v, _)| v.to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn online_audio_extensions_exclude_undecodable_formats() {
+        for ext in ["ape", "wv", "ac3", "tta", "mpc"] {
+            let name = format!("Artist\\Album\\01 - Song.{ext}");
+            assert!(!is_audio_file(&name), "{ext} should not be offered as playable audio");
+            assert!(!is_lossless(&name), "{ext} should not be marked lossless");
+        }
+        for ext in ["flac", "wav", "aiff", "aif", "alac"] {
+            let name = format!("Artist\\Album\\01 - Song.{ext}");
+            assert!(is_audio_file(&name), "{ext} should be accepted");
+            assert!(is_lossless(&name), "{ext} should be lossless");
+        }
+        assert!(is_audio_file("Artist\\Album\\01 - Song.mp3"));
+        assert!(!is_lossless("Artist\\Album\\01 - Song.mp3"));
+    }
+
+    #[test]
+    fn default_slskd_folders_are_non_empty_and_machine_neutral() {
+        let (downloads, incomplete) = Slskd::default_folders();
+        assert!(downloads.ends_with("Downloads"));
+        assert!(incomplete.ends_with("Incomplete"));
+        assert_eq!(Path::new(&downloads).parent(), Path::new(&incomplete).parent());
+    }
 }

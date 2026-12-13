@@ -5,13 +5,15 @@
 param(
     [string]$Exe = "$env:LOCALAPPDATA\Programs\Seamless Music Player\Seamless Music Player.exe",
     [string]$Dir = "$env:TEMP\smp-formats",
-    [string]$Music = "G:\Music",
+    [string]$Music = "$env:USERPROFILE\Music",
     [switch]$GenerateOnly
 )
 
 $ErrorActionPreference = "Stop"
-$ff = "C:\Users\localuser\AppData\Local\Microsoft\WinGet\Packages\yt-dlp.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-N-129398-gbfce5ca571-win64-gpl\bin\ffmpeg.exe"
-if (-not (Test-Path $ff)) {
+$ffCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+if ($ffCmd) {
+    $ff = $ffCmd.Source
+} else {
     $found = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter ffmpeg.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { $ff = $found.FullName } else { throw "ffmpeg not found" }
 }
@@ -50,13 +52,15 @@ foreach ($j in $jobs) {
 }
 
 # ape and mpc have no ffmpeg encoder: use one from the music library if it has one.
-foreach ($ext in @("ape", "mpc")) {
-    $found = Get-ChildItem $Music -Filter "*.$ext" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) {
-        Copy-Item $found.FullName (Join-Path $Dir "test.$ext") -Force
-        $made += (Join-Path $Dir "test.$ext")
-    } else {
-        Write-Warning "no sample .$ext found in $Music"
+if ($Music -and (Test-Path $Music)) {
+    foreach ($ext in @("ape", "mpc")) {
+        $found = Get-ChildItem $Music -Filter "*.$ext" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) {
+            Copy-Item $found.FullName (Join-Path $Dir "test.$ext") -Force
+            $made += (Join-Path $Dir "test.$ext")
+        } else {
+            Write-Warning "no sample .$ext found in $Music"
+        }
     }
 }
 Remove-Item $tone -ErrorAction SilentlyContinue
