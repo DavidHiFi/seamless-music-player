@@ -64,3 +64,9 @@ Whole-change rollback: `git checkout fcf0455 -- src ui Cargo.toml`, rebuild, rei
 - One stale self-test fixed: ape and mpc are no longer claimed, matching the lack of a decoder.
 
 Verified on the running app: seek thumb inside its bar at 0 and 100 percent, volume fill correct at 0/50/100, size slider grows heart and stars (22 to 33px and 18 to 27px at 150 percent). All 79 self-tests pass. Saved as commit a101286, not uploaded.
+
+## Download failure fix, 2026-12-13 (owner-reported)
+
+- Cause: the user yt-dlp config (%APPDATA%\yt-dlp\config.txt) pointed ffmpeg at a folder from an uninstalled GUI app that no longer exists, so every download died at post-processing after the bytes arrived. Backup kept beside it; the bad line removed.
+- App fix: downloads now pass --ffmpeg-location for the ffmpeg found on this machine (WinGet package, then PATH), so a stale config line can no longer break them. yt-dlp stderr ERROR lines and the exit code are now kept, and a failure shows the real reason instead of Nothing came back from YouTube.
+- Verified live: a download through the app reached 100 percent and landed in the library (test clip removed afterwards). All 81 self-tests pass.
