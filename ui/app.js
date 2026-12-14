@@ -556,7 +556,7 @@ function confirmDelete(ids) {
     `<p>Delete ${ids.length === 1 ? "this song" : countOf(ids.length, "song")} from your library? The files move to the Recycle Bin.</p>`,
     [
       { label: "Cancel" },
-      { label: "Delete", primary: true, fn: async () => { if (!(await IPC.call("track.delete", { ids }))) return; S.selection.clear(); renderPage(); } },
+      { label: "Delete", primary: true, fn: async () => { const r = await IPC.call("track.delete", { ids }); if (!r) return; S.selection.clear(); renderPage(); if (r.failed) toast("error", "Some songs stayed", countOf(r.failed, "song") + (r.failed === 1 ? " could" : "s could") + " not be deleted (still playing, open elsewhere, or no permission).", { ic: "trash" }); } },
     ]);
 }
 async function newPlaylistDialog(addIds) {
@@ -898,7 +898,10 @@ function streamResult(resultId) {
   const now = Date.now();
   if (lastStream.id === resultId && now - lastStream.at < 1500) return;
   lastStream = { id: resultId, at: now };
-  IPC.call("online.stream", { resultId });
+  // A stream reports like a download, so a failure shows its real reason.
+  IPC.call("online.stream", { resultId }).then((res) => {
+    if (res && res.ok === false) toast("error", "Could not stream it", res.error || "The source did not answer.");
+  });
 }
 async function rescanNow() {
   if (await IPC.call("library.rescan", {})) toast("ok", "Rescan started", "New songs show up as they are found.", { ic: "sort" });
@@ -983,8 +986,15 @@ async function screenGenres(root, token) {
   root.appendChild(g);
 }
 async function screenAlbums(root, token) {
-  const list = await IPC.call("library.albums", { sort: "artist" });
+  const sort = S.albumsSort || "artist";
+  const list = await IPC.call("library.albums", { sort });
   if (token !== S.renderToken) return;
+  const tools = el("div", "songs-tools");
+  const ctl = mkCombo([["artist", "Artist"], ["album", "Album"], ["year", "Year"], ["dateAdded", "Recently added"]].map(([v, l]) => ({ label: l, value: v })),
+    () => S.albumsSort || "artist", (v) => { S.albumsSort = v; nav("albums", {}, true); }, 170);
+  ctl.title = "Sort albums";
+  tools.appendChild(ctl);
+  root.appendChild(tools);
   root.appendChild(pageHead("Albums", list && list.length ? countOf(list.length, "album") : ""));
   if (!list || !list.length) return root.appendChild(emptyLibraryBox());
   root.appendChild(albumGrid(list, token));
@@ -1252,6 +1262,7 @@ function songRow(t, i) {
       case "plays": d.className = "c-plays"; d.textContent = fmtPlays(t.playCount); break;
       case "love": {
         d.className = "c-love";
+        d.title = t.love ? "Loved" : "Love this song";
         d.innerHTML = icon("heart", t.love ? "badge-love" : "badge-love off");
         d.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -1296,7 +1307,7 @@ function songRow(t, i) {
 }
 function ratingStars(n, dim) {
   let out = "";
-  for (let k = 1; k <= 5; k++) out += `<span class="star${k <= n ? " on" : ""}${dim ? " sm" : ""}" role="radio" aria-checked="${k === n}" aria-label="${k} ${k === 1 ? "star" : "stars"}">${icon("star")}</span>`;
+  for (let k = 1; k <= 5; k++) out += `<span class="star${k <= n ? " on" : ""}${dim ? " sm" : ""}" role="radio" aria-checked="${k === n}" aria-label="${k} ${k === 1 ? "star" : "stars"}" title="${k} ${k === 1 ? "star" : "stars"}">${icon("star")}</span>`;
   return out;
 }
 async function ensureSongs(from, to, token) {
@@ -1702,7 +1713,22 @@ async function screenPlaylists(root, token) {
   left.appendChild(rows);
   const newBtn = el("button", "btn", icon("plus") + "New playlist");
   newBtn.addEventListener("click", () => newPlaylistDialog());
-  left.appendChild(newBtn);
+  const impBtn = el("button", "btn", icon("folderplus") + "Import a playlist");
+  impBtn.addEventListener("click", async () => {
+    const res = await IPC.call("playlists.import", {});
+    if (!res || res.cancelled) return;
+    await loadPlaylists();
+    if (res.ok) {
+      toast("ok", "Playlist imported", res.name || "");
+      nav("playlist", { path: res.path });
+    } else {
+      toast("error", "Not imported", res.error || "The playlist file could not be read.");
+    }
+  });
+  const btnRow = el("div", "btn-row");
+  btnRow.style.cssText = "display:flex;gap:8px;margin-top:10px";
+  btnRow.append(newBtn, impBtn);
+  left.appendChild(btnRow);
   wrap.appendChild(left);
   root.appendChild(wrap);
 }
@@ -1729,13 +1755,15 @@ async function screenPlaylist(root, token) {
   // playlist as empty.
   const tracks = Array.isArray(res.items) ? res.items : (Array.isArray(res) ? res : []);
   const missing = (res && res.missing) || 0;
+  const missingNames = ((res && res.missingPaths) || []).slice(0, 3).map((x) => x.split(/[\\/]/).pop());
+  const missingList = missingNames.length ? " (" + esc(missingNames.join(", ")) + ((res.missingPaths || []).length > missingNames.length ? ", …" : "") + ")" : "";
   S.playlistsState = { current: p, tracks };
   const banner = el("div", "banner");
   const text = el("div", "banner-text");
   text.appendChild(el("span", "banner-tag", "Playlist"));
   text.appendChild(el("div", "banner-name", esc(p.name)));
   text.appendChild(el("div", "banner-sub", countOf(tracks.length, "song") +
-    (missing ? " · " + countOf(missing, "song") + " not found on this PC" : "")));
+    (missing ? " · " + countOf(missing, "song") + " not found on this PC" + missingList : "")));
   const actions = el("div", "banner-actions");
   const play = el("button", "btn primary", icon("play") + "Play");
   // Nothing playable: Play would only empty the queue.
@@ -1752,7 +1780,7 @@ async function screenPlaylist(root, token) {
   if (!tracks.length) {
     root.appendChild(missing
       ? stateBox("info", "playlists", "None of these songs are here",
-          "This playlist lists " + countOf(missing, "song") + " that are not in your library. Add the folder they live in, then come back.",
+          "This playlist lists " + countOf(missing, "song") + " that are not in your library" + missingList + ". Add the folder they live in, then come back.",
           "Add a folder", () => nav("folders"))
       : stateBox("info", "playlists", "This playlist is empty",
           "Right click songs in your library and choose Add to playlist.", "Back to playlists", () => nav("playlists")));
@@ -1859,8 +1887,8 @@ async function screenFolders(root, token) {
       const rows = el("div", "folder-list");
       res.subfolders.forEach((sf) => {
         const r = el("div", "folder-row");
-        const full = path.endsWith("\\") ? path + sf : path + "\\" + sf;
-        r.innerHTML = `${icon("folders")}<span class="folder-path">${esc(sf)}</span>`;
+        const full = sf.path;
+        r.innerHTML = `${icon("folders")}<span class="folder-path">${esc(sf.name)}</span><span class="r-meta">${sf.trackCount ? countOf(sf.trackCount, "song") : ""}</span>`;
         r.addEventListener("click", () => nav("folders", { path: full }, true));
         rows.appendChild(r);
       });
@@ -2013,7 +2041,7 @@ function clearSearch() {
   clearSearchResults();
   goBack();
 }
-async function runOnlineSearch(q) {
+async function runOnlineSearch(q, force) {
   S.online.q = q;
   S.online.busy = true;
   S.online.peersProblem = "";
@@ -2022,7 +2050,7 @@ async function runOnlineSearch(q) {
   setOnlineSpin();
   if (S.page !== "search") openOnline();
   renderOnline();
-  const res = await IPC.call("online.search", { q });
+  const res = await IPC.call("online.search", { q, force: !!force });
   if (res === null && S.online.q === q) {
     S.online.busy = false;
     S.online.failed = true;
@@ -2097,7 +2125,7 @@ function renderOnlineInto(body) {
   if (!next.size) {
     if (S.online.failed) {
       want.push(keepNode(body, "failed", () => stateBox("error", "warning", "Could not reach the online sources",
-        "slskd or the video search did not answer. Check they are running, then search again.", "Try again", () => runOnlineSearch(S.online.q))));
+        "slskd or the video search did not answer. Check they are running, then search again.", "Try again", () => runOnlineSearch(S.online.q, true))));
     } else if (S.online.busy || !S.online.q) {
       want.push(keepNode(body, "busy", () => el("div", "online-note", "Looking online…")));
     } else {
@@ -2159,7 +2187,27 @@ function onlineRow(it) {
     }
     renderOnline();
   });
-  icons.append(play, get);
+  const queue = el("button", "iconbtn", icon("list"));
+  queue.title = "Add to queue";
+  queue.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const it = r._it;
+    IPC.call("online.queue", { resultId: it.resultId, next: false }).then((res) => {
+      if (res && res.ok) toast("ok", "Added to the queue", it.title || "", { ic: "list" });
+      else toast("error", "Not queued", (res && res.error) || "The source did not answer.");
+    });
+  });
+  const nextBtn = el("button", "iconbtn", icon("next"));
+  nextBtn.title = "Play next";
+  nextBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const it = r._it;
+    IPC.call("online.queue", { resultId: it.resultId, next: true }).then((res) => {
+      if (res && res.ok) toast("ok", "Plays next", it.title || "", { ic: "next" });
+      else toast("error", "Not queued", (res && res.error) || "The source did not answer.");
+    });
+  });
+  icons.append(play, get, queue, nextBtn);
   r.appendChild(icons);
   r.addEventListener("dblclick", (e) => { if (!e.target.closest(".iconbtn")) streamResult(r._it.resultId); });
   return r;
@@ -2416,44 +2464,10 @@ async function screenSettings(root, token) {
   const on = sec("online", "download", "Online", "Search further than your library and bring songs in.");
   const sh = sec("sharing", "stream", "Sharing", "Last.fm, ListenBrainz and Discord. Nothing is sent until you turn it on.");
   const kb = sec("keyboard", "list", "Keyboard", "Control playback without reaching for the mouse. Shortcuts never fire while you type in a box.");
-  const ty = sec("typing", "edit", "Typing caret", "The blinking bar in every box you type in. It keeps a small gap from the first and last letter.");
   const wi = sec("window", "winmax", "Window and tray", "What happens when you close, minimise or start the computer.");
   const ab = sec("about", "info", "About", "Which version this is and how much memory it uses.");
   const ap0 = st.appearance || {};
   const b = st.behaviour || {};
-
-  /* typing caret: rice-caret.js keeps these in the page's own storage */
-  const rc = window.riceCaret;
-  if (rc) {
-    const rcSet = (patch) => { rc.set(patch); };
-    ty.appendChild(srow("Gradient caret", "Off draws the plain browser caret in blue", mkToggle(() => rc.get().on !== false, (v) => rcSet({ on: v }))));
-    ty.appendChild(srow("Gradient", "Blue to mauve from top to bottom. Off is one solid colour", mkToggle(() => rc.get().gradient !== false, (v) => rcSet({ gradient: v }))));
-    const rcHex = (key, label) => {
-      const w = el("span", "sctl hexfield");
-      const chip = el("span", "hexchip");
-      const box = el("input", "txtbox hexbox");
-      box.maxLength = 7; box.spellcheck = false; box.setAttribute("aria-label", label);
-      const paint = () => { const v = rc.get()[key]; box.value = String(v).toUpperCase(); chip.style.setProperty("--chip", v); box.classList.remove("bad"); };
-      paint();
-      box.addEventListener("change", () => {
-        let v = box.value.trim();
-        if (v && v[0] !== "#") v = "#" + v;
-        if (!HEX.test(v)) { box.classList.add("bad"); return; }
-        rcSet({ [key]: v.toLowerCase() }); paint();
-      });
-      w.append(chip, box);
-      return w;
-    };
-    ty.appendChild(srow("Top colour", "The colour at the top of the bar", rcHex("top", "Caret top colour")));
-    ty.appendChild(srow("Bottom colour", "The colour at the bottom of the bar", rcHex("bottom", "Caret bottom colour")));
-    ty.appendChild(srow("Width", "How thick the bar is", mkSlider(1, 4, 1, () => rc.get().width, (v) => rcSet({ width: v }), " px")));
-    ty.appendChild(srow("Gap", "Space between the bar and the first or last letter", mkSlider(2, 4, 1, () => rc.get().gap, (v) => rcSet({ gap: v }), " px")));
-    ty.appendChild(srow("Blink", "A calm fade in and out. Off keeps the bar solid", mkToggle(() => rc.get().blink !== false, (v) => rcSet({ blink: v }))));
-    ty.appendChild(srow("Blink time", "How long one fade takes", mkSlider(600, 3000, 50, () => rc.get().blinkMs, (v) => rcSet({ blinkMs: v }), " ms")));
-    const rcReset = el("button", "btn small", "Reset caret");
-    rcReset.addEventListener("click", () => { rc.reset(); nav("settings", null, true); });
-    ty.appendChild(srow("Reset", "Back to the house look", rcReset));
-  }
 
   /* appearance */
   ap.appendChild(srow("Font", "Used across the whole app", mkCombo(
@@ -3310,8 +3324,9 @@ function drawViz() {
   const gap = 2 * dpr;
   const bw = (w - gap * (n - 1)) / n;
   const grad = ctx.createLinearGradient(0, 0, w, 0);
-  grad.addColorStop(0, "#89B4FA");
-  grad.addColorStop(1, "#CBA6F7");
+  const cs = getComputedStyle(document.documentElement);
+  grad.addColorStop(0, (cs.getPropertyValue("--blue") || "#89B4FA").trim());
+  grad.addColorStop(1, (cs.getPropertyValue("--mauve") || "#CBA6F7").trim());
   ctx.fillStyle = grad;
   for (let i = 0; i < n; i++) {
     const v = Math.max(0.03, Math.min(1, bars[i]));
@@ -4081,6 +4096,7 @@ async function boot() {
   buildTabs();
   wireEvents();
   wireControls();
+  loadPlaylists().catch(() => {});
   S.overview = await IPC.call("library.overview");
   const st = await IPC.call("player.state", {});
   if (st) onPlayerState(Object.assign({ track: null, playing: false, position: 0, duration: 0, volume: 0.64, shuffle: false, loop: "off", sleepTimer: null }, st));

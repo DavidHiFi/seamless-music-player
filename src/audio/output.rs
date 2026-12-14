@@ -273,6 +273,28 @@ fn fill(shared: &Shared, data: &mut [f32], live: &mut LiveEq, eq: &EqControl) {
             cur = 0.0;
         }
     }
+    // Loudness: the same makeup every player applies, so 100% is as loud as
+    // elsewhere, with a fast peak limiter under it so nothing clips. Peaks
+    // are only pulled down while they exceed the ceiling, so quiet songs
+    // gain the most and loud ones keep their shape.
+    const MAKEUP: f32 = 1.25;
+    const CEIL: f32 = 0.97;
+    let rel = live.lim_release;
+    let mut env = live.lim_env;
+    for frame in data[..n * ch].chunks_exact_mut(ch) {
+        let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs())) * MAKEUP;
+        let want = if peak > CEIL { CEIL / peak } else { 1.0 };
+        if want < env {
+            env = want; // instant attack: a peak never gets through
+        } else {
+            env += (want - env) * rel; // smooth release: no pumping
+        }
+        let g = MAKEUP * env;
+        for sample in frame {
+            *sample = (*sample * g).clamp(-1.0, 1.0);
+        }
+    }
+    live.lim_env = env;
     if vol > 1.0 {
         let over = data[..n * ch].iter().filter(|s| s.abs() > 1.0).count();
         if over > 0 {
@@ -306,14 +328,14 @@ mod tests {
         let (mut live, ctl) = flat();
         shared.set_playback(true, false);
         fill(&shared, &mut sample, &mut live, &ctl);
-        assert_eq!(sample, [0.5]);
+        assert!((sample[0] - 0.5 * 1.25).abs() < 1e-6, "got {sample:?}");
         shared.set_playback(false, false);
         fill(&shared, &mut sample, &mut live, &ctl);
         assert_eq!(sample, [0.0]);
         assert_eq!(shared.consumed.load(Ordering::Relaxed), 1);
         shared.set_playback(true, false);
         fill(&shared, &mut sample, &mut live, &ctl);
-        assert_eq!(sample, [0.75]);
+        assert!((sample[0] - 0.75 * 1.25).abs() < 1e-6, "got {sample:?}");
     }
 
     #[test]
@@ -328,7 +350,7 @@ mod tests {
         let mut data = [0.0f32; 2];
         let (mut live, ctl) = flat();
         fill(&shared, &mut data, &mut live, &ctl);
-        assert_eq!(data, [0.025, 0.1]);
+        assert!((data[0] - 0.025 * 1.25).abs() < 1e-6 && (data[1] - 0.1 * 1.25).abs() < 1e-6, "got {data:?}");
     }
 
     #[test]
@@ -341,10 +363,33 @@ mod tests {
         let (mut live, ctl) = flat();
         let mut s = [0.0f32];
         fill(&shared, &mut s, &mut live, &ctl);
-        assert_eq!(s, [0.5]);
+        assert!((s[0] - 0.5 * 1.25).abs() < 1e-6, "got {}", s[0]);
         ctl.set(EqSpec::new(true, &[0.0; 10], -6.0));
         fill(&shared, &mut s, &mut live, &ctl);
-        assert!((s[0] - 0.5 * 0.501_187).abs() < 1e-4, "got {}", s[0]);
+        assert!((s[0] - 0.5 * 0.501_187 * 1.25).abs() < 1e-4, "got {}", s[0]);
+    }
+
+    #[test]
+    fn the_limiter_keeps_peaks_under_the_ceiling() {
+        let shared = Shared::new(48_000, 2, 64);
+        // A loud stereo burst well over full scale.
+        shared.ring.read().unwrap().write(&[0.9, 0.9, 0.9, 0.9, 0.2, 0.2, 0.2, 0.2]);
+        shared.set_playback(true, false);
+        let mut data = [0.0f32; 8];
+        let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));
+        let mut live = LiveEq::new(48_000, 2);
+        fill(&shared, &mut data, &mut live, &ctl);
+        assert!(data[..4].iter().all(|s| s.abs() <= 0.97 + 1e-6), "peaks clipped: {data:?}");
+        // Left and right keep the same gain: the image does not shift.
+        assert!((data[0] - data[1]).abs() < 1e-6);
+        // After the burst the envelope lets go instead of staying squashed.
+        let squashed = live.lim_env;
+        for _ in 0..4000 {
+            shared.ring.read().unwrap().write(&[0.05, 0.05]);
+            let mut one = [0.0f32; 2];
+            fill(&shared, &mut one, &mut live, &ctl);
+        }
+        assert!(live.lim_env > squashed + 0.05, "release too slow: {} -> {}", squashed, live.lim_env);
     }
 
     fn names(list: &[&str]) -> Vec<String> {

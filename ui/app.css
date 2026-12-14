@@ -45,7 +45,7 @@
   --card-hover: rgba(30, 30, 46, 0.9);
   --shadow: 0 8px 24px rgba(17, 17, 27, 0.55);
   --shadow-big: 0 12px 32px rgba(17, 17, 27, 0.55);
-  --glow: 0 0 9px -3px rgba(137, 180, 250, 0.55);
+  --glow: 0 0 9px -3px color-mix(in srgb, var(--blue) 55%, transparent);
   --blur: 22px;
   --gutter: 12px;
   --font: "FiraCode Nerd Font", "FiraCode NF", "Fira Code", monospace;
@@ -103,7 +103,7 @@ button { border: none; background: none; color: inherit; cursor: pointer; }
 
 img { -webkit-user-drag: none; user-select: none; }
 
-::selection { background: rgba(137, 180, 250, 0.35); }
+::selection { background: color-mix(in srgb, var(--blue) 35%, transparent); }
 
 /* Fine grain over the window: 8-bit composition steps the blur into bands and
    blotches without it (rice defect 10). One 256px tile at 4%, never catches a
@@ -126,7 +126,7 @@ body.popup::before, body.toastpage::before { display: none; }
 .svg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 
 :focus { outline: none; }
-:focus-visible { box-shadow: inset 0 0 0 var(--edge-width) rgba(137, 180, 250, 0.75); border-radius: 8px; }
+:focus-visible { box-shadow: inset 0 0 0 var(--edge-width) color-mix(in srgb, var(--blue) 75%, transparent); border-radius: 8px; }
 /* The main area scrolls, so its focus frame cannot be a child of it: a
    fixed layer pinned over it draws the house blue to mauve edge instead of
    the flat blue ring (owner, 2026-12-10). */
@@ -161,8 +161,8 @@ body:has(#page:focus-visible)::after {
   border: 3px solid transparent;
   border-radius: 12px;
 }
-::-webkit-scrollbar-thumb:hover { background: linear-gradient(180deg, #9CC0FB, #D8BDF8) padding-box; }
-::-webkit-scrollbar-thumb:active { background: linear-gradient(180deg, #6E9FE9, #B084DB) padding-box; }
+::-webkit-scrollbar-thumb:hover { background: linear-gradient(180deg, var(--blue), var(--mauve)) padding-box; }
+::-webkit-scrollbar-thumb:active { background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 75%, black), color-mix(in srgb, var(--mauve) 75%, black)) padding-box; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
 /* ---------- the masked 2px edge frame ---------- */
@@ -249,7 +249,7 @@ body:has(#page:focus-visible)::after {
 /* the hover ring sits right on the dock ring, so the edge only changes colour */
 .tab::after {
   content: ""; position: absolute; z-index: 1;
-  inset: calc(-1 * var(--edge-width)) -1px;
+  inset: 0 -1px;
   border-radius: inherit; padding: var(--edge-width);
   background: var(--grad);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -258,8 +258,8 @@ body:has(#page:focus-visible)::after {
           mask-composite: exclude;
   opacity: 0; pointer-events: none; transition: opacity 150ms ease-out;
 }
-.tab:first-child::after { left: calc(-1 * var(--edge-width)); border-radius: 12px 0 0 12px; }
-.tab:last-child::after { right: calc(-1 * var(--edge-width)); border-radius: 0 12px 12px 0; }
+.tab:first-child::after { left: 0; border-radius: 12px 0 0 12px; }
+.tab:last-child::after { right: 0; border-radius: 0 12px 12px 0; }
 .tab .ic { color: var(--ov0); transition: color 150ms ease-out; }
 .tab:hover { color: var(--text); }
 .tab:hover::after, .tab:focus-visible::after { opacity: 1; }
@@ -313,7 +313,7 @@ body:has(#page:focus-visible)::after {
   outline: none;
   background: transparent;
   color: var(--text);
-  caret-color: var(--blue);
+  caret-color: auto;
 }
 .search-input:focus-visible { box-shadow: none; border-radius: 0; }
 .search-input::placeholder { color: var(--ov0); }
@@ -463,7 +463,7 @@ body:has(#page:focus-visible)::after {
 .btn:hover, .btn:focus-visible { background: linear-gradient(var(--b-fill), var(--b-fill)) padding-box, var(--grad) border-box; color: var(--text); }
 .btn.primary {
   border: var(--edge-width) solid transparent;
-  background: var(--grad) padding-box, linear-gradient(135deg, var(--lavender), var(--pink)) border-box;
+  background: var(--grad) padding-box, var(--grad) border-box;
   color: var(--crust); font-weight: 600; box-shadow: none;
 }
 .btn.primary:hover, .btn.primary:focus-visible { box-shadow: var(--glow); }
@@ -519,7 +519,7 @@ body:has(#page:focus-visible)::after {
   opacity: 0; transform: translateY(6px);
   transition: opacity 150ms ease-out, transform 150ms ease-out;
 }
-.tile:hover .tileplay { opacity: 1; transform: translateY(0); }
+.tile:hover .tileplay, .tile:focus-within .tileplay { opacity: 1; transform: translateY(0); }
 
 /* ---------- rows (list style) ---------- */
 .rows { display: flex; flex-direction: column; }
@@ -670,7 +670,7 @@ body:has(#page:focus-visible)::after {
   background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent;
 }
 .tbl-head .arrow { display: inline-flex; flex: none; color: var(--mauve); }
-.tbl-head .arrow .ic, .tbl-head .arrow svg { width: 12px; height: 12px; }
+.tbl-head .arrow .ic, .tbl-head .arrow svg { width: 14px; height: 14px; }
 
 /* both reserve the scrollbar's room so the header lines up with the rows */
 .tbl-head { overflow: hidden; scrollbar-gutter: stable; padding: 2px 9px 2px 3px; }
@@ -720,7 +720,7 @@ body:has(#page:focus-visible)::after {
 .tbl-row .c-love, .tbl-head .c-love { flex: 0 0 56px; justify-content: center; }
 .tbl-row .c-love { cursor: pointer; color: var(--ov0); }
 .tbl-row .c-love:hover { color: var(--red); }
-.tbl-row .c-love .badge-love { width: 13px; height: 13px; color: var(--red); }
+.tbl-row .c-love .badge-love { color: var(--red); }
 .tbl-row .c-love .badge-love svg { fill: currentColor; }
 .tbl-row .c-love .badge-love.off { color: var(--ov0); opacity: 0.35; }
 .tbl-row .c-love .badge-love.off svg { fill: none; }
@@ -1001,7 +1001,7 @@ body:has(#page:focus-visible)::after {
   background: var(--sub0);
   transition: transform 150ms ease-out, background-color 150ms ease-out, box-shadow 150ms ease-out;
 }
-.tog.on { border-color: transparent; background: var(--grad-90) padding-box, linear-gradient(90deg, var(--lavender), var(--pink)) border-box; }
+.tog.on { border-color: transparent; background: var(--grad-90) padding-box, var(--grad-90) border-box; }
 .tog.on::after { transform: translateX(20px); background: var(--text); }
 /* A switch that is on is already filled blue to mauve, so hover and focus glow instead. */
 .tog.on:hover, .tog.on:focus-visible { box-shadow: var(--glow); }
@@ -1016,7 +1016,7 @@ body:has(#page:focus-visible)::after {
   border: var(--edge-width) solid transparent; outline: none;
   background: linear-gradient(var(--tx-fill), var(--tx-fill)) padding-box, linear-gradient(var(--tx-edge), var(--tx-edge)) border-box;
   color: var(--text);
-  caret-color: var(--blue);
+  caret-color: auto;
 }
 .txtbox::placeholder { color: var(--ov0); }
 .txtbox:hover, .txtbox:focus { background: linear-gradient(var(--tx-fill), var(--tx-fill)) padding-box, var(--grad) border-box; }
@@ -1031,8 +1031,8 @@ body:has(#page:focus-visible)::after {
   transition: transform 120ms ease-out;
 }
 .swatch:hover, .swatch:focus-visible { background: var(--sw) padding-box, var(--grad) border-box; }
-.swatch.on:focus-visible { box-shadow: 0 0 0 2px var(--base), 0 0 0 4px var(--s2); }
-.swatch.on { background: var(--sw) padding-box, var(--grad) border-box; box-shadow: 0 0 0 2px var(--base), 0 0 0 4px var(--s2); }
+.swatch.on:focus-visible { box-shadow: inset 0 0 0 2px var(--base), inset 0 0 0 4px var(--s2); }
+.swatch.on { background: var(--sw) padding-box, var(--grad) border-box; box-shadow: inset 0 0 0 2px var(--base), inset 0 0 0 4px var(--s2); }
 .hexfield { gap: 8px; }
 .hexchip {
   width: 24px; height: 24px; border-radius: 8px; flex: none;
@@ -1057,7 +1057,7 @@ body:has(#page:focus-visible)::after {
   box-shadow: 0 0 0 0 transparent;
   transition: box-shadow 150ms ease-out;
 }
-.sliderbox:hover::-webkit-slider-thumb { box-shadow: 0 0 6px 1px rgba(137, 180, 250, 0.6); }
+.sliderbox:hover::-webkit-slider-thumb { box-shadow: 0 0 6px 1px color-mix(in srgb, var(--blue) 60%, transparent); }
 .sliderbox:active::-webkit-slider-thumb { background: var(--mauve); }
 .sliderbox::-moz-range-thumb { width: 10px; height: 10px; border: none; border-radius: 999px; background: var(--text); }
 
@@ -1169,7 +1169,7 @@ body:has(#page:focus-visible)::after {
 .menu-item .chk { margin-left: auto; color: var(--mauve); width: 14px; height: 14px; }
 .menu-item .hint { margin-left: auto; color: var(--ov0); font-size: 11px; padding-left: 14px; }
 .menu-item .sub-arrow { margin-left: auto; color: var(--ov0); display: inline-flex; }
-.menu-item .sub-arrow .ic { width: 12px; height: 12px; }
+.menu-item .sub-arrow .ic { width: 14px; height: 14px; }
 .menu-item.danger, .menu-item.danger .ic, .menu-item.danger:hover .ic { color: var(--red); }
 .menu-item.disabled { opacity: 0.4; pointer-events: none; }
 .menu-item.menu-back { color: var(--sub1); }
@@ -1209,7 +1209,7 @@ body:has(#page:focus-visible)::after {
   color: var(--crust); background: transparent;
 }
 .col-opt.on .box { background: var(--grad); box-shadow: none; }
-.col-opt .box .ic { width: 10px; height: 10px; }
+.col-opt .box .ic { width: 12px; height: 12px; }
 
 /* pick lists and popovers render in the pop-up window; styles live at the bottom */
 
@@ -1353,14 +1353,14 @@ body:has(#page:focus-visible)::after {
   position: absolute; top: 50%; left: 0;
   width: 12px; height: 12px; border-radius: 999px;
   background: var(--text);
-  box-shadow: 0 0 8px rgba(137, 180, 250, 0.65);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--blue) 65%, transparent);
   transform: translate(-50%, -50%) scale(0.6);
   opacity: 0; pointer-events: none;
   transition: opacity 140ms ease-out, transform 140ms ease-out;
   will-change: left;
 }
 .wave:hover .wave-thumb, .wave.dragging .wave-thumb { opacity: 1; transform: translate(-50%, -50%) scale(1); }
-.wave.dragging .wave-thumb { background: var(--mauve); transform: translate(-50%, -50%) scale(1.15); }
+.wave.dragging .wave-thumb { background: var(--mauve); }
 
 /* Three slots: left, middle, right. Settings put each group (song, play
    controls, volume and extras) in one slot; two groups never share a slot. */
@@ -1383,6 +1383,7 @@ body:has(#page:focus-visible)::after {
   color: var(--ov0); overflow: hidden;
   box-shadow: 0 2px 8px rgba(17, 17, 27, 0.35);
 }
+.np-art:hover { box-shadow: 0 2px 10px rgba(17, 17, 27, 0.45), inset 0 0 0 var(--edge-width) var(--edge-2); }
 .np-art .ic { width: 18px; height: 18px; }
 .np-meta { min-width: 0; flex: 1; overflow: hidden; }
 .np-title { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1429,11 +1430,11 @@ body:has(#page:focus-visible)::after {
 .vol::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4px;
   border-radius: 999px; background: var(--text);
-  box-shadow: 0 0 6px rgba(137, 180, 250, 0.45);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--blue) 45%, transparent);
   transition: transform 140ms ease-out, box-shadow 140ms ease-out;
 }
-.vol:hover::-webkit-slider-thumb, .vol:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 8px rgba(137, 180, 250, 0.7); transform: scale(1.1); }
-.vol:active::-webkit-slider-thumb { background: var(--mauve); transform: scale(1.15); }
+.vol:hover::-webkit-slider-thumb, .vol:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 8px color-mix(in srgb, var(--blue) 70%, transparent); }
+.vol:active::-webkit-slider-thumb { background: var(--mauve); }
 .vol-value {
   width: 52px; height: 24px; padding: 0 4px;
   border-radius: 7px;
@@ -1444,11 +1445,11 @@ body:has(#page:focus-visible)::after {
   transition: color 150ms ease-out;
 }
 .vol-value:hover, .vol-value:focus { background: linear-gradient(var(--card-rest), var(--card-rest)) padding-box, var(--grad) border-box; color: var(--text); }
-.vol-value::selection { background: rgba(137, 180, 250, 0.35); color: var(--text); }
+.vol-value::selection { background: color-mix(in srgb, var(--blue) 35%, transparent); color: var(--text); }
 .iconbtn.speednum { font-size: 12px; font-weight: 600; letter-spacing: 0; }
 
 .sleep-badge {
-  position: absolute; top: -3px; right: -3px;
+  position: absolute; top: 1px; right: 1px;
   min-width: 13px; height: 13px; padding: 0 3px;
   border-radius: 7px;
   background: var(--mauve); color: var(--crust);
@@ -1500,6 +1501,8 @@ body:has(#page:focus-visible)::after {
 .np-title-big { font-size: 22px; font-weight: 700; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .np-info .np-sub { margin-top: 5px; color: var(--sub1); font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .np-info .np-sub.dim { color: var(--ov1); font-size: 12px; }
+.lnk { cursor: pointer; }
+.lnk:hover { color: var(--blue); text-decoration: underline; }
 .np-info .lnk { cursor: pointer; }
 .np-info .lnk:hover { color: var(--blue); text-decoration: underline; }
 
@@ -1527,14 +1530,12 @@ body:has(#page:focus-visible)::after {
   font-size: 15px; line-height: 1.7;
   color: var(--ov1);
   white-space: pre-wrap;
-  transition: color 200ms ease-out, transform 200ms ease-out;
-  transform-origin: left center;
+  transition: color 200ms ease-out;
 }
 .lyric-line.past { color: var(--ov1); opacity: 0.6; }
 .lyric-line.now {
   color: var(--text);
   font-weight: 600;
-  transform: scale(1.02);
 }
 .lyric-line { cursor: pointer; }
 .lyric-line:hover { color: var(--text); opacity: 1; }
@@ -1705,7 +1706,7 @@ body.toastpage .toast::after {
 .pdlg .dlg-head:active { background: var(--hover-fill); border-radius: 6px; }
 .pdlg h3 { font-size: 14px; font-weight: 700; }
 .pdlg .dlg-body input[type="text"] { margin-top: 4px; }
-.need-name { box-shadow: inset 0 0 0 var(--edge-width) var(--red) !important; }
+.dialog .txtbox.need-name, .pdlg .txtbox.need-name { background: linear-gradient(var(--mantle), var(--mantle)) padding-box, linear-gradient(var(--red), var(--red)) border-box; box-shadow: none; }
 
 .ppop { padding: 12px 14px; border-radius: var(--pop-r, 8px); }
 .ppop-title { font-size: 12px; font-weight: 600; margin-bottom: 6px; }

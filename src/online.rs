@@ -19,14 +19,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Timing, from the original service.
-const PARALLEL_PEERS: usize = 3;
-const MAX_PEERS: usize = 8;
 const YOUTUBE_AFTER_MS: u128 = 12_000;
 const STALL_MS: u128 = 20_000;
 const REMOTE_QUEUE_MS: u128 = 25_000;
 const MIN_QUERY_LEN: usize = 3;
 const POLL_MS: u64 = 1000;
 const CACHE_LIFE_MS: u128 = 14 * 24 * 60 * 60 * 1000;
+const YT_STALL_MS: u128 = 45_000;
+const SLTransfer_MIN_STEP: u64 = 256 * 1024;
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -37,6 +37,8 @@ struct Attempt {
     id: Option<String>,
     last_bytes: u64,
     last_move_at: u128,
+    big_bytes: u64,
+    big_at: u128,
     requested_at: u128,
     percent: i64,
 }
@@ -44,6 +46,7 @@ struct Attempt {
 struct Job {
     key: String,
     title: String,
+    song_key: String,
     label: String,
     percent: i64,
     active: bool,
@@ -58,6 +61,9 @@ struct Job {
     youtube_started: bool,
     youtube_failed: bool,
     youtube_percent: i64,
+    gen: u64,
+    last_progress_at: u128,
+    queue_kind: String, // now | queue | next
     started_at: u128,
     tags: Option<Value>,
     files: Vec<Value>,
@@ -71,6 +77,7 @@ struct Job {
     youtube_err_reader: Option<std::thread::JoinHandle<()>>,
     youtube_path: Option<String>,
     youtube_error: Option<String>,
+    youtube_id: Option<String>,
     target: Option<PathBuf>,
 }
 
@@ -86,6 +93,7 @@ impl Job {
             "state": if self.failed { "error" } else if self.active { "running" } else { "done" },
             "active": self.active,
             "failed": self.failed,
+            "mode": self.mode,
             "paths": self.paths,
         })
     }
@@ -116,7 +124,7 @@ struct Inner {
     results: Results,
     by_key: HashMap<String, Value>, // every result (songs, albums, videos) by resultId
     jobs: HashMap<String, Job>,
-    cached: HashMap<String, String>, // resultId -> path of a finished play job
+    cached: HashMap<String, (String, u128)>, // resultId -> (path, finished at ms)
 }
 
 impl Online {
@@ -168,15 +176,16 @@ impl Online {
 
     /// The search box. Runs the slskd search and the YouTube search the same
     /// way the original does, results pushed as they arrive.
-    pub fn search(&self, q: &str) {
+    pub fn search(&self, q: &str, force: bool) {
         let query = q.trim().to_string();
         {
             let mut g = self.inner.lock().unwrap();
-            if query == g.results.query && !query.is_empty() {
+            if !force && query == g.results.query && !query.is_empty() {
                 drop(g);
                 self.emit_results();
                 return;
             }
+            g.by_key.clear();
             g.results = Results {
                 query: query.clone(),
                 songs: Vec::new(),
@@ -188,14 +197,24 @@ impl Online {
             };
         }
         let epoch = self.run.fetch_add(1, Ordering::SeqCst) + 1;
-        self.emit_results();
         if query.chars().count() < MIN_QUERY_LEN {
+            let mut g = self.inner.lock().unwrap();
+            g.results.peers_problem = "Type at least 3 letters to search online.".into();
+            drop(g);
+            self.emit_results();
             return;
         }
         let (use_peers, use_youtube) = {
             let s = self.settings.settings.lock().unwrap();
             (s.page_flag("online", "slskd", true), s.page_flag("online", "youtube", true))
         };
+        if !use_peers && !use_youtube {
+            let mut g = self.inner.lock().unwrap();
+            g.results.peers_problem = "Both online sources are off in Settings.".into();
+            drop(g);
+            self.emit_results();
+            return;
+        }
         if use_peers {
             let inner = Arc::clone(&self.inner);
             let events = Arc::clone(&self.events);
@@ -319,19 +338,6 @@ fn emit(inner: &Mutex<Inner>, events: &Events) {
     events.emit("online.results", payload);
 }
 
-fn snapshot(inner: &Mutex<Inner>) -> Value {
-    let g = inner.lock().unwrap();
-    let r = &g.results;
-    json!({
-        "query": r.query,
-        "soulseek": r.songs,
-        "youtube": r.videos,
-        "albums": r.albums,
-        "searchingPeers": r.searching_peers,
-        "searchingYouTube": r.searching_youtube,
-        "peersProblem": r.peers_problem,
-    })
-}
 
 fn error_text(e: &str) -> String {
     if e == "401" || e == "signin" {
@@ -465,6 +471,7 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
                 "title": album,
                 "artist": artist,
                 "user": username,
+                "freeSlot": free_slot,
                 "duration": "",
                 "bitrate": Value::Null,
                 "lossless": lossless,
@@ -479,7 +486,7 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
                 Some(existing) => {
                     let copies = existing["copies"].as_i64().unwrap_or(1) + 1;
                     let old_rank = album_rank(
-                        existing["user"]["freeSlot"].as_bool().unwrap_or(false),
+                        existing["freeSlot"].as_bool().unwrap_or(false),
                         existing["lossless"].as_bool().unwrap_or(false),
                         existing["files"].as_array().map(|f| f.len()).unwrap_or(0),
                     );
@@ -500,7 +507,7 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
         .filter(|s| !s["title"].as_str().unwrap_or("").is_empty())
         .collect();
     for song in song_list.iter_mut() {
-        let (best_quality, best_lossless, best_user, best_speed, sources_len, any_free) = {
+        let (best_quality, best_lossless, best_user, best_bitrate, sources_len, any_free) = {
             let sources = song["sources"].as_array_mut().unwrap();
             sources.sort_by(|a, b| source_cost(a).partial_cmp(&source_cost(b)).unwrap_or(std::cmp::Ordering::Equal));
             let first = sources.first();
@@ -508,7 +515,7 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
                 first.map(|f| f["quality"].clone()).unwrap_or(Value::Null),
                 first.map(|f| f["lossless"].clone()).unwrap_or(Value::Null),
                 first.map(|f| f["username"].clone()).unwrap_or(Value::Null),
-                first.and_then(|f| f["speed"].as_f64()),
+                first.and_then(|f| f["bitrate"].as_i64()),
                 sources.len(),
                 sources.iter().any(|s| s["freeSlot"].as_bool().unwrap_or(false)),
             )
@@ -516,7 +523,7 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
         song["quality"] = best_quality;
         song["lossless"] = best_lossless;
         song["user"] = best_user;
-        song["bitrate"] = json!(best_speed.map(|s| (s / 1000.0) as i64));
+        song["bitrate"] = json!(best_bitrate);
         let own = net::normalize(&format!("{} {}", song["artist"].as_str().unwrap_or(""), song["title"].as_str().unwrap_or("")), false);
         let matched = words.iter().filter(|w| own.contains(w.as_str())).count();
         let score = if words.is_empty() { 0.0 } else { matched as f64 / words.len() as f64 } * 10.0
@@ -532,8 +539,8 @@ fn build_results(responses: &[Value], query: &str) -> (Vec<Value>, Vec<Value>) {
         let ca = a["copies"].as_i64().unwrap_or(1);
         let cb = b["copies"].as_i64().unwrap_or(1);
         cb.cmp(&ca).then_with(|| {
-            album_rank(b["lossless"].as_bool().unwrap_or(false), b["lossless"].as_bool().unwrap_or(false), b["files"].as_array().map(|f| f.len()).unwrap_or(0))
-                .partial_cmp(&album_rank(a["lossless"].as_bool().unwrap_or(false), a["lossless"].as_bool().unwrap_or(false), a["files"].as_array().map(|f| f.len()).unwrap_or(0)))
+            album_rank(b["freeSlot"].as_bool().unwrap_or(false), b["lossless"].as_bool().unwrap_or(false), b["files"].as_array().map(|f| f.len()).unwrap_or(0))
+                .partial_cmp(&album_rank(a["freeSlot"].as_bool().unwrap_or(false), a["lossless"].as_bool().unwrap_or(false), a["files"].as_array().map(|f| f.len()).unwrap_or(0)))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     });
@@ -646,15 +653,31 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
     let Ok(mut child) = net::spawn_hidden(&net::yt_dlp_path(), &args) else {
         let mut g = inner.lock().unwrap();
         g.results.searching_youtube = false;
+        g.results.peers_problem = "The video search could not start: yt-dlp is missing.".into();
         drop(g);
         emit(&inner, &events);
         return;
     };
-    let Some(stdout) = child.stdout.take() else { return };
-    // Its error text is read and dropped so a chatty run never blocks.
+    let Some(stdout) = child.stdout.take() else {
+        let mut g = inner.lock().unwrap();
+        g.results.searching_youtube = false;
+        drop(g);
+        emit(&inner, &events);
+        return;
+    };
+    // Its error text is kept for the search box and drained so it never blocks.
+    let err_lines = Arc::new(Mutex::new(Vec::<String>::new()));
     if let Some(err) = child.stderr.take() {
+        let sink = Arc::clone(&err_lines);
         std::thread::Builder::new().name("online-yt-search-err".into()).spawn(move || {
-            let _ = std::io::copy(&mut BufReader::new(err), &mut std::io::sink());
+            let mut r = BufReader::new(err);
+            let mut l = String::new();
+            while r.read_line(&mut l).unwrap_or(0) > 0 {
+                if l.starts_with("ERROR") {
+                    sink.lock().unwrap().push(l.trim().to_string());
+                }
+                l.clear();
+            }
         }).ok();
     }
     // A newer search ends this one's yt-dlp copy instead of letting it run on.
@@ -684,11 +707,16 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
         line.clear();
     }
     if alive() {
-        if let Some(mut c) = search_child().lock().unwrap().take() {
-            let _ = c.wait();
-        }
+        let status = search_child().lock().unwrap().take().and_then(|mut c| c.wait().ok());
+        let failed = status.is_some_and(|st| !st.success());
         let mut g = inner.lock().unwrap();
         g.results.searching_youtube = false;
+        if failed && g.results.videos.is_empty() {
+            let err = err_lines.lock().unwrap().last().cloned().unwrap_or_default();
+            let err = err.strip_prefix("ERROR: ").unwrap_or(&err);
+            let err: String = err.chars().take(140).collect();
+            g.results.peers_problem = format!("The video search failed{}{}", if err.is_empty() { "" } else { ": " }, err);
+        }
         drop(g);
         emit(&inner, &events);
     }
@@ -705,6 +733,16 @@ pub fn register_player(p: &Arc<crate::player::Player>) {
     let _ = PLAYER.set(Arc::downgrade(p));
 }
 
+fn play_or_queue(paths: &[PathBuf], result_id: &str, kind: &str) {
+    if kind == "queue" || kind == "next" {
+        if let Some(p) = PLAYER.get().and_then(|w| w.upgrade()) {
+            p.enqueue_paths(paths, kind == "next");
+        }
+        return;
+    }
+    play_now(paths, result_id);
+}
+
 fn play_now(paths: &[PathBuf], result_id: &str) {
     let cover = result_id
         .strip_prefix("youtube|")
@@ -719,9 +757,9 @@ impl Online {
     /// Stream now: play the result as soon as a copy is in the cache folder.
     pub fn stream(&self, rid: &str) -> Value {
         let cached = self.inner.lock().unwrap().cached.get(rid).cloned();
-        if let Some(path) = cached {
+        if let Some((path, at)) = cached {
             let path = PathBuf::from(path);
-            if path.exists() {
+            if path.exists() && now_ms().saturating_sub(at) < CACHE_LIFE_MS {
                 play_now(&[path], rid);
                 return json!({ "ok": true, "started": true });
             }
@@ -731,7 +769,49 @@ impl Online {
             None => return json!({ "ok": false, "error": "The result is gone. Search again." }),
         };
         match self.start_job(rid, &res, "play") {
-            Ok(job) => json!({ "ok": true, "jobId": job }),
+            Ok(job) => {
+                // One stream at a time: a newer pick replaces the old one, so
+                // a slow earlier stream can never finish over the new song.
+                let old: Vec<Job> = {
+                    let mut g = self.inner.lock().unwrap();
+                    let keys: Vec<String> = g
+                        .jobs
+                        .iter()
+                        .filter(|(k, j)| j.mode == "play" && *k != &job)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    keys.iter().filter_map(|k| g.jobs.remove(k)).collect()
+                };
+                for mut j in old {
+                    stop_job(&mut j, Some(&self.slskd));
+                    clean_partial(&j);
+                }
+                // The page follows a stream like a download (progress, error, done).
+                let j = self.inner.lock().unwrap().jobs.get(&job).map(|j| j.to_json());
+                if let Some(j) = j {
+                    self.events.emit("download.progress", j);
+                }
+                json!({ "ok": true, "jobId": job })
+            }
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+
+    /// Fetch a result into the cache and add it to the queue (or play it next)
+    /// instead of playing it now.
+    pub fn queue(&self, rid: &str, next: bool) -> Value {
+        let res = match self.inner.lock().unwrap().by_key.get(rid).cloned() {
+            Some(r) => r,
+            None => return json!({ "ok": false, "error": "The result is gone. Search again." }),
+        };
+        match self.start_job(rid, &res, "play") {
+            Ok(job) => {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(j) = g.jobs.get_mut(&job) {
+                    j.queue_kind = if next { "next".to_string() } else { "queue".to_string() };
+                }
+                json!({ "ok": true, "jobId": job })
+            }
             Err(e) => json!({ "ok": false, "error": e }),
         }
     }
@@ -754,17 +834,19 @@ impl Online {
         let job = self.inner.lock().unwrap().jobs.remove(job_id);
         let Some(mut j) = job else { return };
         stop_job(&mut j, Some(&self.slskd));
-        self.events.emit(
-            "download.progress",
-            json!({ "jobId": j.key, "key": j.key, "title": j.title, "state": "cancelled", "active": false }),
-        );
+        clean_partial(&j);
+        let mut out = j.to_json();
+        out["state"] = json!("cancelled");
+        out["active"] = json!(false);
+        self.events.emit("download.progress", out);
     }
 
     /// Quitting ends every running download, so no yt-dlp copy is left behind.
     pub fn shutdown(&self) {
         let jobs: Vec<Job> = self.inner.lock().unwrap().jobs.drain().map(|(_, j)| j).collect();
         for mut j in jobs {
-            stop_job(&mut j, None);
+            stop_job(&mut j, Some(&self.slskd));
+            clean_partial(&j);
         }
         self.run.fetch_add(1, Ordering::SeqCst);
         if let Some(c) = search_child().lock().unwrap().take() {
@@ -776,6 +858,11 @@ impl Online {
 
     fn start_job(&self, rid: &str, res: &Value, mode: &str) -> Result<String, String> {
         let title = res["title"].as_str().unwrap_or("Online song").to_string();
+        let song_key = format!(
+            "{}|{}",
+            net::normalize(res["artist"].as_str().unwrap_or(""), true),
+            net::normalize(title.as_str(), true)
+        );
         let query = [res["artist"].as_str().unwrap_or(""), title.as_str()]
             .join(" ").trim().to_string();
         let (sources, youtube_url): (Vec<Value>, Option<String>) = if let Some(u) = res["youtubeUrl"].as_str() {
@@ -787,6 +874,16 @@ impl Online {
             s.sort_by(|a, b| source_cost(a).partial_cmp(&source_cost(b)).unwrap_or(std::cmp::Ordering::Equal));
             (s, None)
         };
+        // Refused before anything changes: no folders made for a duplicate.
+        {
+            let g = self.inner.lock().unwrap();
+            if g.jobs.contains_key(rid) {
+                return Err("This result is already being fetched".into());
+            }
+            if g.jobs.values().any(|j| j.song_key == song_key) {
+                return Err("That song is already being fetched".into());
+            }
+        }
         let target = if mode == "play" {
             Some(crate::settings::app_dir().join("cache"))
         } else {
@@ -799,6 +896,7 @@ impl Online {
         let job = Job {
             key: rid.to_string(),
             title,
+            song_key,
             label: String::new(),
             percent: 0,
             active: true,
@@ -813,6 +911,9 @@ impl Online {
             youtube_started: false,
             youtube_failed: false,
             youtube_percent: 0,
+            gen: 0,
+            last_progress_at: 0,
+            queue_kind: "now".into(),
             started_at: now_ms(),
             tags: None,
             files,
@@ -826,15 +927,10 @@ impl Online {
             youtube_err_reader: None,
             youtube_path: None,
             youtube_error: None,
+            youtube_id: None,
             target,
         };
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.jobs.contains_key(rid) {
-                return Err("This result is already being fetched".into());
-            }
-            inner.jobs.insert(rid.to_string(), job);
-        }
+        self.inner.lock().unwrap().jobs.insert(rid.to_string(), job);
         self.ensure_poller();
         Ok(rid.to_string())
     }
@@ -891,34 +987,63 @@ fn job_loop(
         let mut progress: Vec<Value> = Vec::new();
         let mut kept: Vec<PathBuf> = Vec::new();
         {
-            let mut g = inner.lock().unwrap();
+            // Never hold the main lock across a peer call: cancel and new
+            // downloads stay instant while a slow slskd is answered.
+            let mut g = match inner.try_lock() {
+                Ok(g) => g,
+                Err(_) => continue,
+            };
             let now = now_ms();
             let keys: Vec<String> = g.jobs.keys().cloned().collect();
             let mut done_keys: Vec<String> = Vec::new();
             for key in &keys {
-                let Some(j) = g.jobs.get_mut(key) else { continue };
-                if !j.active {
+                // One job that is slow to answer does not hold the rest.
+                if !g.jobs.contains_key(key) {
                     continue;
                 }
-                if j.youtube_started {
-                    tick_youtube(j, now);
-                } else if j.sources.is_empty() && j.files.is_empty() {
-                    // No peer sources at all: YouTube it is.
-                    start_youtube(j);
-                } else {
-                    tick_slskd(j, &slskd, now);
+                let mut j = g.jobs.remove(key).unwrap();
+                if j.active {
+                    if j.youtube_started {
+                        tick_youtube(&mut j, now);
+                    } else if j.sources.is_empty() && j.files.is_empty() {
+                        // No peer sources at all: YouTube it is.
+                        start_youtube(&mut j);
+                    } else {
+                        tick_slskd(&mut j, &slskd, now);
+                    }
                 }
-                if !j.active {
+                if j.active {
+                    progress.push(j.to_json());
+                    g.jobs.insert(key.clone(), j);
+                } else {
                     done_keys.push(key.clone());
                     if j.mode == "keep" && !j.failed {
                         kept.extend(j.paths.iter().map(PathBuf::from));
                     }
+                    if j.mode == "play" && !j.failed {
+                        let cache = crate::settings::app_dir().join("cache");
+                        let path = j
+                            .youtube_path
+                            .clone()
+                            .or_else(|| j.paths.first().cloned())
+                            .filter(|p| Path::new(p).is_file() && path_is_under(Path::new(p), &cache));
+                        if let Some(path) = path {
+                            g.cached.insert(j.key.clone(), (path, now));
+                        }
+                    }
+                    progress.push(j.to_json());
                 }
-                progress.push(j.to_json());
             }
-            for key in &done_keys {
-                g.jobs.remove(key);
-            }
+            let _ = done_keys;
+            // A play cache older than its life is deleted, not just forgotten.
+            let cache = crate::settings::app_dir().join("cache");
+            g.cached.retain(|_, (path, at)| {
+                let fresh = now.saturating_sub(*at) < CACHE_LIFE_MS;
+                if !fresh && Path::new(path).is_file() && path_is_under(Path::new(path), &cache) {
+                    let _ = std::fs::remove_file(path);
+                }
+                fresh
+            });
         }
         // A kept download joins the library at once, before the page hears
         // it finished, so the song is there to like and rate straight away.
@@ -938,6 +1063,30 @@ fn job_loop(
         };
         if idle {
             return;
+        }
+    }
+}
+
+/// Delete what a stopped job left behind: its partial media file and
+/// thumbnail in the slskd incomplete folder, matched by the job title.
+fn clean_partial(j: &Job) {
+    let (_, incomplete) = net::Slskd::read_folders();
+    let wanted = j.title.to_lowercase();
+    let vid = j.youtube_id.clone().unwrap_or_default();
+    if wanted.is_empty() && vid.is_empty() {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(&incomplete) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let ours = (!wanted.is_empty() && name.starts_with(&wanted))
+                || (!vid.is_empty() && name.contains(&vid));
+            let junk = [".part", ".ytdl", ".webp", ".jpg", ".m4a", ".opus", ".webm"]
+                .iter()
+                .any(|x| name.ends_with(x));
+            if ours && junk {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
 }
@@ -970,6 +1119,7 @@ fn search_child() -> &'static Mutex<Option<std::process::Child>> {
 /// Start the hidden yt-dlp child for a job's YouTube fallback.
 fn start_youtube(j: &mut Job) {
     j.youtube_started = true;
+    j.last_progress_at = now_ms();
     j.label = if j.youtube_url.is_some() || j.sources.is_empty() {
         "Getting it from YouTube".to_string()
     } else {
@@ -993,6 +1143,8 @@ fn start_youtube(j: &mut Job) {
         "download:enh %(progress._percent_str)s".into(),
         "--print".into(),
         "after_move:enhpath %(filepath)s".into(),
+        "--print".into(),
+        "before_dl:enhid %(id)s".into(),
         // m4a, because phones cannot play opus from the cache.
         "-f".into(),
         "bestaudio[ext=m4a]/bestaudio".into(),
@@ -1073,14 +1225,20 @@ fn tick_youtube(j: &mut Job, now: u128) {
             if let Ok(p) = n.parse::<f64>() {
                 j.youtube_percent = p.round().clamp(0.0, 99.0) as i64;
                 j.percent = j.youtube_percent;
+                j.last_progress_at = now;
             }
-        } else if l.starts_with("enhpath ") {
-            j.youtube_path = Some(l.trim_start_matches("enhpath ").trim().to_string());
+        } else if let Some(path) = l.strip_prefix("enhpath ") {
+            j.youtube_path = Some(path.trim().to_string());
+            j.last_progress_at = now;
+        } else if let Some(id) = l.strip_prefix("enhid ") {
+            j.youtube_id = Some(id.trim().to_string());
         } else if let Some(e) = l.strip_prefix("enherr ") {
             j.youtube_error = Some(e.trim().to_string());
         }
     }
-    let stalled = now.saturating_sub(j.requested_at) > STALL_MS * 3 && j.percent == 0;
+    // No byte or percent for a long while, at any percent: a hung transfer or
+    // a stuck conversion must not run forever.
+    let stalled = now.saturating_sub(j.last_progress_at.max(j.requested_at)) > YT_STALL_MS;
     if done || stalled {
         j.active = false;
         if let Some(c) = &j.child {
@@ -1138,7 +1296,7 @@ fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
             Ok(_) => {
                 j.label = format!("Asking {user}");
                 j.tries.push(Attempt {
-                    source, id: None, last_bytes: 0, last_move_at: now, requested_at: now, percent: 0,
+                    source, id: None, last_bytes: 0, last_move_at: now, big_bytes: 0, big_at: now, requested_at: now, percent: 0,
                 });
             }
             Err(e) => j.label = error_text(&e),
@@ -1158,6 +1316,10 @@ fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
         if bytes > attempt.last_bytes {
             attempt.last_bytes = bytes;
             attempt.last_move_at = now;
+        }
+        if bytes >= attempt.big_bytes + SLTransfer_MIN_STEP {
+            attempt.big_bytes = bytes;
+            attempt.big_at = now;
         }
         attempt.percent = t["percentComplete"].as_f64().unwrap_or(0.0).round().clamp(0.0, 99.0) as i64;
         j.percent = if album {
@@ -1183,7 +1345,7 @@ fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
     let timed_out = if state.contains("Queued") {
         now.saturating_sub(attempt.requested_at) > REMOTE_QUEUE_MS
     } else {
-        now.saturating_sub(attempt.last_move_at) > STALL_MS
+        now.saturating_sub(attempt.big_at) > STALL_MS
     };
     let completed = state.contains("Completed");
     if timed_out || (completed && !state.contains("Succeeded")) {
@@ -1230,21 +1392,41 @@ fn find_downloaded(source: &Value) -> Option<PathBuf> {
         return None;
     }
     let base = Path::new(&downloads);
-    let expected_size = source["size"].as_u64()?;
+    // No size in the source: a file with the right name is still it.
+    let expected_size = source["size"].as_u64();
     for dir in [base.join(folder), base.to_path_buf()] {
         let path = dir.join(name);
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected_size) {
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && expected_size.map_or(true, |s| m.len() == s)) {
             return Some(path);
         }
     }
-    None
+    // slskd laid it out somewhere else: any file with the right name and size.
+    fn walk(dir: &Path, name: &str, size: Option<u64>, depth: usize) -> Option<PathBuf> {
+        if depth > 6 {
+            return None;
+        }
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if let Some(hit) = walk(&p, name, size, depth + 1) {
+                    return Some(hit);
+                }
+            } else if p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+                && std::fs::metadata(&p).is_ok_and(|m| m.is_file() && size.map_or(true, |s| m.len() == s))
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+    walk(base, name, expected_size, 0)
 }
 
 /// A job finished with files on disk: play them or move them into place.
 fn finish(j: &mut Job, paths: &[PathBuf]) {
     j.percent = 100;
     if j.mode == "play" {
-        play_now(paths, &j.key);
+        play_or_queue(paths, &j.key, &j.queue_kind);
         return;
     }
     let Some(target) = j.target.clone() else {
@@ -1255,7 +1437,19 @@ fn finish(j: &mut Job, paths: &[PathBuf]) {
     let mut moved: Vec<String> = Vec::new();
     for src in paths {
         let Some(name) = src.file_name() else { continue };
-        let dest = target.join(name);
+        // Never overwrite an existing library file: song (2).m4a instead.
+        let mut dest = target.join(name);
+        if src != &dest && dest.exists() {
+            let stem = Path::new(name).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = Path::new(name).extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            for n in 2..100 {
+                let cand = target.join(if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") });
+                if !cand.exists() {
+                    dest = cand;
+                    break;
+                }
+            }
+        }
         if src == &dest {
             moved.push(dest.to_string_lossy().into_owned());
             continue;
@@ -1266,6 +1460,8 @@ fn finish(j: &mut Job, paths: &[PathBuf]) {
             } else {
                 j.failed = true;
                 j.label = "The file could not be moved into the Downloads folder".into();
+                // The ones already moved are still imported.
+                j.paths = moved;
                 return;
             }
         }

@@ -67,6 +67,10 @@ pub struct Settings {
     pub last_track: Option<i64>,
     pub last_position: f64,
     pub was_playing: bool,
+    #[serde(default)]
+    pub last_counted_track: Option<i64>,
+    #[serde(default)]
+    pub last_counted_pos: f64,
     // Sleep timer, minutes; null when off
     pub sleep_timer_minutes: Option<f64>,
     // Library
@@ -123,6 +127,8 @@ impl Default for Settings {
             last_track: None,
             last_position: 0.0,
             was_playing: false,
+            last_counted_track: None,
+            last_counted_pos: 0.0,
             sleep_timer_minutes: None,
             folders: Vec::new(),
             downloads_folder: None,

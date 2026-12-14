@@ -168,6 +168,10 @@ pub struct LiveEq {
     bands: [bool; 10],
     gain: f64,
     filters: [[Biquad; MAX_CH]; 10],
+    /// Peak limiter envelope, shared by every channel so the stereo image
+    /// never shifts, and its per-frame release.
+    pub lim_env: f32,
+    pub lim_release: f32,
 }
 
 impl LiveEq {
@@ -182,6 +186,8 @@ impl LiveEq {
             bands: [false; 10],
             gain: 1.0,
             filters: [[Biquad::default(); MAX_CH]; 10],
+            lim_env: 1.0,
+            lim_release: 1.0 - (-1.0f32 / (0.12 * rate.max(1) as f32)).exp(),
         }
     }
 

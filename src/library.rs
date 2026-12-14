@@ -76,6 +76,54 @@ pub fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Accent folding for library search ("cafe" finds "Café"): the query is
+/// folded in Rust; columns are folded in SQL with a replace chain (SQLite
+/// lower() is ASCII-only, so both letter cases are replaced).
+const FOLD: &[(char, &str)] = &[
+    ('à', "a"), ('á', "a"), ('â', "a"), ('ã', "a"), ('ä', "a"), ('å', "a"), ('ā', "a"), ('ă', "a"), ('ą', "a"), ('ǎ', "a"),
+    ('æ', "ae"), ('ç', "c"), ('ć', "c"), ('ĉ', "c"), ('ċ', "c"), ('č', "c"),
+    ('ď', "d"), ('đ', "d"), ('ð', "d"),
+    ('è', "e"), ('é', "e"), ('ê', "e"), ('ë', "e"), ('ē', "e"), ('ĕ', "e"), ('ė', "e"), ('ę', "e"), ('ě', "e"),
+    ('ĝ', "g"), ('ğ', "g"), ('ġ', "g"), ('ģ', "g"), ('ĥ', "h"), ('ħ', "h"),
+    ('ì', "i"), ('í', "i"), ('î', "i"), ('ï', "i"), ('ĩ', "i"), ('ī', "i"), ('ĭ', "i"), ('į', "i"), ('ı', "i"), ('ǐ', "i"),
+    ('ĺ', "l"), ('ļ', "l"), ('ľ', "l"), ('ŀ', "l"), ('ł', "l"),
+    ('ñ', "n"), ('ń', "n"), ('ņ', "n"), ('ň', "n"), ('ŋ', "n"),
+    ('ò', "o"), ('ó', "o"), ('ô', "o"), ('õ', "o"), ('ö', "o"), ('ø', "o"), ('ō', "o"), ('ŏ', "o"), ('ő', "o"), ('ǒ', "o"),
+    ('œ', "oe"),
+    ('ŕ', "r"), ('ŗ', "r"), ('ř', "r"),
+    ('ś', "s"), ('ŝ', "s"), ('ş', "s"), ('š', "s"), ('ș', "s"), ('ß', "ss"),
+    ('ţ', "t"), ('ť', "t"), ('ŧ', "t"), ('ț', "t"),
+    ('ù', "u"), ('ú', "u"), ('û', "u"), ('ü', "u"), ('ũ', "u"), ('ū', "u"), ('ŭ', "u"), ('ů', "u"), ('ű', "u"), ('ų', "u"), ('ǔ', "u"),
+    ('ý', "y"), ('ÿ', "y"), ('ŷ', "y"), ('ỳ', "y"), ('ỵ', "y"), ('ỷ', "y"), ('ỹ', "y"),
+    ('ź', "z"), ('ż', "z"), ('ž', "z"),
+];
+
+fn fold_text(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let lc = c.to_lowercase().next().unwrap_or(c);
+            match FOLD.iter().find(|(f, _)| *f == lc) {
+                Some((_, r)) => r.chars().collect::<Vec<_>>(),
+                None => vec![lc],
+            }
+        })
+        .collect()
+}
+
+fn fold_sql(col: &str) -> String {
+    let mut e = format!("lower({col})");
+    for (c, r) in FOLD {
+        e = format!("replace({e}, '{c}', '{r}')");
+        let mut up = c.to_uppercase();
+        if let Some(u) = up.next() {
+            if up.next().is_none() {
+                e = format!("replace({e}, '{u}', '{r}')");
+            }
+        }
+    }
+    e
+}
+
 impl Library {
     pub fn open(db_path: &Path, events: Arc<Events>) -> Result<Library, String> {
         if let Some(p) = db_path.parent() {
@@ -371,9 +419,13 @@ impl Library {
     pub fn tracks(&self, sort: &str, filter: Option<&str>, offset: i64, limit: i64) -> Value {
         let (total, items) = match filter {
             Some(f) if !f.trim().is_empty() => {
-                let like = format!("%{}%", f.trim().replace('%', "").replace('_', ""));
+                let like = format!("%{}%", fold_text(f.trim().replace('%', "").replace('_', "").as_str()));
+                let where_sql = format!(
+                    "WHERE {} LIKE ?1 OR {} LIKE ?1 OR {} LIKE ?1 OR {} LIKE ?1",
+                    fold_sql("title"), fold_sql("artists"), fold_sql("album"), fold_sql("genres")
+                );
                 self.query_tracks(
-                    "WHERE title LIKE ?1 OR artists LIKE ?1 OR album LIKE ?1 OR genres LIKE ?1",
+                    &where_sql,
                     &[&like],
                     &Self::track_order(sort),
                     offset,
@@ -455,6 +507,9 @@ impl Library {
             )
         };
         match sort {
+            "dateAdded" => items.sort_by(|a, b| {
+                b["dateAdded"].as_i64().unwrap_or(0).cmp(&a["dateAdded"].as_i64().unwrap_or(0))
+            }),
             "album" => items.sort_by(|a, b| key(a).1.cmp(&key(b).1)),
             "year" => items.sort_by(|a, b| key(b).2.cmp(&key(a).2)),
             "artist" | _ => items.sort_by(|a, b| key(a).cmp(&key(b))),
@@ -469,8 +524,8 @@ impl Library {
 
     pub fn artists(&self, kind: &str) -> Value {
         let col = if kind == "album" { "album_artists" } else { "artists" };
-        let counts = self.collect_distinct(col);
-        // Album counts per artist need the album keys: one pass over the rows.
+        // One pass over the rows: per-artist spelling counts (most common
+        // spelling wins, like collect_distinct) and album sets together.
         let conn = self.conn.lock().unwrap();
         let mut st = match conn.prepare(&format!("SELECT {col}, album_key FROM tracks")) {
             Ok(s) => s,
@@ -481,24 +536,30 @@ impl Library {
                 Ok((r.get::<_, String>(0).unwrap_or_default(), r.get::<_, String>(1).unwrap_or_default()))
             })
             .map(|it| it.collect::<Vec<_>>()).unwrap_or_default();
+        drop(st);
+        drop(conn);
+        let mut spellings: HashMap<String, HashMap<String, i64>> = HashMap::new();
         let mut albums_per: HashMap<String, HashSet<String>> = HashMap::new();
         for row in rows.into_iter().flatten() {
             if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&row.0) {
                 for v in arr {
-                    if let Some(name) = v.as_str().map(str::trim) {
-                        albums_per
-                            .entry(name.to_lowercase())
-                            .or_default()
-                            .insert(row.1.clone());
+                    if let Some(name) = v.as_str().map(str::trim).filter(|n| !n.is_empty()) {
+                        let key = name.to_lowercase();
+                        *spellings.entry(key.clone()).or_default().entry(name.to_string()).or_insert(0) += 1;
+                        albums_per.entry(key).or_default().insert(row.1.clone());
                     }
                 }
             }
         }
-        drop(st);
-        drop(conn);
-        let mut items: Vec<Value> = counts
+        let mut items: Vec<Value> = spellings
             .into_iter()
-            .map(|(key, (name, track_count))| {
+            .map(|(key, forms)| {
+                let track_count: i64 = forms.values().sum();
+                let name = forms
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|f| f.0)
+                    .unwrap_or_else(|| key.clone());
                 json!({
                     "name": name,
                     "trackCount": track_count,
@@ -551,7 +612,7 @@ impl Library {
 
     pub fn artist(&self, name: &str) -> Value {
         let track_ids = self.ids_by_where(
-            "WHERE name_in(artists, ?1) ORDER BY album COLLATE NOCASE, disc_no, track_no, title COLLATE NOCASE",
+            "WHERE (name_in(artists, ?1) OR name_in(album_artists, ?1)) ORDER BY album COLLATE NOCASE, disc_no, track_no, title COLLATE NOCASE",
             &[&name],
             "",
         );
@@ -598,7 +659,7 @@ impl Library {
             &[&prefix, &deep_prefix],
             "title COLLATE NOCASE",
             0,
-            100000,
+            5000,
         );
         // Subfolders: direct child directories of the path.
         let mut subfolders = Vec::new();
@@ -622,13 +683,23 @@ impl Library {
     }
 
     pub fn add_folder(&self, path: &str) -> Result<Value, String> {
+        if !Path::new(path).is_dir() {
+            return Err(format!("That folder is not there: {path}"));
+        }
+        // One row per folder however it was typed ("D:\Music\", "d:/music").
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        let stored = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+            if trimmed.len() == 2 { path } else { trimmed }
+        } else {
+            trimmed
+        };
         {
             let conn = self.conn.lock().unwrap();
-            conn.execute("INSERT OR IGNORE INTO folders(path) VALUES (?1)", params![path])
+            conn.execute("INSERT OR IGNORE INTO folders(path) VALUES (?1)", params![stored])
                 .map_err(|e| e.to_string())?;
         }
         self.events.emit("library.changed", json!({}));
-        Ok(json!({ "ok": true, "path": path }))
+        Ok(json!({ "ok": true, "path": stored }))
     }
 
     pub fn remove_folder(&self, id: i64) -> Result<Value, String> {
@@ -672,9 +743,14 @@ impl Library {
     // ---- search ----
 
     pub fn search(&self, q: &str) -> Value {
-        let like = format!("%{}%", q.trim().replace('%', "").replace('_', ""));
+        let folded = fold_text(q.trim().replace('%', "").replace('_', "").as_str());
+        let like = format!("%{folded}%");
+        let where_sql = format!(
+            "WHERE {} LIKE ?1 OR {} LIKE ?1 OR {} LIKE ?1 OR {} LIKE ?1",
+            fold_sql("title"), fold_sql("artists"), fold_sql("album"), fold_sql("genres")
+        );
         let (_, tracks) = self.query_tracks(
-            "WHERE title LIKE ?1 OR artists LIKE ?1 OR album LIKE ?1",
+            &where_sql,
             &[&like],
             "title COLLATE NOCASE",
             0,
@@ -683,14 +759,14 @@ impl Library {
         let albums = self.album_rows(None, None);
         let albums: Vec<Value> = albums
             .into_iter()
-            .filter(|a| a["name"].as_str().unwrap_or("").to_lowercase().contains(&q.to_lowercase()))
+            .filter(|a| fold_text(a["name"].as_str().unwrap_or("")).contains(&folded))
             .take(50)
             .collect();
-        let ql = q.trim().to_lowercase();
+        let ql = fold_text(q.trim());
         let mut artists: Vec<(String, i64)> = self
             .collect_distinct("artists")
             .into_iter()
-            .filter(|(key, _)| key.contains(&ql))
+            .filter(|(key, _)| fold_text(key).contains(&ql))
             .map(|(_, shown)| shown)
             .collect();
         // Busiest artists first, so the one you meant is near the top.
@@ -707,15 +783,21 @@ impl Library {
 
     pub fn set_love(&self, id: i64, love: bool) -> Result<Value, String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE tracks SET love = ?2 WHERE id = ?1", params![id, love as i64])
+        let n = conn.execute("UPDATE tracks SET love = ?2 WHERE id = ?1", params![id, love as i64])
             .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("That song is no longer in the library".into());
+        }
         Ok(json!({ "ok": true }))
     }
 
     pub fn set_rating(&self, id: i64, rating: i64) -> Result<Value, String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE tracks SET rating = ?2 WHERE id = ?1", params![id, rating.clamp(0, 5)])
+        let n = conn.execute("UPDATE tracks SET rating = ?2 WHERE id = ?1", params![id, rating.clamp(0, 5)])
             .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("That song is no longer in the library".into());
+        }
         Ok(json!({ "ok": true }))
     }
 
@@ -892,8 +974,10 @@ impl Library {
         let entries = PlaylistText::parse(&bytes).paths();
         let mut items = Vec::new();
         let mut missing = 0i64;
+        let mut missing_paths: Vec<String> = Vec::new();
         for (line, raw) in entries.into_iter().enumerate() {
-            match self.track_by_path(&logic::resolve_playlist_path(&raw, &playlist_dir)) {
+            let resolved = logic::resolve_playlist_path(&raw, &playlist_dir);
+            match self.track_by_path(&resolved) {
                 // "entry" is the song's line in the file. The page sends it
                 // back for remove and reorder, so a missing song hidden from
                 // the list never shifts which line gets changed.
@@ -901,10 +985,13 @@ impl Library {
                     t["entry"] = json!(line);
                     items.push(t);
                 }
-                None => missing += 1,
+                None => {
+                    missing += 1;
+                    missing_paths.push(resolved.clone());
+                }
             }
         }
-        json!({ "items": items, "missing": missing, "playlistRevision": playlist_text::revision(&bytes) })
+        json!({ "items": items, "missing": missing, "missingPaths": missing_paths, "playlistRevision": playlist_text::revision(&bytes) })
     }
 
     /// Change one of the app's playlists: read it, change its entries, save
@@ -997,6 +1084,38 @@ impl Library {
     /// Make an empty playlist. Answers its `path` (what the list shows) and
     /// `name`. A blank name, or one the list already shows in either
     /// extension or any case, is refused and nothing is written.
+    /// Copy a playlist file (.m3u/.m3u8, any folder) into the app's
+    /// Playlists folder so it shows in the list. A name already taken gets
+    /// " (2)", " (3)" and so on; the file itself is copied, never moved.
+    pub fn playlist_import(&self, source: &str) -> Result<Value, String> {
+        let src = Path::new(source);
+        let is_m3u = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"));
+        if !is_m3u || !src.is_file() {
+            return Err("Pick a playlist file (.m3u or .m3u8)".into());
+        }
+        let dir = self.playlists_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let base = src
+            .file_stem()
+            .map(|s| sanitize_playlist_name(&s.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Imported playlist".into());
+        let ext = if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8")) { "m3u8" } else { "m3u" };
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.playlist_named(&name, None).is_some() {
+            name = format!("{base} ({n})");
+            n += 1;
+        }
+        let dest = dir.join(format!("{name}.{ext}"));
+        std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+        self.events.emit("library.changed", json!({}));
+        Ok(json!({ "ok": true, "path": dest.to_string_lossy(), "name": name }))
+    }
+
     pub fn playlist_create(&self, name: &str) -> Result<Value, String> {
         let name = playlist_name(name)?;
         let dir = self.playlists_dir();
@@ -1116,11 +1235,18 @@ impl Library {
         }
         loop {
             self.rescan_once(events);
-            if !AGAIN.swap(false, Ordering::AcqRel) {
-                break;
+            if AGAIN.swap(false, Ordering::AcqRel) {
+                continue;
             }
+            SCANNING.store(false, Ordering::Release);
+            // A request that landed between the swap above and clearing the
+            // flag would be lost: take it back if nobody else has.
+            if AGAIN.load(Ordering::Acquire) && !SCANNING.swap(true, Ordering::AcqRel) {
+                AGAIN.store(false, Ordering::Release);
+                continue;
+            }
+            break;
         }
-        SCANNING.store(false, Ordering::Release);
     }
 
     fn rescan_once(&self, events: &Arc<Events>) {
@@ -1140,7 +1266,10 @@ impl Library {
             let conn = self.conn.lock().unwrap();
             let mut st = match conn.prepare("SELECT path, mtime, id FROM tracks") {
                 Ok(s) => s,
-                Err(_) => return,
+                Err(_) => {
+                    events.emit("scan.progress", json!({ "done": total, "total": total }));
+                    return;
+                }
             };
             let rows = st
                 // Keyed in lower case, like the lookups below. A mixed-case key
@@ -1200,7 +1329,11 @@ impl Library {
     pub fn add_files(&self, paths: &[PathBuf]) {
         let mut changed = false;
         for path in paths {
-            if !path.is_file() {
+            let audio = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+            if !path.is_file() || !audio {
                 continue;
             }
             let id: Option<i64> = {
@@ -1311,6 +1444,18 @@ impl Library {
                         unwatched.push(folder);
                     }
                 }
+                if !unwatched.is_empty() {
+                    let first = unwatched[0].clone();
+                    let more = if unwatched.len() > 1 {
+                        format!(" (and {} more)", unwatched.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    crate::notice(
+                        "A music folder is offline",
+                        &format!("Songs in {first}{more} will not update on their own until the drive is back. The app keeps trying every minute."),
+                    );
+                }
                 let mut retry_at = std::time::Instant::now() + Duration::from_secs(60);
                 loop {
                     match ev_rx.recv_timeout(Duration::from_millis(500)) {
@@ -1349,6 +1494,10 @@ impl Library {
                         match cmd {
                             WatcherCmd::Add(p) => {
                                 if debouncer.watch(Path::new(&p), notify::RecursiveMode::Recursive).is_err() {
+                                    crate::notice(
+                                        "That folder cannot be watched",
+                                        &format!("{p} will not update on its own. Use Rescan in Folders after adding songs there."),
+                                    );
                                     unwatched.push(p);
                                 }
                             }

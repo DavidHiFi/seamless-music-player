@@ -408,7 +408,16 @@ impl Player {
     /// Play files that are not in the library, like a streamed online song.
     pub fn play_paths(&self, paths: &[PathBuf], artwork_url: Option<&str>) -> Result<Value, String> {
         self.bump();
-        self.opened.lock().unwrap().clear();
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| p.is_file() && crate::filetypes::is_audio_ext(p))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return Err("No file to play".into());
+        }
+        // The rest follow in order instead of being thrown away.
+        *self.opened.lock().unwrap() = paths.iter().skip(1).cloned().map(OpenItem::Path).collect();
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
         st.set_queue(Vec::new());
@@ -443,7 +452,11 @@ impl Player {
     /// cover. "Add opened files to the library" (off by default) also
     /// indexes files from outside. The rest of the list follows in order.
     pub fn play_files(&self, paths: &[PathBuf]) -> Result<Value, String> {
-        let paths: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| p.is_file() && crate::filetypes::is_audio_ext(p))
+            .cloned()
+            .collect();
         if paths.is_empty() {
             return Err("No file to play".into());
         }
@@ -466,6 +479,24 @@ impl Player {
                     all_library = false;
                     items.push(OpenItem::Path(p.clone()));
                 }
+            }
+        }
+        // Files opened one at a time from Explorer arrive as separate calls:
+        // they join the opened list already playing instead of replacing it.
+        {
+            let mut opened = self.opened.lock().unwrap();
+            if !opened.is_empty() {
+                for it in items {
+                    let dup = opened.iter().any(|o| match (o, &it) {
+                        (OpenItem::Id(x), OpenItem::Id(y)) => x == y,
+                        (OpenItem::Path(x), OpenItem::Path(y)) => x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy()),
+                        _ => false,
+                    });
+                    if !dup {
+                        opened.push(it);
+                    }
+                }
+                return Ok(json!({ "ok": true }));
             }
         }
         if all_library {
@@ -517,6 +548,20 @@ impl Player {
                 self.push_state();
             }
         }
+    }
+
+    /// Put files from outside in the opened list: at the front for next,
+    /// at the end for the queue. Nothing plays now.
+    pub fn enqueue_paths(&self, paths: &[PathBuf], next: bool) -> bool {
+        let mut o = self.opened.lock().unwrap();
+        if next {
+            for p in paths.iter().rev() {
+                o.insert(0, OpenItem::Path(p.clone()));
+            }
+        } else {
+            o.extend(paths.iter().cloned().map(OpenItem::Path));
+        }
+        true
     }
 
     /// Play the next opened file when one waits. True when it started one.
@@ -1046,6 +1091,28 @@ impl Player {
             return Err(format!("Playing on {}, but the choice could not be saved.", st.name));
         }
         Ok(device_json(&st, &id))
+    }
+
+    /// Count the song playing now when the app quits past its play
+    /// threshold, once per listening spot (quitting used to lose it).
+    pub fn count_at_quit(&self) {
+        let (id, pos) = {
+            let st = self.state.lock().unwrap();
+            (st.track_id, st.position)
+        };
+        let Some(id) = id else { return };
+        let already = {
+            let s = self.settings.settings.lock().unwrap();
+            s.last_counted_track == Some(id) && (s.last_counted_pos - pos).abs() < 1.0
+        };
+        if already {
+            return;
+        }
+        self.count_leaving(Some(id), pos);
+        self.settings.update(|s| {
+            s.last_counted_track = Some(id);
+            s.last_counted_pos = pos;
+        });
     }
 
     /// Remember the queue and position for the next start.

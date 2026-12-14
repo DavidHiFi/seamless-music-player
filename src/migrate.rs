@@ -516,13 +516,7 @@ fn import_playlists() -> Value {
     let src = dirs::audio_dir()
         .map(|d| d.join("Dopamine").join("Playlists"))
         .unwrap_or_default();
-    let dst = if std::env::var_os("SMP_DATA_DIR").is_some() {
-        crate::settings::app_dir().join("Playlists")
-    } else {
-        dirs::audio_dir()
-            .map(|d| d.join("Seamless Music Player").join("Playlists"))
-            .unwrap_or_else(|| crate::settings::app_dir().join("Playlists"))
-    };
+    let dst = crate::settings::app_dir().join("Playlists");
     let mut copied = 0i64;
     let mut names: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&src) {

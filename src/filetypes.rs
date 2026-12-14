@@ -33,6 +33,13 @@ pub const EXTENSIONS: &[&str] = &[
     "mka",
 ];
 
+/// Is this path one of the audio files the player owns (any case)?
+pub fn is_audio_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
 /// A friendly type name per extension for the Open with dialog and Settings.
 fn type_name(ext: &str) -> String {
     let what = match ext {

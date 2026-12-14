@@ -377,6 +377,16 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             let path = arg("path").as_str().unwrap_or("").to_string();
             Some(Ok(app.lib.playlist_tracks(&path)))
         }
+        "playlists.import" => {
+            let picked = rfd::FileDialog::new()
+                .set_title("Choose a playlist to import")
+                .add_filter("Playlists", &["m3u", "m3u8"])
+                .pick_file();
+            match picked {
+                Some(f) => Some(app.lib.playlist_import(&f.to_string_lossy())),
+                None => Some(Ok(json!({ "ok": false, "cancelled": true }))),
+            }
+        }
         "playlists.create" => {
             let name = arg("name").as_str().unwrap_or("").to_string();
             Some(app.lib.playlist_create(&name))
@@ -570,16 +580,22 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
         }
         "online.search" => {
             let q = arg("q").as_str().unwrap_or("").to_string();
+            let force = arg("force").as_bool().unwrap_or(false);
             let online = app.online_clone();
             std::thread::Builder::new()
                 .name("online-search".into())
-                .spawn(move || online.search(&q))
+                .spawn(move || online.search(&q, force))
                 .ok();
             Some(Ok(json!({ "ok": true })))
         }
         "online.stream" => {
             let rid = arg("resultId").as_str().unwrap_or("").to_string();
             Some(Ok(app.online.stream(&rid)))
+        }
+        "online.queue" => {
+            let rid = arg("resultId").as_str().unwrap_or("").to_string();
+            let next = arg("next").as_bool().unwrap_or(false);
+            Some(Ok(app.online.queue(&rid, next)))
         }
         "online.download" => {
             let rid = arg("resultId").as_str().unwrap_or("").to_string();
@@ -995,6 +1011,7 @@ fn close_requested(settings: &SettingsFile, window: &Window, webview: &WebView, 
         hide(window, webview, settings, proxy);
         return;
     }
+    player.count_at_quit();
     player.save_state();
     save_rect(settings, window);
     tray.take();
@@ -1117,6 +1134,15 @@ fn main() {
         }));
     }
     let watcher = library::Library::start_watcher(Arc::clone(&lib));
+    // Songs added while the app was closed show up on their own.
+    {
+        let lib = Arc::clone(&lib);
+        let ev = Arc::clone(&events);
+        std::thread::Builder::new()
+            .name("startup-rescan".into())
+            .spawn(move || lib.rescan(&ev))
+            .ok();
+    }
     let app = Arc::new(App {
         settings: Arc::clone(&settings),
         events: Arc::clone(&events),
