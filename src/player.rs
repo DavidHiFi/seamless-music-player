@@ -13,7 +13,7 @@ use crate::settings::{SettingsFile, MAX_VOLUME};
 use crate::Events;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +36,22 @@ pub struct PlayerState {
     pub speed: f64,
     pub queue: Vec<i64>,
     pub index: usize,
+    /// A tag for each queue entry, beside `queue`: one copy of a song that
+    /// sits in the queue twice stays itself through shuffle and edits.
+    pub slots: Vec<u64>,
+    /// Changes with every change to the queue's songs or their order, so
+    /// the page re-reads it exactly then and can tell a stale edit.
+    pub queue_revision: u64,
+}
+
+/// Queue entry tags, unique for the life of the process.
+static NEXT_SLOT: AtomicU64 = AtomicU64::new(1);
+
+/// The answer to a queue edit made from a view of another queue.
+pub const QUEUE_CHANGED: &str = "The queue changed meanwhile, so nothing was changed. Try again.";
+
+fn fresh_slots(n: usize) -> Vec<u64> {
+    (0..n).map(|_| NEXT_SLOT.fetch_add(1, Ordering::Relaxed)).collect()
 }
 
 impl Default for PlayerState {
@@ -55,6 +71,8 @@ impl Default for PlayerState {
             speed: 1.0,
             queue: Vec::new(),
             index: 0,
+            slots: Vec::new(),
+            queue_revision: 0,
         }
     }
 }
@@ -82,7 +100,36 @@ impl PlayerState {
                 Value::Null
             },
             "speed": self.speed,
+            // The playing copy's slot and the queue it is a slot of.
+            "queueIndex": if self.queue.is_empty() { Value::Null } else { json!(self.index) },
+            "queueRevision": self.queue_revision,
         })
+    }
+
+    /// Give every song a tag when the queue was set without them (a
+    /// restart, a test).
+    fn ensure_slots(&mut self) {
+        if self.slots.len() != self.queue.len() {
+            self.slots = fresh_slots(self.queue.len());
+        }
+    }
+
+    /// A new queue: new entries.
+    fn set_queue(&mut self, ids: Vec<i64>) {
+        self.slots = fresh_slots(ids.len());
+        self.queue = ids;
+        self.queue_revision += 1;
+    }
+
+    /// The entries with their tags.
+    fn entries(&self) -> Vec<(i64, u64)> {
+        self.queue.iter().copied().zip(self.slots.iter().copied()).collect()
+    }
+
+    /// The same entries in another order, or some of them.
+    fn set_entries(&mut self, entries: Vec<(i64, u64)>) {
+        (self.queue, self.slots) = entries.into_iter().unzip();
+        self.queue_revision += 1;
     }
 }
 
@@ -105,11 +152,13 @@ pub struct Player {
     pub settings: Arc<SettingsFile>,
     pub engine: Engine,
     state: Mutex<PlayerState>,
-    /// The queue order before shuffle, restored when shuffle goes off.
-    order_before_shuffle: Mutex<Vec<i64>>,
+    /// The queue entries before shuffle, restored when shuffle goes off.
+    order_before_shuffle: Mutex<Vec<(i64, u64)>>,
     sleep: Mutex<Sleep>,
     /// The track id preloaded into the engine as the next one.
     next_id: Mutex<Option<i64>>,
+    /// The queue entry it is, so the switch lands on that copy.
+    next_slot: Mutex<Option<u64>>,
     /// Files opened from outside (Explorer, the command line) still waiting
     /// after the one playing now, in the order they were opened.
     opened: Mutex<Vec<OpenItem>>,
@@ -125,6 +174,21 @@ pub struct Player {
 impl Player {
     pub fn new(events: Arc<Events>, lib: Arc<Library>, settings: Arc<SettingsFile>) -> Arc<Player> {
         let engine = Engine::new(Arc::clone(&settings));
+        let player = Arc::new(Player::build(events, lib, settings, engine));
+        Player::spawn_ticker(&player);
+        player
+    }
+
+    /// A Player for tests: no ticker thread and an engine whose worker
+    /// never starts, so no audio device opens and no engine event moves the
+    /// queue in the middle of a case.
+    #[cfg(test)]
+    pub fn detached(events: Arc<Events>, lib: Arc<Library>, settings: Arc<SettingsFile>) -> Player {
+        let engine = Engine::detached(Arc::clone(&settings));
+        Player::build(events, lib, settings, engine)
+    }
+
+    fn build(events: Arc<Events>, lib: Arc<Library>, settings: Arc<SettingsFile>, engine: Engine) -> Player {
         let mut state = PlayerState::default();
         {
             let s = settings.settings.lock().unwrap();
@@ -136,6 +200,7 @@ impl Player {
             state.sleep_timer = None;
             state.speed = if s.speed.is_finite() { s.speed.clamp(0.5, 2.0) } else { 1.0 };
             state.queue = s.last_queue.clone();
+            state.slots = fresh_slots(state.queue.len());
             state.index = s.last_index.min(state.queue.len().saturating_sub(1));
             if let Some(id) = s.last_track {
                 state.track_id = Some(id);
@@ -152,7 +217,7 @@ impl Player {
         }
         engine.set_volume(state.volume as f32);
         let sleep = Sleep { deadline: None, end_of_song: false };
-        let player = Arc::new(Player {
+        Player {
             events,
             lib,
             settings: Arc::clone(&settings),
@@ -161,15 +226,14 @@ impl Player {
             order_before_shuffle: Mutex::new(Vec::new()),
             sleep: Mutex::new(sleep),
             next_id: Mutex::new(None),
+            next_slot: Mutex::new(None),
             opened: Mutex::new(Vec::new()),
             viz_visible: AtomicBool::new(false),
             viz_wanted: AtomicBool::new(false),
             window_seen: AtomicBool::new(true),
             viz_shown: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-        });
-        Player::spawn_ticker(&player);
-        player
+        }
     }
 
     /// The one helper thread: engine events, the 4 Hz position push, the
@@ -204,21 +268,65 @@ impl Player {
             .and_then(|t| t["path"].as_str().map(String::from))
     }
 
-    /// The id that should come after the current one, honouring loop modes.
-    fn next_id_after(&self, index: usize, loop_mode: &str, queue: &[i64]) -> Option<i64> {
-        next_index_after(index, loop_mode, queue.len()).and_then(|i| queue.get(i).copied())
-    }
-
     /// Keep the engine's preloaded next track in step with the queue.
     fn refresh_next(&self) {
-        let (id, path) = {
-            let st = self.state.lock().unwrap();
-            let next = self.next_id_after(st.index, &st.loop_mode, &st.queue);
+        let (id, slot, path) = {
+            let mut st = self.state.lock().unwrap();
+            st.ensure_slots();
+            let at = next_index_after(st.index, &st.loop_mode, st.queue.len());
+            let next = at.and_then(|i| st.queue.get(i).copied());
+            let slot = at.and_then(|i| st.slots.get(i).copied());
             let path = next.and_then(|id| self.track_path(id));
-            (next, path)
+            (next, slot, path)
         };
         *self.next_id.lock().unwrap() = id;
-        self.engine.set_next(path.as_deref().map(Path::new));
+        *self.next_slot.lock().unwrap() = slot;
+        // The engine hands this back with the switch into it, so the switch
+        // lands on this entry even if the queue changed before it is read.
+        let plan = crate::audio::engine::NextPlan { id, slot };
+        self.engine.set_next(path.as_deref().map(Path::new), plan);
+    }
+
+    /// The engine stepped seamlessly into the track `plan` describes.
+    fn switched(&self, duration: f64, plan: crate::audio::engine::NextPlan) {
+        // The track that just finished played to its end.
+        let prev = self.state.lock().unwrap().track_id;
+        self.count_leaving(prev, f64::MAX);
+        let mut st = self.state.lock().unwrap();
+        if let Some(next) = plan.id {
+            // Loop one stays on the same place in the queue and loop all
+            // wraps to the top; only a plain step moves on. The entry
+            // itself when it is still queued. When it was taken out
+            // meanwhile, the place stays, so the song after it is still
+            // next: another copy of the same song is never taken for it.
+            let planned = next_index_after(st.index, &st.loop_mode, st.queue.len());
+            let own = plan.slot.map(|s| st.slots.iter().position(|&x| x == s));
+            st.index = match own {
+                Some(Some(i)) if st.queue.get(i) == Some(&next) => i,
+                Some(_) => st.index,
+                None => match planned {
+                    Some(i) if st.queue.get(i) == Some(&next) => i,
+                    _ => st.queue.iter().position(|&q| q == next).unwrap_or(st.index),
+                },
+            };
+            st.track_id = Some(next);
+            st.track = self.lib.track_by_id(next);
+        }
+        st.duration = duration;
+        st.position = 0.0;
+        if let Some(t) = &st.track {
+            crate::scrobble::now_playing(t);
+        }
+        drop(st);
+        if self.take_end_of_song() {
+            self.engine.pause();
+            self.engine.seek(0.0);
+            let mut st = self.state.lock().unwrap();
+            st.playing = false;
+            st.position = 0.0;
+        }
+        self.refresh_next();
+        self.push_state();
     }
 
     /// Start a track by id: engine play at `seek`, state and preload follow.
@@ -259,19 +367,24 @@ impl Player {
     // ------------------------------------------------------------------
 
     pub fn play(&self, track_ids: &[i64], start: usize) -> Result<Value, String> {
+        // Refused before anything changes: the queue, the position and the
+        // pause state stay as they were.
+        play_guard(track_ids, start)?;
         self.bump();
         self.opened.lock().unwrap().clear();
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
-        st.queue = track_ids.to_vec();
+        st.set_queue(track_ids.to_vec());
         st.index = start.min(track_ids.len().saturating_sub(1));
         // With shuffle on, a new list plays in shuffled order from the song
-        // picked; turning shuffle off goes back to the list as given.
+        // picked; turning shuffle off goes back to the list as given, on
+        // the same copy.
         {
             let mut order = self.order_before_shuffle.lock().unwrap();
             if st.shuffle && st.queue.len() > 1 {
-                *order = st.queue.clone();
-                st.queue = self.shuffled(&st.queue, st.index);
+                *order = st.entries();
+                let mixed = self.shuffled(&st.entries(), st.index);
+                st.set_entries(mixed);
                 st.index = 0;
             } else {
                 order.clear();
@@ -298,7 +411,7 @@ impl Player {
         self.opened.lock().unwrap().clear();
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
-        st.queue.clear();
+        st.set_queue(Vec::new());
         st.index = 0;
         st.playing = true;
         st.position = 0.0;
@@ -377,7 +490,7 @@ impl Player {
             OpenItem::Id(id) => {
                 let mut st = self.state.lock().unwrap();
                 self.count_leaving(st.track_id, st.position);
-                st.queue = vec![*id];
+                st.set_queue(vec![*id]);
                 st.index = 0;
                 st.playing = true;
                 st.position = 0.0;
@@ -390,7 +503,7 @@ impl Player {
                 let track = crate::library::external_track(path);
                 let mut st = self.state.lock().unwrap();
                 self.count_leaving(st.track_id, st.position);
-                st.queue.clear();
+                st.set_queue(Vec::new());
                 st.index = 0;
                 st.playing = true;
                 st.position = 0.0;
@@ -399,7 +512,7 @@ impl Player {
                 st.track = Some(track);
                 drop(st);
                 // A preloaded library song must not follow a file from outside.
-                self.engine.set_next(None);
+                self.engine.set_next(None, crate::audio::engine::NextPlan::default());
                 self.engine.play(path, 0.0);
                 self.push_state();
             }
@@ -555,38 +668,30 @@ impl Player {
         {
             let mut st = self.state.lock().unwrap();
             st.shuffle = on;
+            st.ensure_slots();
             let mut order = self.order_before_shuffle.lock().unwrap();
             if on {
                 if order.is_empty() && st.queue.len() > 1 {
-                    *order = st.queue.clone();
+                    *order = st.entries();
                 }
                 // The song playing now stays on top; the rest follow in a new order.
-                st.queue = self.shuffled(&st.queue, st.index);
+                let mixed = self.shuffled(&st.entries(), st.index);
+                st.set_entries(mixed);
                 st.index = 0;
             } else if !order.is_empty() {
-                let cur = st.queue.get(st.index).copied();
-                // Back to the list as it was, minus songs removed while
-                // shuffled, plus songs added since (in the order they sit).
-                let mut left: HashMap<i64, usize> = HashMap::new();
-                for &id in &st.queue {
-                    *left.entry(id).or_default() += 1;
-                }
-                let mut back: Vec<i64> = Vec::with_capacity(st.queue.len());
-                for &id in order.iter() {
-                    if let Some(n) = left.get_mut(&id).filter(|n| **n > 0) {
-                        *n -= 1;
-                        back.push(id);
-                    }
-                }
-                for &id in &st.queue {
-                    if let Some(n) = left.get_mut(&id).filter(|n| **n > 0) {
-                        *n -= 1;
-                        back.push(id);
-                    }
-                }
-                st.queue = back;
+                // Back to the list as it was, minus entries removed while
+                // shuffled, plus entries added since (in the order they sit),
+                // on the very copy that plays: a song in the queue twice
+                // never jumps to its other copy.
+                let cur = st.slots.get(st.index).copied();
+                let now: HashSet<u64> = st.slots.iter().copied().collect();
+                let before: HashSet<u64> = order.iter().map(|&(_, slot)| slot).collect();
+                let mut back: Vec<(i64, u64)> =
+                    order.iter().copied().filter(|(_, slot)| now.contains(slot)).collect();
+                back.extend(st.entries().into_iter().filter(|(_, slot)| !before.contains(slot)));
+                st.set_entries(back);
                 *order = Vec::new();
-                st.index = cur.and_then(|c| st.queue.iter().position(|&x| x == c)).unwrap_or(0);
+                st.index = cur.and_then(|c| st.slots.iter().position(|&s| s == c)).unwrap_or(0);
             }
         }
         drop(self.state.lock().unwrap());
@@ -595,8 +700,8 @@ impl Player {
         Ok(json!({ "ok": true }))
     }
 
-    /// The queue in a random order with the song at `keep` moved to the top.
-    fn shuffled(&self, queue: &[i64], keep: usize) -> Vec<i64> {
+    /// The queue in a random order with the entry at `keep` moved to the top.
+    fn shuffled<T: Copy>(&self, queue: &[T], keep: usize) -> Vec<T> {
         let mut q = queue.to_vec();
         if q.is_empty() {
             return q;
@@ -676,20 +781,38 @@ impl Player {
 
     pub fn queue_json(&self) -> Value {
         let st = self.state.lock().unwrap();
-        queue_view(&st.queue, st.index, |id| self.lib.tracks_by_ids(&[id]).into_iter().next())
+        let mut view = queue_view(&st.queue, st.index, |id| self.lib.tracks_by_ids(&[id]).into_iter().next());
+        // The queue these slots belong to: an edit made from this view names
+        // it, and one made from an older view is refused.
+        view["queueRevision"] = json!(st.queue_revision);
+        view
+    }
+
+    /// Refuse an edit made from a view of an older queue. (`None` is the
+    /// app's own edit; the page always names the revision it showed.)
+    fn check_revision(st: &PlayerState, seen: Option<u64>) -> Result<(), String> {
+        match seen {
+            Some(seen) if seen != st.queue_revision => Err(QUEUE_CHANGED.into()),
+            _ => Ok(()),
+        }
     }
 
     pub fn queue_add(&self, track_ids: &[i64], next: bool) -> Result<Value, String> {
+        if track_ids.is_empty() {
+            return Err("nothing to add".into());
+        }
         {
             let mut st = self.state.lock().unwrap();
+            st.ensure_slots();
+            let mut entries = st.entries();
+            let added: Vec<(i64, u64)> = track_ids.iter().copied().zip(fresh_slots(track_ids.len())).collect();
             if next {
-                let at = (st.index + 1).min(st.queue.len());
-                for (i, id) in track_ids.iter().enumerate() {
-                    st.queue.insert(at + i, *id);
-                }
+                let at = (st.index + 1).min(entries.len());
+                entries.splice(at..at, added);
             } else {
-                st.queue.extend_from_slice(track_ids);
+                entries.extend(added);
             }
+            st.set_entries(entries);
         }
         self.refresh_next();
         self.push_state();
@@ -697,21 +820,37 @@ impl Player {
     }
 
     pub fn queue_remove(&self, indexes: &[usize]) -> Result<Value, String> {
+        self.queue_remove_seen(indexes, None)
+    }
+
+    /// Remove queue slots. A slot no longer there refuses the whole removal,
+    /// and so does a `seen` revision older than the queue's: the page is out
+    /// of date and would take out the wrong copy.
+    pub fn queue_remove_seen(&self, indexes: &[usize], seen: Option<u64>) -> Result<Value, String> {
         let mut restart = false;
         {
             let mut st = self.state.lock().unwrap();
+            Self::check_revision(&st, seen)?;
+            st.ensure_slots();
             let mut idx: Vec<usize> = indexes.to_vec();
             idx.sort_unstable();
             idx.dedup();
-            idx.retain(|&i| i < st.queue.len());
+            if idx.is_empty() {
+                return Err("No songs to remove".into());
+            }
+            if idx.last().is_some_and(|&i| i >= st.queue.len()) {
+                return Err("That song is no longer in the queue".into());
+            }
             let cur = st.index;
             let removed_current = st.track_id.is_some() && idx.contains(&cur);
             // Songs taken out above the playing one shift it up; the old
             // clamp left the index pointing one song too far down.
             let above = idx.iter().filter(|&&i| i < cur).count();
+            let mut entries = st.entries();
             for &i in idx.iter().rev() {
-                st.queue.remove(i);
+                entries.remove(i);
             }
+            st.set_entries(entries);
             st.index = cur.saturating_sub(above).min(st.queue.len().saturating_sub(1));
             if removed_current {
                 if st.queue.is_empty() {
@@ -721,7 +860,7 @@ impl Player {
                     st.track = None;
                     st.duration = 0.0;
                     self.engine.pause();
-                    self.engine.set_next(None);
+                    self.engine.set_next(None, crate::audio::engine::NextPlan::default());
                 } else {
                     // The playing song left the queue: the one after it starts.
                     restart = true;
@@ -746,11 +885,24 @@ impl Player {
     }
 
     pub fn queue_move(&self, from: usize, to: usize) -> Result<Value, String> {
+        self.queue_move_seen(from, to, None)
+    }
+
+    /// Move one queue slot to another. Slots no longer there, or a `seen`
+    /// revision older than the queue's, refuse it.
+    pub fn queue_move_seen(&self, from: usize, to: usize, seen: Option<u64>) -> Result<Value, String> {
         {
             let mut st = self.state.lock().unwrap();
-            if from < st.queue.len() && to < st.queue.len() && from != to {
-                let id = st.queue.remove(from);
-                st.queue.insert(to, id);
+            Self::check_revision(&st, seen)?;
+            st.ensure_slots();
+            if from >= st.queue.len() || to >= st.queue.len() {
+                return Err("That song is no longer in the queue".into());
+            }
+            if from != to {
+                let mut entries = st.entries();
+                let entry = entries.remove(from);
+                entries.insert(to, entry);
+                st.set_entries(entries);
                 // Follow the playing slot by position, so a song that sits in
                 // the queue twice does not send the index to its other copy.
                 let cur = st.index;
@@ -963,39 +1115,12 @@ fn ticker_loop(p: Arc<Player>) {
         // Engine events: track ends and seamless switches.
         while let Ok(ev) = p.engine.events.lock().unwrap().try_recv() {
             match ev {
-                crate::audio::engine::EngineEv::Switched { duration, crossfaded: _, .. } => {
-                    // The track that just finished played to its end.
-                    let prev = p.state.lock().unwrap().track_id;
-                    p.count_leaving(prev, f64::MAX);
-                    let mut st = p.state.lock().unwrap();
-                    if let Some(next) = *p.next_id.lock().unwrap() {
-                        // Loop one stays on the same place in the queue and
-                        // loop all wraps to the top; only a plain step moves on.
-                        // The old "+1" walked off a looped song after one repeat.
-                        let planned = next_index_after(st.index, &st.loop_mode, st.queue.len());
-                        st.index = match planned {
-                            Some(i) if st.queue.get(i) == Some(&next) => i,
-                            _ => st.queue.iter().position(|&q| q == next).unwrap_or(st.index),
-                        };
-                        st.track_id = Some(next);
-                        st.track = p.lib.track_by_id(next);
-                    }
-                    st.duration = duration;
-                    st.position = 0.0;
-                    if let Some(t) = &st.track {
-                        crate::scrobble::now_playing(t);
-                    }
-                    drop(st);
-                    if p.take_end_of_song() {
-                        p.engine.pause();
-                        p.engine.seek(0.0);
-                        let mut st = p.state.lock().unwrap();
-                        st.playing = false;
-                        st.position = 0.0;
-                    }
-                    p.refresh_next();
-                    p.push_state();
-                }
+                // A switch or an end from before the newest play is about a
+                // track that no longer plays: it changes nothing.
+                crate::audio::engine::EngineEv::Switched { play_no, .. }
+                | crate::audio::engine::EngineEv::Ended { play_no, .. }
+                    if play_no != p.engine.plays() => {}
+                crate::audio::engine::EngineEv::Switched { duration, plan, .. } => p.switched(duration, plan),
                 crate::audio::engine::EngineEv::Ended { natural, .. } => {
                     let id = p.state.lock().unwrap().track_id;
                     if natural {
@@ -1178,6 +1303,33 @@ fn queue_view(queue: &[i64], index: usize, mut find: impl FnMut(i64) -> Option<V
     json!({ "items": items, "index": shown })
 }
 
+/// Whether a play request has something to play: songs, and a start among
+/// them. An empty answer (an unreadable or empty playlist, a failed read) or
+/// a start past the end (the chosen song went away) is refused.
+pub fn play_guard(track_ids: &[i64], start: usize) -> Result<(), String> {
+    if track_ids.is_empty() {
+        return Err("There is nothing to play here, so the queue was left as it was".into());
+    }
+    if start >= track_ids.len() {
+        return Err("That song is no longer in the list, so the queue was left as it was".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod play_guard_tests {
+    use super::play_guard;
+
+    #[test]
+    fn play_needs_songs_and_a_start_among_them() {
+        assert!(play_guard(&[], 0).is_err());
+        assert!(play_guard(&[11], 1).is_err());
+        assert!(play_guard(&[11, 22, 11], 3).is_err());
+        assert!(play_guard(&[11, 22, 11], 2).is_ok());
+        assert!(play_guard(&[11], 0).is_ok());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1284,3 +1436,98 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/rust/player_rig.rs"]
+mod case_rig;
+#[cfg(test)]
+#[path = "../tests/rust/queue_cases.rs"]
+mod queue_cases;
+
+#[cfg(test)]
+mod queue_revision_tests {
+    use super::case_rig::rig;
+    use super::queue_cases::QueueRig;
+
+    /// A remove or a move made from an older view of the queue (a shuffle
+    /// or another edit landed first) is refused and changes nothing; one
+    /// made from the current view goes through.
+    use crate::audio::engine::NextPlan;
+
+    /// Review r1/r2: a seamless switch lands on the entry it was preloaded
+    /// with, even when a queue edit moved it before the switch was read.
+    #[test]
+    fn a_switch_lands_on_its_own_entry_after_a_move() {
+        let r = rig(&[11, 22, 33]);
+        r.seed(&[11, 22, 33], 0, 0.0, true);
+        let slot = r.p().state.lock().unwrap().slots[1];
+        let plan = NextPlan { id: Some(22), slot: Some(slot) };
+        r.p().queue_move_seen(2, 1, None).unwrap();
+        r.p().switched(180.0, plan);
+        let st = r.p().state.lock().unwrap();
+        assert_eq!((st.track_id, st.queue.clone(), st.index), (Some(22), vec![11, 33, 22], 2));
+    }
+
+    /// Review r2: when the entry switched into was taken out meanwhile, the
+    /// song after it stays next; another copy of it is never taken for it.
+    #[test]
+    fn a_switch_into_a_removed_entry_keeps_the_next_song_next() {
+        let r = rig(&[11, 22, 33]);
+        r.seed(&[11, 22, 33, 22], 0, 0.0, true);
+        let slot = r.p().state.lock().unwrap().slots[1];
+        let plan = NextPlan { id: Some(22), slot: Some(slot) };
+        r.p().queue_remove_seen(&[1], None).unwrap();
+        r.p().switched(180.0, plan);
+        let (track, index) = {
+            let st = r.p().state.lock().unwrap();
+            (st.track_id, st.index)
+        };
+        assert_eq!((track, index), (Some(22), 0), "the last copy of 22 was taken for it");
+        assert_eq!(*r.p().next_id.lock().unwrap(), Some(33), "33 is still next");
+    }
+
+    /// Review r2: plays are counted as they are asked for, so a switch or an
+    /// end from before the newest play is told apart.
+    #[test]
+    fn the_engine_counts_the_plays_asked_for() {
+        let r = rig(&[11]);
+        let before = r.p().engine.plays();
+        r.p().engine.play(std::path::Path::new("C:\\none.flac"), 0.0);
+        assert_eq!(r.p().engine.plays(), before + 1);
+    }
+
+    #[test]
+    fn edits_from_an_older_queue_are_refused() {
+        let r = rig(&[11, 22, 33]);
+        r.seed(&[11, 22, 11, 33], 2, 0.0, true);
+        let seen = r.queue_json()["queueRevision"].as_u64().unwrap();
+        r.shuffle(true).unwrap();
+        let before = r.snap();
+        assert!(r.p().queue_remove_seen(&[1], Some(seen)).is_err());
+        assert!(r.p().queue_move_seen(1, 2, Some(seen)).is_err());
+        assert_eq!(r.snap(), before, "a stale edit changed the queue");
+        let now = r.state_json()["queueRevision"].as_u64().unwrap();
+        assert_eq!(r.queue_json()["queueRevision"].as_u64(), Some(now));
+        r.p().queue_remove_seen(&[1], Some(now)).unwrap();
+        assert_eq!(r.snap().queue.len(), 3);
+    }
+
+    /// The playing copy keeps playing through shuffle on, an edit and
+    /// shuffle off, and the state names its slot throughout.
+    #[test]
+    fn the_playing_copy_survives_shuffle_and_edits() {
+        let r = rig(&[11, 22, 33]);
+        r.seed(&[11, 22, 11, 33, 11], 2, 0.0, true);
+        r.shuffle(true).unwrap();
+        r.remove(&[r.snap().queue.iter().rposition(|&id| id == 22).unwrap()]).unwrap();
+        r.shuffle(false).unwrap();
+        let off = r.snap();
+        assert_eq!(off.queue, vec![11, 11, 33, 11]);
+        assert_eq!(off.index, 1, "the second 11 was playing: {off:?}");
+        assert_eq!(r.state_json()["queueIndex"].as_u64(), Some(1));
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/rust/recheck_queue.rs"]
+mod recheck_queue;

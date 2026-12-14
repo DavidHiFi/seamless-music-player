@@ -3,6 +3,7 @@
 //! Dopamine import (migrate.rs) fills it from a copy of the old database.
 
 use crate::logic;
+use crate::playlist_text::{self, PlaylistText};
 use crate::settings::{app_dir, art_dir};
 use crate::Events;
 use rusqlite::{params, Connection, Row};
@@ -786,15 +787,70 @@ impl Library {
         out
     }
 
-    fn playlist_file(&self, path: &str) -> Option<PathBuf> {
-        // Accepts either a full file path or a playlist name.
+    /// The playlist file a page path (or a bare playlist name) names, for
+    /// reading. Only `.m3u` and `.m3u8` files are read as playlists.
+    fn playlist_file(&self, path: &str) -> Result<PathBuf, PlaylistError> {
         let p = PathBuf::from(path);
-        if p.extension().is_some() && p.exists() {
-            return Some(p);
+        let p = if path.trim().is_empty() {
+            return Err(PlaylistError::Gone);
+        } else if p.extension().is_none() && p.components().count() == 1 {
+            // A bare name: the app's own playlist of that name.
+            let name = sanitize_playlist_name(path);
+            let found = self
+                .playlist_files()
+                .into_iter()
+                .find(|f| f.file_stem().is_some_and(|s| s.to_string_lossy() == name));
+            found.ok_or(PlaylistError::Gone)?
+        } else {
+            p
+        };
+        if !is_playlist_name(&p) {
+            return Err(PlaylistError::NotPlaylist);
         }
-        let safe = sanitize_playlist_name(path);
-        let file = self.playlists_dir().join(format!("{safe}.m3u"));
-        file.exists().then_some(file)
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) if meta.is_file() => Ok(p),
+            Ok(meta) if meta.is_dir() => Err(PlaylistError::Unreadable("it is a folder".into())),
+            Ok(_) => Err(PlaylistError::NotPlaylist),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(PlaylistError::Gone),
+            Err(e) => Err(PlaylistError::Unreadable(e.to_string())),
+        }
+    }
+
+    /// The playlist file an edit may change: an existing regular `.m3u` or
+    /// `.m3u8` file directly inside the app's Playlists folder, with a name
+    /// the list shows. A stale path (renamed or deleted since the page
+    /// listed it), a song, a text file or anything elsewhere is refused and
+    /// left exactly as it is.
+    fn managed_playlist(&self, path: &str) -> Result<PathBuf, String> {
+        let file = self.playlist_file(path).map_err(|e| e.to_string())?;
+        let folder = std::fs::canonicalize(self.playlists_dir())
+            .map_err(|_| PlaylistError::Gone.to_string())?;
+        let inside = file
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|d| d == folder);
+        let named = file
+            .file_stem()
+            .is_some_and(|s| !sanitize_playlist_name(&s.to_string_lossy()).is_empty());
+        if !inside || !named {
+            return Err(PlaylistError::NotPlaylist.to_string());
+        }
+        Ok(file)
+    }
+
+    /// The app's playlist already called `name` (any case, `.m3u` or
+    /// `.m3u8`), other than `except`.
+    fn playlist_named(&self, name: &str, except: Option<&Path>) -> Option<PathBuf> {
+        let want = name.to_lowercase();
+        // `except` is in the same folder (an edit checked that), so its file
+        // name alone tells it apart, in any case, as Windows does.
+        let own = |f: &Path| -> String { f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default() };
+        let skip = except.map(own);
+        self.playlist_files().into_iter().find(|f| {
+            skip.as_deref() != Some(own(f).as_str())
+                && f.file_stem()
+                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == want)
+        })
     }
 
     pub fn playlists(&self) -> Value {
@@ -803,10 +859,7 @@ impl Library {
             .iter()
             .map(|p| {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                let count = read_playlist_text(p)
-                    .map(|body| logic::read_m3u(&body, &dir).len())
-                    .unwrap_or(0);
+                let count = std::fs::read(p).map(|b| PlaylistText::parse(&b).len()).unwrap_or(0);
                 json!({
                     "path": p.to_string_lossy(),
                     "name": name,
@@ -817,17 +870,30 @@ impl Library {
         json!(items)
     }
 
+    /// The songs of a playlist. A playlist that is gone or can't be read
+    /// answers `error` ("gone" or "unreadable") with a `message`, never an
+    /// empty list: the page offers Retry and nothing plays or edits on it.
+    /// `playlistRevision` names the file as read; edits by line number send
+    /// it back.
     pub fn playlist_tracks(&self, path: &str) -> Value {
-        let Some(file) = self.playlist_file(path) else {
-            return json!({ "items": [], "missing": 0 });
+        let failed = |e: PlaylistError| {
+            json!({ "items": [], "missing": 0, "error": e.code(), "message": e.to_string() })
         };
-        let body = read_playlist_text(&file).unwrap_or_default();
+        let file = match self.playlist_file(path) {
+            Ok(file) => file,
+            Err(e) => return failed(e),
+        };
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failed(PlaylistError::Gone),
+            Err(e) => return failed(PlaylistError::Unreadable(e.to_string())),
+        };
         let playlist_dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let entries = logic::read_m3u(&body, &playlist_dir);
+        let entries = PlaylistText::parse(&bytes).paths();
         let mut items = Vec::new();
         let mut missing = 0i64;
-        for (line, e) in entries.into_iter().enumerate() {
-            match self.track_by_path(&e.full_path) {
+        for (line, raw) in entries.into_iter().enumerate() {
+            match self.track_by_path(&logic::resolve_playlist_path(&raw, &playlist_dir)) {
                 // "entry" is the song's line in the file. The page sends it
                 // back for remove and reorder, so a missing song hidden from
                 // the list never shifts which line gets changed.
@@ -838,18 +904,42 @@ impl Library {
                 None => missing += 1,
             }
         }
-        json!({ "items": items, "missing": missing })
+        json!({ "items": items, "missing": missing, "playlistRevision": playlist_text::revision(&bytes) })
     }
 
-    /// The playlist's entries as written in the file, so a rewrite keeps
-    /// relative paths relative. A file that can't be read (another program
-    /// holds it, a disk error) is an error, never an empty list: an edit
-    /// built on an empty list would write over every song in it.
-    fn playlist_lines(&self, file: &Path) -> Result<Vec<String>, String> {
-        let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-        let body = read_playlist_text(file)
+    /// Change one of the app's playlists: read it, change its entries, save
+    /// it. One edit at a time. With a `revision` the file must still be the
+    /// one the page read, or nothing is changed. A file that can't be read
+    /// (another program holds it, a disk error) is never written over, and a
+    /// file another program saved meanwhile is kept. Every byte the change
+    /// does not touch is saved as it was (see [`PlaylistText`]).
+    fn edit_playlist(
+        &self,
+        path: &str,
+        revision: Option<&str>,
+        change: impl FnOnce(&mut PlaylistText) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _one_at_a_time = PLAYLIST_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let file = self.managed_playlist(path)?;
+        let bytes = std::fs::read(&file)
             .map_err(|e| format!("Couldn't read the playlist, so it was left as it was: {e}"))?;
-        Ok(logic::read_m3u(&body, &dir).into_iter().map(|e| e.raw_path).collect())
+        if revision.is_some_and(|r| r != playlist_text::revision(&bytes)) {
+            return Err(PLAYLIST_CHANGED.into());
+        }
+        let mut text = PlaylistText::parse(&bytes);
+        change(&mut text)?;
+        let saved = text.to_bytes();
+        if saved != bytes {
+            write_playlist_bytes(&file, &saved, &bytes)?;
+            self.events.emit("library.changed", json!({}));
+        }
+        Ok(())
+    }
+
+    /// What `playlists.tracks` gives as the file's revision now.
+    #[cfg(test)]
+    pub fn playlist_revision(&self, path: &str) -> String {
+        self.playlist_tracks(path)["playlistRevision"].as_str().unwrap_or_default().to_string()
     }
 
     pub fn album_track_ids(&self, album_key: &str) -> Vec<i64> {
@@ -878,14 +968,22 @@ impl Library {
         json!({ "total": total, "items": items })
     }
 
+    #[cfg(test)]
     pub fn playlist_track_ids(&self, path: &str) -> Vec<i64> {
-        match self.playlist_tracks(path) {
-            Value::Object(o) => o["items"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|t| t["id"].as_i64()).collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+        self.playlist_ids(path).unwrap_or_default()
+    }
+
+    /// The songs Play would queue for a playlist, in order with repeats, or
+    /// why there are none to trust (gone, unreadable).
+    pub fn playlist_ids(&self, path: &str) -> Result<Vec<i64>, String> {
+        let read = self.playlist_tracks(path);
+        if let Some(message) = read["message"].as_str().filter(|_| !read["error"].is_null()) {
+            return Err(message.to_string());
         }
+        Ok(read["items"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| t["id"].as_i64()).collect())
+            .unwrap_or_default())
     }
 
     fn track_by_path(&self, path: &str) -> Option<Value> {
@@ -896,100 +994,109 @@ impl Library {
         st.query_row(params![path], Self::track_row).ok()
     }
 
+    /// Make an empty playlist. Answers its `path` (what the list shows) and
+    /// `name`. A blank name, or one the list already shows in either
+    /// extension or any case, is refused and nothing is written.
     pub fn playlist_create(&self, name: &str) -> Result<Value, String> {
+        let name = playlist_name(name)?;
         let dir = self.playlists_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let file = dir.join(format!("{}.m3u", sanitize_playlist_name(name)));
-        if file.exists() {
-            return Err("a playlist with that name already exists".into());
+        if self.playlist_named(&name, None).is_some() {
+            return Err(taken(&name));
         }
-        std::fs::write(&file, logic::write_m3u(&[])).map_err(|e| e.to_string())?;
+        let file = dir.join(format!("{name}.m3u"));
+        // create_new: a file that appeared meanwhile is never written over.
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => taken(&name),
+                _ => e.to_string(),
+            })?;
+        if let Err(e) = out.write_all(logic::write_m3u(&[]).as_bytes()) {
+            drop(out);
+            let _ = std::fs::remove_file(&file);
+            return Err(e.to_string());
+        }
         self.events.emit("library.changed", json!({}));
-        Ok(json!({ "ok": true, "path": file.to_string_lossy() }))
+        Ok(json!({ "ok": true, "path": file.to_string_lossy(), "name": name }))
     }
 
+    /// Rename one of the app's playlists, keeping its extension. Answers the
+    /// new `path` and `name`; a refused rename leaves both playlists as they
+    /// were.
     pub fn playlist_rename(&self, path: &str, name: &str) -> Result<Value, String> {
-        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let target = self.playlists_dir().join(format!("{}.m3u", sanitize_playlist_name(name)));
-        if target.exists() {
-            return Err("a playlist with that name already exists".into());
+        let file = self.managed_playlist(path)?;
+        let name = playlist_name(name)?;
+        if self.playlist_named(&name, Some(&file)).is_some() {
+            return Err(taken(&name));
         }
-        std::fs::rename(&file, &target).map_err(|e| e.to_string())?;
-        self.events.emit("library.changed", json!({}));
-        Ok(json!({ "ok": true, "path": target.to_string_lossy() }))
+        let ext = file
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "m3u".into());
+        let target = self.playlists_dir().join(format!("{name}.{ext}"));
+        if target != file {
+            move_without_replacing(&file, &target).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => taken(&name),
+                _ => e.to_string(),
+            })?;
+            // A case-only rename: Windows renames the file in place. A file
+            // system layer that matched the old name instead (Wine) reports
+            // success and keeps the old case, so finish through a temporary
+            // name.
+            if !named_exactly(&target) {
+                rename_case_via_temp(&file, &target)?;
+            }
+            self.events.emit("library.changed", json!({}));
+        }
+        Ok(json!({ "ok": true, "path": target.to_string_lossy(), "name": name }))
     }
 
     pub fn playlist_delete(&self, path: &str) -> Result<Value, String> {
-        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
+        let file = self.managed_playlist(path)?;
         std::fs::remove_file(&file).map_err(|e| e.to_string())?;
         self.events.emit("library.changed", json!({}));
         Ok(json!({ "ok": true }))
     }
 
+    /// Add songs to the end. Unknown ids are skipped; when none is known
+    /// the playlist is left alone and the add refused.
     pub fn playlist_add(&self, path: &str, ids: &[i64]) -> Result<Value, String> {
-        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let mut entries = self.playlist_lines(&file)?;
-        for id in ids {
-            if let Some(t) = self.track_by_id(*id) {
-                entries.push(t["path"].as_str().unwrap_or_default().to_string());
-            }
+        let songs: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.track_by_id(*id))
+            .map(|t| t["path"].as_str().unwrap_or_default().to_string())
+            .collect();
+        if songs.is_empty() {
+            // Still checked like any edit: a stale path says so.
+            self.managed_playlist(path)?;
+            return Err("None of those songs are in the library any more".into());
         }
-        std::fs::write(&file, logic::write_m3u(&entries)).map_err(|e| e.to_string())?;
-        self.events.emit("library.changed", json!({}));
+        // Adding at the end names no line, so it needs no revision.
+        self.edit_playlist(path, None, |text| songs.iter().try_for_each(|s| text.append(s)))?;
+        Ok(json!({ "ok": true, "added": songs.len() }))
+    }
+
+    /// Remove entries (each song line with the lines just above it) of the
+    /// file the page read (`revision`). A line no longer there refuses the
+    /// whole removal.
+    pub fn playlist_remove(&self, path: &str, indexes: &[usize], revision: &str) -> Result<Value, String> {
+        self.edit_playlist(path, Some(revision), |text| text.remove(indexes))?;
         Ok(json!({ "ok": true }))
     }
 
-    pub fn playlist_remove(&self, path: &str, indexes: &[usize]) -> Result<Value, String> {
-        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let mut entries = self.playlist_lines(&file)?;
-        let mut idx: Vec<usize> = indexes.to_vec();
-        idx.sort_unstable();
-        idx.dedup();
-        for i in idx.into_iter().rev() {
-            if i < entries.len() {
-                entries.remove(i);
-            }
-        }
-        std::fs::write(&file, logic::write_m3u(&entries)).map_err(|e| e.to_string())?;
-        self.events.emit("library.changed", json!({}));
+    /// Move one entry of the file the page read to where another sits.
+    pub fn playlist_move(&self, path: &str, from: usize, to: usize, revision: &str) -> Result<Value, String> {
+        self.edit_playlist(path, Some(revision), |text| text.move_entry(from, to))?;
         Ok(json!({ "ok": true }))
     }
 
-    /// Move one line of the playlist file to where another sits.
-    pub fn playlist_move(&self, path: &str, from: usize, to: usize) -> Result<Value, String> {
-        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let mut entries = self.playlist_lines(&file)?;
-        if from >= entries.len() || to >= entries.len() {
-            return Err("That song is no longer in the playlist".into());
-        }
-        if from != to {
-            let e = entries.remove(from);
-            entries.insert(to, e);
-            std::fs::write(&file, logic::write_m3u(&entries)).map_err(|e| e.to_string())?;
-            self.events.emit("library.changed", json!({}));
-        }
-        Ok(json!({ "ok": true }))
-    }
-
-    pub fn playlist_reorder(&self, path: &str, order: &[usize]) -> Result<Value, String> {
-        let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let entries = self.playlist_lines(&file)?;
-        if order.len() != entries.len() {
-            return Err("reorder needs every index once".into());
-        }
-        // Each line exactly once: [0, 0, 2] would copy the first song over
-        // the second and lose it.
-        let mut used = vec![false; entries.len()];
-        let mut reordered = Vec::with_capacity(entries.len());
-        for &i in order {
-            let Some(seen) = used.get_mut(i) else { return Err("reorder index out of range".into()) };
-            if std::mem::replace(seen, true) {
-                return Err("reorder needs every index once".into());
-            }
-            reordered.push(entries[i].clone());
-        }
-        std::fs::write(&file, logic::write_m3u(&reordered)).map_err(|e| e.to_string())?;
-        self.events.emit("library.changed", json!({}));
+    /// Put the entries of the file the page read in a new order, each
+    /// exactly once.
+    pub fn playlist_reorder(&self, path: &str, order: &[usize], revision: &str) -> Result<Value, String> {
+        self.edit_playlist(path, Some(revision), |text| text.reorder(order))?;
         Ok(json!({ "ok": true }))
     }
 
@@ -1480,6 +1587,315 @@ fn file_date_added(path: &Path) -> i64 {
         .unwrap_or_else(now_secs)
 }
 
+/// Why a playlist can't be read or changed.
+#[derive(Debug)]
+enum PlaylistError {
+    /// Deleted or renamed since the page listed it.
+    Gone,
+    /// There, but its text could not be read.
+    Unreadable(String),
+    /// Not one of the app's playlist files.
+    NotPlaylist,
+}
+
+impl PlaylistError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::Unreadable(_) => "unreadable",
+            Self::NotPlaylist => "notPlaylist",
+        }
+    }
+}
+
+impl std::fmt::Display for PlaylistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gone => write!(f, "That playlist is no longer there"),
+            Self::Unreadable(e) => write!(f, "Couldn't read the playlist, so it was left as it was: {e}"),
+            Self::NotPlaylist => write!(f, "That isn't one of the app's playlists"),
+        }
+    }
+}
+
+/// Whether a path names a playlist file by its extension.
+fn is_playlist_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+}
+
+/// A playlist name as its file is named. Blank names (spaces, dots) would
+/// make a file the list never shows, and the Windows device names make no
+/// file at all; both are refused.
+fn playlist_name(name: &str) -> Result<String, String> {
+    let name = sanitize_playlist_name(name);
+    if name.is_empty() {
+        return Err("Give the playlist a name".into());
+    }
+    let device = name.split('.').next().unwrap_or_default().trim().to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((device.starts_with("COM") || device.starts_with("LPT"))
+            && device.len() == 4
+            && device.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Err(format!("Windows keeps the name {name} for itself; pick another"));
+    }
+    Ok(name)
+}
+
+fn taken(name: &str) -> String {
+    format!("A playlist named {name} already exists")
+}
+
+/// Write a playlist's lines through a file beside it and swap it in, so a
+/// failed write (a full disk, another program holding the file) leaves the
+/// old songs as they were.
+/// The answer when the file is not the one the page read: a page edit by
+/// line number would change other songs.
+pub const PLAYLIST_CHANGED: &str =
+    "The playlist changed since it was shown, so nothing was changed. It has been reloaded.";
+
+/// Playlist edits run one at a time: two at once would each save over the
+/// other's change.
+static PLAYLIST_EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Save a playlist's new bytes. They go to a new temporary file first and
+/// are swapped in, the displaced file kept under a backup name. That file
+/// must be `was`, the bytes the edit read: when it is not (another program
+/// saved meanwhile) or can't be read back, it is swapped back and the edit
+/// undone. No version is ever lost: one that can't be put back stays under
+/// its backup name, and the message names it and says what may be in place
+/// now. Only files this save made are removed.
+fn write_playlist_bytes(file: &Path, bytes: &[u8], was: &[u8]) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("Couldn't save the playlist, so it was left as it was: {e}");
+    let (temp, mut out) = new_side_file(file, "saving").map_err(failed)?;
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(&temp);
+        return Err(failed(e));
+    }
+    drop(out);
+    let displaced = match swap_in(file, &temp) {
+        Ok(displaced) => displaced,
+        Err(f) => {
+            // The new bytes were not swapped in: the temporary file is ours.
+            let _ = std::fs::remove_file(&temp);
+            return Err(save_failed(f));
+        }
+    };
+    let check = std::fs::read(&displaced);
+    if check.as_ref().is_ok_and(|old| old == was) {
+        let _ = std::fs::remove_file(&displaced);
+        return Ok(());
+    }
+    Err(undo_edit(file, &displaced, bytes, check.err()))
+}
+
+/// What a failed swap left.
+#[derive(Debug, PartialEq)]
+enum SwapFailed {
+    /// Nothing moved: the file holds what it held before. `beside` is a
+    /// file the swap left next to it, when there is one.
+    InPlace { why: String, beside: Option<PathBuf> },
+    /// It stopped halfway and the file was moved back: as before.
+    MovedBack { why: String },
+    /// It stopped halfway and the file that was in place could not be moved
+    /// back: it is under `at` now, and its own name may be empty.
+    Stranded { why: String, at: PathBuf },
+}
+
+/// Why the first swap of a save failed, for the owner.
+fn save_failed(f: SwapFailed) -> String {
+    match f {
+        SwapFailed::InPlace { why, beside: None } | SwapFailed::MovedBack { why } => {
+            format!("Couldn't save the playlist, so it was left as it was: {why}")
+        }
+        SwapFailed::InPlace { why, beside: Some(beside) } => format!(
+            "Couldn't save the playlist, so it was left as it was: {why}. A file named {} was left beside it.",
+            beside.display()
+        ),
+        SwapFailed::Stranded { why, at } => format!(
+            "Couldn't save the playlist, and it could not be put back in place: its previous version is \
+             kept as {}. Check the playlist before trying again: {why}",
+            at.display()
+        ),
+    }
+}
+
+/// The edit was swapped in, but the file it displaced is not the one the
+/// edit read (or can't be read back): swap that file back and say what is
+/// in place now.
+fn undo_edit(file: &Path, displaced: &Path, bytes: &[u8], unread: Option<std::io::Error>) -> String {
+    let reason = match &unread {
+        None => "The playlist changed while it was being saved".to_string(),
+        Some(e) => format!("The playlist's previous version couldn't be read back to check it ({e})"),
+    };
+    match swap_in(file, displaced) {
+        Ok(ours) if std::fs::read(&ours).is_ok_and(|b| b == bytes) => {
+            let _ = std::fs::remove_file(&ours);
+            match unread {
+                None => PLAYLIST_CHANGED.into(),
+                Some(_) => format!("{reason}, so this edit was undone. Check the playlist before trying again."),
+            }
+        }
+        Ok(other) => format!(
+            "{reason}, so this edit was undone and the version before it put back. The file that was in place \
+             just before that is kept as {}. Check the playlist before trying again.",
+            other.display()
+        ),
+        Err(SwapFailed::InPlace { why, beside }) => format!(
+            "{reason}, and undoing this edit failed ({why}), so the edit may be in place. The version it \
+             replaced is kept as {}.{} Check the playlist before trying again.",
+            displaced.display(),
+            beside.map(|b| format!(" A file named {} was left beside it.", b.display())).unwrap_or_default()
+        ),
+        Err(SwapFailed::MovedBack { why }) => format!(
+            "{reason}, and undoing this edit failed ({why}), so the edit may be in place. The version it \
+             replaced is kept as {}. Check the playlist before trying again.",
+            displaced.display()
+        ),
+        Err(SwapFailed::Stranded { why, at }) => format!(
+            "{reason}, and undoing this edit stopped halfway ({why}), so the playlist may be missing. The \
+             version that was in place is kept as {} and the one this edit replaced as {}. Check the \
+             playlist before trying again.",
+            at.display(),
+            displaced.display()
+        ),
+    }
+}
+
+/// Put `from` in place of `file` (Windows `ReplaceFileW`) and return the
+/// new backup name the displaced file now has; on failure, what it left.
+fn swap_in(file: &Path, from: &Path) -> Result<PathBuf, SwapFailed> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+    let (backup, _) = new_side_file(file, "before")
+        .map_err(|e| SwapFailed::InPlace { why: e.to_string(), beside: None })?;
+    // SAFETY: three file names; no other pointers.
+    let swapped = unsafe {
+        ReplaceFileW(
+            &HSTRING::from(file.as_os_str()),
+            &HSTRING::from(from.as_os_str()),
+            &HSTRING::from(backup.as_os_str()),
+            REPLACE_FILE_FLAGS(0),
+            None,
+            None,
+        )
+    };
+    let Err(e) = swapped else {
+        return Ok(backup);
+    };
+    let why = e.message().to_string();
+    if original_moved_to_backup(e.code().0) {
+        // Stopped halfway: the file has the backup name only, whatever may
+        // sit at its own name by now.
+        return Err(rescue_original(&backup, file, why));
+    }
+    // Any other failure leaves both files under their own names. The
+    // backup is the empty name made above, which is all this removes; a
+    // file there that is not empty is left and named.
+    match std::fs::metadata(&backup) {
+        Ok(m) if m.len() == 0 => {
+            let _ = std::fs::remove_file(&backup);
+            Err(SwapFailed::InPlace { why, beside: None })
+        }
+        Ok(_) => Err(SwapFailed::InPlace { why, beside: Some(backup) }),
+        Err(_) => Err(SwapFailed::InPlace { why, beside: None }),
+    }
+}
+
+/// Whether a failed `ReplaceFileW` left the replaced file under the backup
+/// name: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 (1177) is the one failure that
+/// does (Microsoft's documentation of ReplaceFileW). After the others both
+/// files keep their own names.
+fn original_moved_to_backup(hresult: i32) -> bool {
+    const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 0x8007_0499_u32 as i32;
+    hresult == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
+}
+
+/// Move a file back from its backup name, never over a file that is at its
+/// own name now (another program's). When it can't go back it stays under
+/// the backup name.
+fn rescue_original(backup: &Path, file: &Path, why: String) -> SwapFailed {
+    match move_without_replacing(backup, file) {
+        Ok(()) => SwapFailed::MovedBack { why },
+        Err(back) => SwapFailed::Stranded { why: format!("{why}; {back}"), at: backup.to_path_buf() },
+    }
+}
+
+/// A new file beside `file`, made here (never an existing one), named
+/// `<file>.<process>-<n>.<kind>`.
+fn new_side_file(file: &Path, kind: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    for _ in 0..32 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let side = file.with_file_name(format!("{name}.{}-{n}.{kind}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&side) {
+            Ok(f) => return Ok((side, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name for a temporary file"))
+}
+
+/// Rename a file, failing with `AlreadyExists` rather than replacing a file
+/// already at `to` (the standard rename replaces it on Windows). A change of
+/// case only is the same file and goes through.
+fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    // No MOVEFILE_REPLACE_EXISTING: an existing target fails the move.
+    unsafe { MoveFileExW(&HSTRING::from(from.as_os_str()), &HSTRING::from(to.as_os_str()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| {
+            const ERROR_FILE_EXISTS: i32 = 0x8007_0050_u32 as i32;
+            const ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+            match e.code().0 {
+                ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => {
+                    std::io::Error::new(std::io::ErrorKind::AlreadyExists, e.message())
+                }
+                _ => std::io::Error::other(e.message()),
+            }
+        })
+}
+
+/// Whether the file at `path` carries exactly that name on disk (not just a
+/// name that matches it ignoring case).
+fn named_exactly(path: &Path) -> bool {
+    let (Some(dir), Some(want)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    let want_lower = want.to_string_lossy().to_lowercase();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name())
+            .find(|n| n.to_string_lossy().to_lowercase() == want_lower)
+            .is_none_or(|n| n == want),
+        Err(_) => true,
+    }
+}
+
+/// Change only the case of a file's name through a temporary name in the
+/// same folder. If the second step fails the file goes back to its old name.
+fn rename_case_via_temp(from: &Path, to: &Path) -> Result<(), String> {
+    let dir = to.parent().ok_or_else(|| "That playlist has no folder".to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = dir.join(format!(".rename-{}-{stamp}.tmp", std::process::id()));
+    move_without_replacing(from, &temp).map_err(|e| e.to_string())?;
+    if let Err(e) = move_without_replacing(&temp, to) {
+        let _ = move_without_replacing(&temp, from);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 fn sanitize_playlist_name(name: &str) -> String {
     name.chars()
         .map(|c| match c {
@@ -1488,8 +1904,8 @@ fn sanitize_playlist_name(name: &str) -> String {
             c => c,
         })
         .collect::<String>()
-        .trim()
-        .trim_matches('.')
+        // Spaces and dots at either end, mixed in any order (". ." is blank).
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
         .to_string()
 }
 
@@ -1595,26 +2011,14 @@ pub fn line_numbers(order: &Value) -> Option<Vec<usize>> {
 /// else is read as Windows-1252, the old Windows default, so a playlist
 /// saved by an older player keeps its songs instead of reading as empty and
 /// being overwritten by the next edit.
+#[cfg(test)]
 fn read_playlist_text(file: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(file)?;
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&bytes);
     Ok(match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
-        Err(_) => bytes.iter().map(|&b| cp1252(b)).collect(),
+        Err(_) => bytes.iter().map(|&b| crate::playlist_text::cp1252(b)).collect(),
     })
-}
-
-fn cp1252(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
-        '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
-    ];
-    match b {
-        0x80..=0x9F => HIGH[(b - 0x80) as usize],
-        _ => b as char,
-    }
 }
 
 #[cfg(test)]
@@ -1635,19 +2039,90 @@ mod playlist_text_tests {
 }
 
 #[cfg(test)]
+mod swap_failure_tests {
+    use super::*;
+
+    /// Only ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 moved the old file to the
+    /// backup name; after any other failure the backup is the placeholder.
+    #[test]
+    fn only_1177_leaves_the_original_under_the_backup_name() {
+        assert!(original_moved_to_backup(0x8007_0499_u32 as i32));
+        for code in [0x8007_0498_u32, 0x8007_0497, 0x8007_0057, 0x8007_0005, 0x8007_0020, 0x8000_4005] {
+            assert!(!original_moved_to_backup(code as i32), "{code:#x}");
+        }
+    }
+
+    /// Hub r: each message says what a failure left. An undo that fails
+    /// never says the playlist was left as it was, names every file kept,
+    /// and an unreadable read-back is not called another program's save.
+    #[test]
+    fn messages_say_what_is_in_place() {
+        let kept = PathBuf::from("C:\\P\\Mix.m3u.1-2.before");
+        assert!(save_failed(SwapFailed::InPlace { why: "w".into(), beside: None }).contains("left as it was"));
+        let beside = save_failed(SwapFailed::InPlace { why: "w".into(), beside: Some(kept.clone()) });
+        assert!(beside.contains("left as it was") && beside.contains(&kept.display().to_string()), "{beside}");
+        let stranded = save_failed(SwapFailed::Stranded { why: "w".into(), at: kept.clone() });
+        assert!(!stranded.contains("left as it was") && stranded.contains(&kept.display().to_string()), "{stranded}");
+        assert!(stranded.contains("Check the playlist"), "{stranded}");
+        // An undo that can't even start (no file to swap back) leaves the
+        // edit in place, and says so.
+        let dir = std::env::temp_dir().join(format!("smp-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Mix.m3u");
+        std::fs::write(&file, b"#EXTM3U\nnew\n").unwrap();
+        let gone = dir.join("Mix.m3u.9-9.before");
+        let said = undo_edit(&file, &gone, b"#EXTM3U\nnew\n", None);
+        assert!(!said.contains("left as it was") && said.contains("may be in place"), "{said}");
+        assert!(said.contains(&gone.display().to_string()) && said.contains("Check the playlist"), "{said}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"#EXTM3U\nnew\n");
+        let unread = undo_edit(&file, &gone, b"#EXTM3U\nnew\n", Some(std::io::Error::other("busy")));
+        assert!(unread.contains("couldn't be read back") && !unread.contains("changed while"), "{unread}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rescue puts the old file back, but never over a file another
+    /// program made at its name meanwhile: then the old one stays under the
+    /// backup name, which the answer gives.
+    #[test]
+    fn a_rescue_never_writes_over_a_newer_file() {
+        let dir = std::env::temp_dir().join(format!("smp-rescue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Mix.m3u");
+        let backup = dir.join("Mix.m3u.1-1.before");
+        std::fs::write(&backup, b"#EXTM3U\nold\n").unwrap();
+        let left = rescue_original(&backup, &file, "test".into());
+        assert_eq!(left, SwapFailed::MovedBack { why: "test".into() });
+        assert!(save_failed(left).contains("left as it was"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"#EXTM3U\nold\n");
+        assert!(!backup.exists());
+        std::fs::write(&backup, b"#EXTM3U\nold again\n").unwrap();
+        std::fs::write(&file, b"#EXTM3U\nsomeone else's\n").unwrap();
+        let left = rescue_original(&backup, &file, "test".into());
+        assert!(matches!(&left, SwapFailed::Stranded { at, .. } if *at == backup), "{left:?}");
+        let said = save_failed(left);
+        assert!(said.contains(&backup.display().to_string()) && !said.contains("left as it was"), "{said}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"#EXTM3U\nsomeone else's\n", "the newer file was written over");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"#EXTM3U\nold again\n", "the old version was lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod playlist_edit_tests {
     use super::*;
 
-    /// A scratch folder with its own library and one playlist, all synthetic.
-    fn scratch(tag: &str, songs: &[&str]) -> (PathBuf, Library, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("smp-pledit-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let lib = Library::open(&dir.join("t.db"), crate::Events::new()).unwrap();
-        let file = dir.join("Mix.m3u");
+    /// A scratch app data folder (its own library, one playlist in its
+    /// Playlists folder), all synthetic. Holds the data-folder lock: edits
+    /// only touch the app's own Playlists folder, found through it.
+    fn scratch(tag: &str, songs: &[&str]) -> (super::case_rig::DataDir, Library, PathBuf) {
+        let data = super::case_rig::DataDir::new(&format!("pledit-{tag}"));
+        let lib = Library::open(&data.root.join("t.db"), crate::Events::new()).unwrap();
+        let file = lib.playlists_dir().join("Mix.m3u");
         let lines: Vec<String> = songs.iter().map(|s| s.to_string()).collect();
         std::fs::write(&file, logic::write_m3u(&lines)).unwrap();
-        (dir, lib, file)
+        (data, lib, file)
     }
 
     fn songs_in(file: &Path) -> Vec<String> {
@@ -1669,16 +2144,16 @@ mod playlist_edit_tests {
         assert!(std::fs::read(&file).is_err(), "the test lock must stop reading");
         let failed = [
             lib.playlist_add(&path, &[]).is_err(),
-            lib.playlist_remove(&path, &[1]).is_err(),
-            lib.playlist_move(&path, 0, 2).is_err(),
-            lib.playlist_reorder(&path, &[2, 1, 0]).is_err(),
+            lib.playlist_remove(&path, &[1], &playlist_text::revision(&before)).is_err(),
+            lib.playlist_move(&path, 0, 2, &playlist_text::revision(&before)).is_err(),
+            lib.playlist_reorder(&path, &[2, 1, 0], &playlist_text::revision(&before)).is_err(),
         ];
         drop(hold);
         let after = std::fs::read(&file).unwrap();
         assert!(after == before, "the songs were written over: now {:?}", songs_in(&file));
         assert_eq!(failed, [true; 4], "add, remove, move and reorder must each report the failure");
         drop(lib);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir);
     }
 
     /// The page's order must be all line numbers: a bad entry is never
@@ -1704,20 +2179,27 @@ mod playlist_edit_tests {
         let before = std::fs::read(&file).unwrap();
         let bad: [&[usize]; 5] = [&[0, 0, 2, 3], &[3, 2, 1, 1], &[2, 2, 2, 2], &[0, 1, 2], &[0, 1, 2, 4]];
         for order in bad {
-            let result = lib.playlist_reorder(&path, order);
+            let result = lib.playlist_reorder(&path, order, &lib.playlist_revision(&path));
             assert!(std::fs::read(&file).unwrap() == before, "order {order:?} changed the playlist to {:?}", songs_in(&file));
             assert!(result.is_err(), "order {order:?} was accepted");
         }
-        lib.playlist_reorder(&path, &[2, 3, 1, 0]).unwrap();
+        lib.playlist_reorder(&path, &[2, 3, 1, 0], &lib.playlist_revision(&path)).unwrap();
         assert_eq!(songs_in(&file), ["A.mp3", "C.mp3", "B.mp3", "A.mp3"]);
-        lib.playlist_move(&path, 3, 0).unwrap();
+        lib.playlist_move(&path, 3, 0, &lib.playlist_revision(&path)).unwrap();
         assert_eq!(songs_in(&file), ["A.mp3", "A.mp3", "C.mp3", "B.mp3"]);
-        lib.playlist_remove(&path, &[1]).unwrap();
+        lib.playlist_remove(&path, &[1], &lib.playlist_revision(&path)).unwrap();
         assert_eq!(songs_in(&file), ["A.mp3", "C.mp3", "B.mp3"]);
         drop(lib);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/rust/playlist_rig.rs"]
+pub(crate) mod case_rig;
+#[cfg(test)]
+#[path = "../tests/rust/playlist_cases.rs"]
+mod playlist_cases;
 
 /// `name_in(json_array, name)`: true when the array holds the name, ignoring
 /// case for every letter (SQLite's own LIKE only folds A to Z, so names with
@@ -1762,3 +2244,11 @@ mod name_tests {
         assert!(!names_hold("not json", "x"));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/rust/recheck_playlist.rs"]
+mod recheck_playlist;
+
+#[cfg(test)]
+#[path = "../tests/rust/playlist_files.rs"]
+mod playlist_files;

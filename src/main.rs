@@ -16,6 +16,7 @@ mod migrate;
 mod net;
 mod online;
 mod player;
+mod playlist_text;
 mod popup;
 mod scrobble;
 mod selftest;
@@ -399,35 +400,47 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                 .unwrap_or_default();
             Some(app.lib.playlist_add(&path, &ids))
         }
+        // Edits by line number name the file the page read
+        // (`playlistRevision` from playlists.tracks); without it nothing is
+        // changed, since the lines may name other songs by now.
         "playlists.remove" => {
             let path = arg("path").as_str().unwrap_or("").to_string();
             let idx: Vec<usize> = arg("indexes")
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
                 .unwrap_or_default();
-            Some(app.lib.playlist_remove(&path, &idx))
+            Some(match arg("playlistRevision").as_str() {
+                Some(rev) => app.lib.playlist_remove(&path, &idx, rev),
+                None => Err(library::PLAYLIST_CHANGED.into()),
+            })
         }
         "playlists.reorder" if arg("from").is_u64() && arg("to").is_u64() => {
             let path = arg("path").as_str().unwrap_or("").to_string();
             let (from, to) = (arg("from").as_u64().unwrap_or(0) as usize, arg("to").as_u64().unwrap_or(0) as usize);
-            Some(app.lib.playlist_move(&path, from, to))
+            Some(match arg("playlistRevision").as_str() {
+                Some(rev) => app.lib.playlist_move(&path, from, to, rev),
+                None => Err(library::PLAYLIST_CHANGED.into()),
+            })
         }
         "playlists.reorder" => {
             let path = arg("path").as_str().unwrap_or("").to_string();
-            Some(match library::line_numbers(&arg("order")) {
-                Some(order) => app.lib.playlist_reorder(&path, &order),
-                None => Err("reorder needs every index once".into()),
+            Some(match (library::line_numbers(&arg("order")), arg("playlistRevision").as_str()) {
+                (Some(order), Some(rev)) => app.lib.playlist_reorder(&path, &order, rev),
+                (None, _) => Err("reorder needs every index once".into()),
+                (_, None) => Err(library::PLAYLIST_CHANGED.into()),
             })
         }
 
         // ---- player ----
         "player.play" => {
-            let ids = resolve_play_source(app, args);
             let start = arg("startIndex").as_u64().map(|n| n as usize).unwrap_or(0);
-            Some(app.player.play(&ids, start))
+            Some(resolve_play_source(app, args).and_then(|ids| app.player.play(&ids, start)))
         }
         "player.radio" => {
-            let mut ids = resolve_play_source(app, args);
+            let mut ids = match resolve_play_source(app, args) {
+                Ok(ids) => ids,
+                Err(e) => return Some(Err(e)),
+            };
             if ids.is_empty() {
                 if let Some(items) = app.lib.tracks("title", None, 0, 50_000)["items"].as_array() {
                     ids = items.iter().filter_map(|t| t["id"].as_i64()).collect();
@@ -466,7 +479,14 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                 .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
                 .unwrap_or_default();
             // An album, artist, genre or playlist queues all of its songs.
-            let ids = if ids.is_empty() { resolve_play_source(app, args) } else { ids };
+            let ids = if ids.is_empty() {
+                match resolve_play_source(app, args) {
+                    Ok(ids) => ids,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                ids
+            };
             if ids.is_empty() {
                 return Some(Err("nothing to add".into()));
             }
@@ -477,12 +497,21 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
                 .unwrap_or_default();
-            Some(app.player.queue_remove(&idx))
+            // Slots name entries of the queue the drawer showed; without its
+            // revision they may name others by now.
+            Some(match arg("queueRevision").as_u64() {
+                Some(seen) => app.player.queue_remove_seen(&idx, Some(seen)),
+                None => Err(player::QUEUE_CHANGED.into()),
+            })
         }
         "player.queueMove" => {
-            let from = arg("from").as_u64().map(|n| n as usize).unwrap_or(0);
-            let to = arg("to").as_u64().map(|n| n as usize).unwrap_or(0);
-            Some(app.player.queue_move(from, to))
+            let (Some(from), Some(to)) = (arg("from").as_u64(), arg("to").as_u64()) else {
+                return Some(Err("a move needs the slots it is from and to".into()));
+            };
+            Some(match arg("queueRevision").as_u64() {
+                Some(seen) => app.player.queue_move_seen(from as usize, to as usize, Some(seen)),
+                None => Err(player::QUEUE_CHANGED.into()),
+            })
         }
         "player.state" => Some(Ok(app.player.state_json())),
         "player.speed" => Some(app.player.set_speed(arg("rate").as_f64().unwrap_or(1.0))),
@@ -657,24 +686,25 @@ fn fatal_box(text: &str) {
 }
 
 /// player.play sources: trackIds+startIndex, a playlist path, an albumKey or
-/// an artist name all resolve to a list of track ids.
-fn resolve_play_source(app: &App, args: &Value) -> Vec<i64> {
+/// an artist name all resolve to a list of track ids. A playlist that is
+/// gone or can't be read is an error, never an empty list.
+fn resolve_play_source(app: &App, args: &Value) -> Result<Vec<i64>, String> {
     if let Some(ids) = args["trackIds"].as_array() {
-        return ids.iter().filter_map(|v| v.as_i64()).collect();
+        return Ok(ids.iter().filter_map(|v| v.as_i64()).collect());
     }
     if let Some(p) = args["playlist"].as_str() {
-        return app.lib.playlist_track_ids(p);
+        return app.lib.playlist_ids(p);
     }
     if let Some(k) = args["albumKey"].as_str() {
-        return app.lib.album_track_ids(k);
+        return Ok(app.lib.album_track_ids(k));
     }
     if let Some(a) = args["artist"].as_str() {
-        return app.lib.artist_track_ids(a);
+        return Ok(app.lib.artist_track_ids(a));
     }
     if let Some(g) = args["genre"].as_str() {
-        return app.lib.genre_track_ids(g);
+        return Ok(app.lib.genre_track_ids(g));
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// Settings changes the backend must act on right away.
@@ -991,7 +1021,9 @@ fn main() {
                 let _ = writeln!(f, "main-enter");
             }
         }
-        let code = selftest::run();
+        // `--selftest --no-import` stays synthetic: it never reads a Dopamine
+        // database, even where one is installed.
+        let code = selftest::run(!args.iter().any(|a| a == "--no-import"));
         std::process::exit(code);
     }
     if args.iter().any(|a| a == "--import-dry-run") {

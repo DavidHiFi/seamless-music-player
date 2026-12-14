@@ -97,7 +97,11 @@ const IPC = (() => {
       window.ipc.postMessage(JSON.stringify(msg));
     }
   }
+  // Every request that starts playback, so a slow read made for an older one
+  // never starts its songs after a newer one (see playFromList).
+  let playSeq = 0;
   function call(cmd, args) {
+    if (cmd === "player.play" || cmd === "player.radio") playSeq++;
     return new Promise((resolve) => {
       const id = seq++;
       pending.set(id, { resolve, cmd });
@@ -121,6 +125,10 @@ const IPC = (() => {
   }
   return {
     call,
+    /* A play is about to be asked for: returns its number. */
+    notePlay: () => ++playSeq,
+    /* The number of the newest play asked for. */
+    playSeq: () => playSeq,
     post: (msg) => send(msg),
     on(name, fn) {
       if (!listeners.has(name)) listeners.set(name, []);
@@ -514,14 +522,18 @@ function trackMenu(ids, x, y, ctx) {
       : { label: "Add to Likes", ic: "heart", fn: () => setLove(ids, true) },
     { label: "Rate", ic: "star", children: rateKids },
   ];
-  if (ctx && ctx.playlist) {
+  // Only rows drawn from a file the page read (path and playlistRevision)
+  // can be removed: the line number names a song only in that file. A menu
+  // left open over an older drawing still sends the revision it was drawn
+  // with, so the app refuses it rather than remove another song.
+  if (ctx && ctx.playlist && ctx.path && ctx.playlistRevision) {
     items.push("sep", { label: "Remove from this playlist", ic: "x", fn: async () => {
-      const pl = S.playlistsState && S.playlistsState.current;
-      if (!pl) return;
       const idxs = ctx.indexes || [];
-      if (!(await IPC.call("playlists.remove", { path: pl.path, indexes: idxs }))) return;
-      toast("ok", songsLabel(ids), "Removed from " + pl.name, { art: songsArt(ids), ic: "playlists" });
-      refreshPlaylist(pl.path);
+      const done = await IPC.call("playlists.remove", { path: ctx.path, indexes: idxs, playlistRevision: ctx.playlistRevision });
+      // Refused (the file changed, or could not be saved): the app said why;
+      // show the playlist as it is now.
+      if (done) toast("ok", songsLabel(ids), "Removed from " + (ctx.name || "the playlist"), { art: songsArt(ids), ic: "playlists" });
+      refreshPlaylist(ctx.path);
     } });
   }
   items.push("sep",
@@ -556,11 +568,16 @@ async function newPlaylistDialog(addIds) {
         const name = String((vals && vals.name) || "").trim();
         if (!name) return;
         const res = await IPC.call("playlists.create", { name });
+        // A refused create (the name is taken, say) already said why. Never
+        // fall back to a listed playlist of that name: the songs would go
+        // into the one that was already there.
+        if (!res || !res.path) return;
         await loadPlaylists();
-        const p = res && res.path ? res : (S.playlists || []).find((p) => p.name === name);
-        if (p && addIds && addIds.length) await addToPlaylist(addIds, p);
-        else if (p) toast("ok", "Playlist made", p.name || name, { ic: "playlists" });
-        if (p && p.path) nav("playlist", { path: p.path }); else nav("playlists");
+        const listed = (S.playlists || []).find((q) => q.path === res.path);
+        const p = { path: res.path, name: (listed && listed.name) || res.name || name };
+        if (addIds && addIds.length) await addToPlaylist(addIds, p);
+        else toast("ok", "Playlist made", p.name, { ic: "playlists" });
+        nav("playlist", { path: p.path });
       } },
     ]);
 }
@@ -1010,7 +1027,7 @@ function saveColWidths(w) {
 }
 
 async function screenSongs(root, token) {
-  S.selection.clear(); S.anchor = null;
+  S.selection.clear(); S.anchor = null; S.anchorId = null;
   if (!S.songsCols) {
     // The picked columns come back after a restart; unknown names are dropped.
     let saved = null;
@@ -1029,10 +1046,13 @@ async function screenSongs(root, token) {
     // query) rather than page by page: a rescan between pages could repeat or
     // skip songs. A failed read plays nothing.
     const sort = S.songsSort + ":" + S.songsDir;
+    // A play asked for while this reads wins over it.
+    const seq = IPC.notePlay();
     let all = await IPC.call("library.tracks", { sort, offset: 0, limit: 50000 });
     if (all && all.items && all.total > all.items.length) {
       all = await IPC.call("library.tracks", { sort, offset: 0, limit: -1 });
     }
+    if (seq !== IPC.playSeq()) return;
     if (all && all.items) shuffleFromList(all.items.map((t) => t.id));
   });
   const colsBtn = el("button", "btn", icon("columns") + "Columns");
@@ -1265,7 +1285,10 @@ function songRow(t, i) {
   r.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     const t = r._t, i = +r.dataset.i;
-    if (!S.selection.has(t.id)) { S.selection.clear(); S.selection.add(t.id); S.anchor = i; markSelection(); }
+    // The menu acts on what is selected now: a range still loading for an
+    // earlier click must not replace it afterwards.
+    S.selSeq = (S.selSeq || 0) + 1;
+    if (!S.selection.has(t.id)) { S.selection.clear(); S.selection.add(t.id); S.anchor = i; S.anchorId = t.id; markSelection(); }
     const ctx = { playlist: false };
     trackMenu([...S.selection], e.clientX, e.clientY, ctx);
   });
@@ -1292,17 +1315,57 @@ async function ensureSongs(from, to, token) {
   S.songs.total = total || S.songs.total;
   return { total: S.songs.total };
 }
+/* The songs table's sort, as its pages are read. */
+function songsSortKey() { return S.songsSort + ":" + S.songsDir; }
+/* Load every row from `lo` to `hi` the table has not loaded yet. False when a
+   page could not be read, or the sort or the page changed meanwhile: what
+   was read then belongs to another order. */
+/* Select rows `a` to `b`, in the table's order. The whole range is read in
+   one go, so every row in it comes from the same list, and it applies only
+   when that list still has the two songs clicked at its ends (a rescan may
+   have moved rows since they were drawn). Only the newest selection
+   applies; otherwise the selection stays as it was. */
+async function selectSongRange(a, b, anchorId, targetId) {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  const seq = (S.selSeq = (S.selSeq || 0) + 1);
+  const sort = songsSortKey(), token = S.renderToken, total = S.songs.total;
+  // The anchor is the song picked when it was set (a rescan may have put
+  // another one on its row since); the target is the song clicked, or for
+  // keys the row as drawn, or none when that row was never drawn.
+  const ends = [[a, anchorId == null ? null : anchorId], [b, targetId == null ? null : targetId]];
+  const res = await IPC.call("library.tracks", { sort, offset: lo, limit: hi - lo + 1 });
+  if (seq !== S.selSeq || token !== S.renderToken || sort !== songsSortKey()) return;
+  const items = res && Array.isArray(res.items) && res.items.length === hi - lo + 1 ? res.items : null;
+  if (!items) {
+    toast("error", "Selection not changed", "Some of those songs could not be read. Try again.");
+    return;
+  }
+  // The anchor was drawn, so it must still be there. A target never drawn
+  // (Shift+End onto a page not shown yet) has no song to check: then the
+  // list must still be as long as when the keys were pressed.
+  const drawnOk = ends.every(([k, id]) => id == null || (items[k - lo] && items[k - lo].id === id));
+  const coldOk = ends.every(([, id]) => id != null) || (typeof res.total === "number" && res.total === total);
+  if (ends[0][1] == null || !drawnOk || !coldOk) {
+    toast("error", "Selection not changed", "The song list changed meanwhile. Try again.");
+    return;
+  }
+  items.forEach((t, k) => S.songs.cache.set(lo + k, t));
+  S.selection.clear();
+  items.forEach((t) => S.selection.add(t.id));
+  markSelection();
+  if (S.songsRender) S.songsRender();
+}
 function songsClick(e, i, id) {
   if (e.shiftKey && S.anchor != null) {
-    const a = Math.min(S.anchor, i), b = Math.max(S.anchor, i);
-    S.selection.clear();
-    for (let k = a; k <= b; k++) { const t = S.songs.cache.get(k); if (t) S.selection.add(t.id); }
+    selectSongRange(S.anchor, i, S.anchorId, id);
+    return;
   } else if (e.ctrlKey || e.metaKey) {
     if (S.selection.has(id)) S.selection.delete(id); else S.selection.add(id);
-    S.anchor = i;
+    S.anchor = i; S.anchorId = id;
   } else {
-    S.selection.clear(); S.selection.add(id); S.anchor = i;
+    S.selection.clear(); S.selection.add(id); S.anchor = i; S.anchorId = id;
   }
+  S.selSeq = (S.selSeq || 0) + 1;
   markSelection();
 }
 function markSelection() {
@@ -1366,12 +1429,12 @@ function kbdKey(e) {
     if (top < st) scroll.scrollTop = top;
     else if (top + ROW_H > st + vh) scroll.scrollTop = top + ROW_H - vh;
     const s = S.songs.cache.get(i);
-    if (s) {
-      if (e.shiftKey && S.anchor != null) {
-        const a = Math.min(S.anchor, i), b = Math.max(S.anchor, i);
-        S.selection.clear();
-        for (let k = a; k <= b; k++) { const x = S.songs.cache.get(k); if (x) S.selection.add(x.id); }
-      } else { S.selection.clear(); S.selection.add(s.id); S.anchor = i; }
+    if (e.shiftKey && S.anchor != null) {
+      // Shift+End and friends reach rows not loaded yet: load, then select.
+      selectSongRange(S.anchor, i, S.anchorId, s ? s.id : null);
+    } else if (s) {
+      S.selection.clear(); S.selection.add(s.id); S.anchor = i; S.anchorId = s.id;
+      S.selSeq = (S.selSeq || 0) + 1;
       markSelection();
     }
   } else if (rows[i]) {
@@ -1396,8 +1459,13 @@ function shuffleFromList(ids) {
    current order: the table only holds the rows seen so far, so when rows are
    missing the whole order is asked for, and the start is found by song. */
 async function playFromList(trackIds, startIndex) {
+  // This play, numbered: a newer play (here or anywhere else) asked for while
+  // this one waits for its read makes this one give up.
+  const seq = IPC.notePlay();
   if (trackIds == null) {
+    // The song the row showed: nothing else may start in its place.
     const want = S.songs.cache.get(startIndex);
+    if (!want) return null;
     let ids = [];
     for (let k = 0; k < S.songs.total; k++) {
       const t = S.songs.cache.get(k);
@@ -1405,13 +1473,30 @@ async function playFromList(trackIds, startIndex) {
       ids.push(t.id);
     }
     if (!ids) {
-      const all = await IPC.call("library.tracks", { sort: S.songsSort + ":" + S.songsDir, offset: 0, limit: 50000 });
-      ids = ((all && all.items) || []).map((t) => t.id);
+      // The whole order in one read (limit -1: no cap, one query, so a
+      // rescan between pages can't repeat or skip songs). A failed or
+      // incomplete read, another sort meanwhile, or a chosen song that is
+      // gone plays nothing and leaves the queue as it was.
+      const sort = songsSortKey(), token = S.renderToken;
+      const all = await IPC.call("library.tracks", { sort, offset: 0, limit: -1 });
+      if (seq !== IPC.playSeq()) return null;
+      if (token !== S.renderToken || sort !== songsSortKey()) return null;
+      const items = all && Array.isArray(all.items) ? all.items : null;
+      if (!items || (typeof all.total === "number" && items.length !== all.total)) {
+        toast("error", "Nothing played", "The song list could not be read in full. Try again.");
+        return null;
+      }
+      ids = items.map((t) => t.id);
     }
-    const at = want ? ids.indexOf(want.id) : startIndex;
+    const at = ids.indexOf(want.id);
+    if (at < 0) {
+      toast("error", "Nothing played", "That song is no longer in the library.");
+      return null;
+    }
     trackIds = ids;
-    startIndex = at >= 0 ? at : 0;
+    startIndex = at;
   }
+  if (!trackIds || !trackIds.length) return null;
   return IPC.call("player.play", { trackIds, startIndex: startIndex || 0 });
 }
 function columnPicker() {
@@ -1629,9 +1714,20 @@ async function screenPlaylist(root, token) {
   const res = await IPC.call("playlists.tracks", { path });
   if (token !== S.renderToken) return;
   root.innerHTML = "";
+  // A playlist that is gone or could not be read is never shown as empty:
+  // nothing here may play or edit it until a read works.
+  if (!res || res.error) {
+    root.appendChild(pageHead(p.name, ""));
+    root.appendChild(res && res.error === "gone"
+      ? stateBox("error", "playlists", "This playlist is no longer there",
+          "It was renamed or deleted since the list was shown.", "Back to playlists", async () => { await loadPlaylists(); nav("playlists"); })
+      : stateBox("error", "playlists", "Couldn't read this playlist",
+          ((res && res.message) || "The playlist file could not be read.") + " Nothing was changed.", "Try again", () => refreshPlaylist(path)));
+    return;
+  }
   // The reply is { items, missing }; reading it as a list showed every
   // playlist as empty.
-  const tracks = (res && Array.isArray(res.items)) ? res.items : (Array.isArray(res) ? res : []);
+  const tracks = Array.isArray(res.items) ? res.items : (Array.isArray(res) ? res : []);
   const missing = (res && res.missing) || 0;
   S.playlistsState = { current: p, tracks };
   const banner = el("div", "banner");
@@ -1642,7 +1738,9 @@ async function screenPlaylist(root, token) {
     (missing ? " · " + countOf(missing, "song") + " not found on this PC" : "")));
   const actions = el("div", "banner-actions");
   const play = el("button", "btn primary", icon("play") + "Play");
-  play.addEventListener("click", () => playTracksOf(tracks));
+  // Nothing playable: Play would only empty the queue.
+  play.disabled = !tracks.length;
+  play.addEventListener("click", () => { if (tracks.length) playTracksOf(tracks); });
   const ren = el("button", "btn", icon("edit") + "Rename");
   ren.addEventListener("click", () => renamePlaylist(p));
   const del = el("button", "btn", icon("trash") + "Delete");
@@ -1662,42 +1760,84 @@ async function screenPlaylist(root, token) {
   }
   const rows = el("div", "rows");
   const ids = tracks.map((t) => t.id);
+  // The file these rows were drawn from. Every edit by line number sends it
+  // back; without it (an older app) the rows can't be moved or removed.
+  const rev = typeof res.playlistRevision === "string" ? res.playlistRevision : "";
   tracks.forEach((t, i) => {
     const line = t.entry != null ? t.entry : i;
-    const r = trackRow(t, { num: i + 1, listIds: ids, listIndex: i, noAlbum: false, ctx: { playlist: true, indexes: [line] } });
-    r.draggable = true;
-    r.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", String(line)); r.classList.add("dragging"); });
-    r.addEventListener("dragend", () => r.classList.remove("dragging"));
-    r.addEventListener("dragover", (e) => { e.preventDefault(); r.classList.add("sel"); });
-    r.addEventListener("dragleave", () => r.classList.remove("sel"));
-    r.addEventListener("drop", async (e) => {
-      e.preventDefault();
-      r.classList.remove("sel");
-      const from = parseInt(e.dataTransfer.getData("text/plain"), 10);
-      const to = line;
-      if (isNaN(from) || from === to) return;
-      await IPC.call("playlists.reorder", { path, from, to });
-      refreshPlaylist(path);
-    });
+    const r = trackRow(t, { num: i + 1, listIds: ids, listIndex: i, noAlbum: false,
+      ctx: { playlist: true, indexes: [line], path, name: p.name, playlistRevision: rev } });
+    if (rev) {
+      r.draggable = true;
+      // Only a row of this drawing is a playlist drag: plain text or a row
+      // from another page or drawing is never read as a line number.
+      r.addEventListener("dragstart", (e) => {
+        e.dataTransfer.setData(PLAYLIST_ROW, JSON.stringify({ path, rev, line }));
+        r.classList.add("dragging");
+      });
+      r.addEventListener("dragend", () => r.classList.remove("dragging"));
+      r.addEventListener("dragover", (e) => {
+        if (!e.dataTransfer.types.includes(PLAYLIST_ROW)) return;
+        e.preventDefault();
+        r.classList.add("sel");
+      });
+      r.addEventListener("dragleave", () => r.classList.remove("sel"));
+      r.addEventListener("drop", async (e) => {
+        r.classList.remove("sel");
+        let from;
+        try { from = JSON.parse(e.dataTransfer.getData(PLAYLIST_ROW) || "null"); } catch (err) { from = null; }
+        if (!from || typeof from.line !== "number") return;
+        e.preventDefault();
+        if (from.path !== path) return;
+        // A drag begun on an older drawing names lines of another file.
+        if (from.rev !== rev) { refreshPlaylist(path); return; }
+        if (from.line === line) return;
+        await IPC.call("playlists.reorder", { path, from: from.line, to: line, playlistRevision: rev });
+        refreshPlaylist(path);
+      });
+    }
     rows.appendChild(r);
   });
   root.appendChild(rows);
 }
-function refreshPlaylist(path) { nav("playlist", { path }, true); }
+/* The drag type of a playlist page's row: { path, rev, line }. */
+const PLAYLIST_ROW = "application/x-smp-playlist-row";
+/* Show a playlist as its file is now, but only while its page is the one
+   open: a late answer never takes the owner away from where they went. */
+function refreshPlaylist(path) {
+  if (S.page === "playlist" && S.params && S.params.path === path) nav("playlist", { path }, true);
+}
 async function renamePlaylist(p) {
   showDialog("Rename playlist",
     `<input class="txtbox" type="text" data-name="name" value="${esc(p.name)}" required spellcheck="false">`,
     [{ label: "Cancel" }, { label: "Rename", primary: true, fn: async (vals) => {
       const name = String((vals && vals.name) || "").trim();
       if (!name) return;
-      await IPC.call("playlists.rename", { path: p.path, name });
-      await loadPlaylists(); renderPage();
+      const res = await IPC.call("playlists.rename", { path: p.path, name });
+      // Refused: it said why, and the page stays where it was.
+      if (!res || !res.path) return;
+      // The old path is gone: the open playlist and the way back to it
+      // follow the new one.
+      S.navStack.forEach((entry) => {
+        if (entry.page === "playlist" && entry.params && entry.params.path === p.path) entry.params = { ...entry.params, path: res.path };
+      });
+      await loadPlaylists();
+      if (S.page === "playlist" && S.params.path === p.path) nav("playlist", { path: res.path }, true);
+      else renderPage();
     } }]);
 }
 function confirmPlaylistDelete(p) {
   showDialog("Delete playlist", `<p>Delete "${esc(p.name)}"? Your songs stay in the library.</p>`,
     [{ label: "Cancel" }, { label: "Delete", primary: true, fn: async () => {
-      await IPC.call("playlists.delete", { path: p.path }); await loadPlaylists(); nav("playlists");
+      const done = await IPC.call("playlists.delete", { path: p.path });
+      await loadPlaylists();
+      // Only the playlist's own page moves on (to the list once it is gone,
+      // or shown afresh when the delete was refused); the list redraws if
+      // it is open. Anywhere else the owner stays where they went.
+      const onIt = S.page === "playlist" && S.params && S.params.path === p.path;
+      if (!done) { if (onIt) refreshPlaylist(p.path); return; }
+      if (onIt) nav("playlists");
+      else if (S.page === "playlists") renderPage();
     } }]);
 }
 
@@ -2070,9 +2210,14 @@ async function toggleQueue(force) {
   }
 }
 async function renderQueue() {
+  // Only the newest read draws: a slow older reply never paints over it.
+  const seq = (S.queueSeq = (S.queueSeq || 0) + 1);
   const res = await IPC.call("player.queue", {});
-  if (!res) return;
+  if (!res || seq !== S.queueSeq) return;
   S.queue = res;
+  // Every edit from these rows names the queue they show; the player
+  // refuses it when the queue changed since, and the drawer redraws.
+  const rev = res.queueRevision;
   $("#queueCount").textContent = res.items.length ? countOf(res.items.length, "song") : "";
   const body = $("#queueBody");
   body.innerHTML = "";
@@ -2100,15 +2245,20 @@ async function renderQueue() {
       e.preventDefault();
       showMenu([
         { label: "Play now", ic: "play", fn: playHere },
-        { label: "Remove from queue", ic: "x", fn: async () => { await IPC.call("player.queueRemove", { indexes: [slot] }); renderQueue(); } },
+        { label: "Remove from queue", ic: "x", fn: async () => { await IPC.call("player.queueRemove", { indexes: [slot], queueRevision: rev }); renderQueue(); } },
       ], e.clientX, e.clientY);
     });
-    r.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", String(slot)));
+    r.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", slot + "@" + rev));
     r.addEventListener("dragover", (e) => e.preventDefault());
     r.addEventListener("drop", async (e) => {
       e.preventDefault();
-      const from = parseInt(e.dataTransfer.getData("text/plain"), 10);
-      if (!isNaN(from) && from !== slot) { await IPC.call("player.queueMove", { from, to: slot }); renderQueue(); }
+      const [fromText, fromRev] = String(e.dataTransfer.getData("text/plain")).split("@");
+      const from = parseInt(fromText, 10);
+      if (isNaN(from) || from === slot) return;
+      // A drag begun on an older drawing names slots of another queue.
+      if (String(fromRev) !== String(rev)) { renderQueue(); return; }
+      await IPC.call("player.queueMove", { from, to: slot, queueRevision: rev });
+      renderQueue();
     });
     body.appendChild(r);
   });
@@ -3200,14 +3350,18 @@ function updateMini() {
 function onPlayerState(st) {
   if (!st) return;
   const trackChanged = !S.player.track || !st.track || S.player.track.id !== st.track.id;
+  // The queue's songs or order changed (a shuffle keeps the song but moves
+  // every slot), or the playing copy moved between two copies of one song.
+  // Position ticks change neither, so they never re-read the queue.
+  const queueChanged = st.queueRevision !== S.player.queueRevision || st.queueIndex !== S.player.queueIndex;
   S.player = Object.assign({}, S.player, st, { speed: st.speed || S.player.speed || 1 });
   updatePlaybar();
   if (trackChanged) {
     S.lyrics = { trackId: null, data: null, lines: null, now: -1 };
     if (S.np) { updateNpInfo(); loadLyrics(); }
     markPlaying();
-    if (S.queueOpen) renderQueue();
   }
+  if ((trackChanged || queueChanged) && S.queueOpen) renderQueue();
   updateLyrics();
 }
 /* Move the playing highlight in place: no rebuild, so nothing flashes. */

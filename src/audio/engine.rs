@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub enum Cmd {
     Play { path: PathBuf, seek: f64 },
-    SetNext { path: Option<PathBuf> },
+    SetNext { path: Option<PathBuf>, plan: NextPlan },
     Pause,
     Resume,
     Seek { seconds: f64 },
@@ -50,13 +50,24 @@ pub struct DeviceStatus {
     pub error: Option<String>,
 }
 
-/// Engine to player: what happened on the audio thread.
+/// What the player preloaded as the next track: its song and queue entry,
+/// handed back with the switch into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NextPlan {
+    pub id: Option<i64>,
+    pub slot: Option<u64>,
+}
+
+/// Engine to player: what happened on the audio thread. `play_no` counts
+/// the plays the engine had been asked for when it happened: an event from
+/// before the newest play is about a track that is no longer playing.
 pub enum EngineEv {
     Started { duration: f64, rate: u32 },
-    /// Seamless or crossfaded step into the preloaded next track.
-    Switched { duration: f64, elapsed: f64, crossfaded: bool },
+    /// Seamless or crossfaded step into the preloaded next track, the one
+    /// `set_next` described with `plan`.
+    Switched { duration: f64, elapsed: f64, crossfaded: bool, plan: NextPlan, play_no: u64 },
     /// Track over, nothing preloaded. elapsed is the played seconds.
-    Ended { elapsed: f64, natural: bool },
+    Ended { elapsed: f64, natural: bool, play_no: u64 },
     /// The output device opened, changed, fell back or died.
     Device(DeviceStatus),
 }
@@ -108,6 +119,8 @@ pub struct EngineShared {
 
 pub struct Engine {
     tx: Sender<Cmd>,
+    /// Plays asked for so far (the worker counts the same as it takes them).
+    plays: std::sync::atomic::AtomicU64,
     pub state: Arc<EngineShared>,
     pub events: Mutex<Receiver<EngineEv>>,
 }
@@ -130,6 +143,10 @@ struct Worker {
     xfading: bool,
     /// The preloaded next track that the player expects to hear next.
     next_path: Option<PathBuf>,
+    /// What `set_next` said the preloaded track is.
+    next_plan: NextPlan,
+    /// Plays taken so far.
+    play_no: u64,
     chunk: Vec<f32>,
     mix_buf: Vec<f32>,
     out_buf: Vec<f32>,
@@ -316,13 +333,14 @@ impl Worker {
             Err(e) => {
                 eprintln!("decode: {e}");
                 self.dec = None;
-                let _ = self.ev.send(EngineEv::Ended { elapsed: 0.0, natural: false });
+                let _ = self.ev.send(EngineEv::Ended { elapsed: 0.0, natural: false, play_no: self.play_no });
             }
         }
     }
 
-    fn preload(&mut self, path: Option<PathBuf>) {
+    fn preload(&mut self, path: Option<PathBuf>, plan: NextPlan) {
         self.next_path = path.clone();
+        self.next_plan = plan;
         match path {
             Some(p) => match Decoder::open(&p) {
                 Ok(d) => {
@@ -413,7 +431,13 @@ impl Worker {
                 self.state.ledger.lock().unwrap().mark(self.written, 0.0);
                 let _ = self
                     .ev
-                    .send(EngineEv::Switched { duration: dur, elapsed, crossfaded: false });
+                    .send(EngineEv::Switched {
+                        duration: dur,
+                        elapsed,
+                        crossfaded: false,
+                        plan: self.next_plan,
+                        play_no: self.play_no,
+                    });
                 return true;
             }
             // Nothing preloaded: flush the tail and report the end once the
@@ -503,7 +527,13 @@ impl Worker {
                 self.dec = Some(nd);
                 self.xfading = false;
                 self.state.ledger.lock().unwrap().mark(self.written, at);
-                let _ = self.ev.send(EngineEv::Switched { duration: dur, elapsed: done * fade, crossfaded: true });
+                let _ = self.ev.send(EngineEv::Switched {
+                    duration: dur,
+                    elapsed: done * fade,
+                    crossfaded: true,
+                    plan: self.next_plan,
+                    play_no: self.play_no,
+                });
                 self.next_path = None;
             }
         }
@@ -537,7 +567,7 @@ impl Worker {
             }
             let used = self.shared.ring.read().unwrap().used_frames();
             if used == 0 {
-                let _ = self.ev.send(EngineEv::Ended { elapsed, natural: true });
+                let _ = self.ev.send(EngineEv::Ended { elapsed, natural: true, play_no: self.play_no });
                 self.dec = None;
                 return;
             }
@@ -690,12 +720,13 @@ fn handle(w: &mut Worker, cmd: Cmd, out: &mut Option<output::Output>) -> bool {
     match cmd {
         Cmd::Exit => return false,
         Cmd::Play { path, seek } => {
+            w.play_no += 1;
             w.playing = true;
             w.load(&path, seek);
             w.shared.fade_cur.store(0.0f32.to_bits(), Ordering::Relaxed);
             w.shared.set_playback(true, w.settings.settings.lock().unwrap().playback_fades);
         }
-        Cmd::SetNext { path } => w.preload(path),
+        Cmd::SetNext { path, plan } => w.preload(path, plan),
         Cmd::Pause => {
             w.playing = false;
             w.shared.set_playback(false, w.settings.settings.lock().unwrap().playback_fades);
@@ -767,6 +798,25 @@ impl Engine {
     /// Starts the worker and the first output device. A missing device is
     /// not fatal: the worker keeps retrying and the player still runs.
     pub fn new(settings: Arc<SettingsFile>) -> Engine {
+        let (engine, w) = Engine::parts(settings);
+        std::thread::Builder::new()
+            .name("smp-audio".into())
+            .spawn(move || {
+                pro_audio_thread();
+                run(w)
+            })
+            .ok();
+        engine
+    }
+
+    /// An engine whose worker never runs: no audio device opens, commands go
+    /// nowhere and no event ever comes. For tests of what drives it.
+    #[cfg(test)]
+    pub fn detached(settings: Arc<SettingsFile>) -> Engine {
+        Engine::parts(settings).0
+    }
+
+    fn parts(settings: Arc<SettingsFile>) -> (Engine, Worker) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ev_tx, ev_rx) = std::sync::mpsc::channel();
         let (rate, ch) = {
@@ -804,6 +854,8 @@ impl Engine {
             written: 0,
             xfading: false,
             next_path: None,
+            next_plan: NextPlan::default(),
+            play_no: 0,
             chunk: Vec::new(),
             mix_buf: Vec::new(),
             out_buf: Vec::new(),
@@ -816,21 +868,19 @@ impl Engine {
             w.speed = clamp_speed(s.speed);
             state.ledger.lock().unwrap().speed = w.speed;
         }
-        std::thread::Builder::new()
-            .name("smp-audio".into())
-            .spawn(move || {
-                pro_audio_thread();
-                run(w)
-            })
-            .ok();
-        Engine { tx, state, events: Mutex::new(ev_rx) }
+        (Engine { tx, plays: std::sync::atomic::AtomicU64::new(0), state, events: Mutex::new(ev_rx) }, w)
     }
 
     pub fn play(&self, path: &Path, seek: f64) {
+        self.plays.fetch_add(1, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Play { path: path.to_path_buf(), seek });
     }
-    pub fn set_next(&self, path: Option<&Path>) {
-        let _ = self.tx.send(Cmd::SetNext { path: path.map(|p| p.to_path_buf()) });
+    /// Plays asked for so far: an event with another `play_no` is stale.
+    pub fn plays(&self) -> u64 {
+        self.plays.load(Ordering::SeqCst)
+    }
+    pub fn set_next(&self, path: Option<&Path>, plan: NextPlan) {
+        let _ = self.tx.send(Cmd::SetNext { path: path.map(|p| p.to_path_buf()), plan });
     }
     pub fn pause(&self) {
         let _ = self.tx.send(Cmd::Pause);

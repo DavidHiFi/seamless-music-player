@@ -416,18 +416,45 @@ pub fn write_m3u(paths: &[String]) -> String {
     out
 }
 
-fn resolve_playlist_path(entry: &str, playlist_dir: &std::path::Path) -> String {
-    let p = std::path::Path::new(entry);
-    if p.is_absolute() {
-        entry.to_string()
-    } else {
-        playlist_dir.join(p).to_string_lossy().to_string()
+/// The library path a playlist line names. Lines written by other tools may
+/// use `/` and `.` or `..` parts; the library keeps plain Windows paths, so
+/// the line is looked up in that form. The line in the file is never changed.
+pub(crate) fn resolve_playlist_path(entry: &str, playlist_dir: &std::path::Path) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let entry = entry.replace('/', "\\");
+    let p = Path::new(&entry);
+    let joined = if p.is_absolute() { PathBuf::from(&entry) } else { playlist_dir.join(p) };
+    let mut plain = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            // Never above the drive's root.
+            Component::ParentDir => {
+                if matches!(plain.components().next_back(), Some(Component::Normal(_))) {
+                    plain.pop();
+                }
+            }
+            other => plain.push(other.as_os_str()),
+        }
     }
+    plain.to_string_lossy().to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hub r: lines with '/', '.' or '..' name the song the library keeps.
+    #[test]
+    fn playlist_lines_resolve_to_plain_windows_paths() {
+        let dir = std::path::Path::new("C:\\Data\\Playlists");
+        assert_eq!(resolve_playlist_path("sub/44.flac", dir), "C:\\Data\\Playlists\\sub\\44.flac");
+        assert_eq!(resolve_playlist_path("./a.mp3", dir), "C:\\Data\\Playlists\\a.mp3");
+        assert_eq!(resolve_playlist_path("..\\Music\\x.mp3", dir), "C:\\Data\\Music\\x.mp3");
+        assert_eq!(resolve_playlist_path("C:/M/b.flac", dir), "C:\\M\\b.flac");
+        assert_eq!(resolve_playlist_path("D:\\M\\.\\c.flac", dir), "D:\\M\\c.flac");
+        assert_eq!(resolve_playlist_path("..\\..\\..\\..\\d.flac", dir), "C:\\d.flac");
+    }
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

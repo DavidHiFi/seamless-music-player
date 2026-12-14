@@ -1,7 +1,9 @@
 //! --selftest: headless checks with no window. Uses a temp data folder
 //! (SMP_DATA_DIR), so the owner's data is never touched. Covers the pure
 //! logic units against the original .spec.ts cases, the library database,
-//! and the Dopamine import on a temp copy of its database.
+//! and the Dopamine import on a temp copy of its database. With
+//! `--no-import` it is synthetic only: no Dopamine database is looked for or
+//! read, even where one is installed.
 
 use crate::logic;
 use serde_json::json;
@@ -32,6 +34,23 @@ fn stage(mark: &str) {
     let path = std::env::temp_dir().join("smp-selftest-stages.txt");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{mark}");
+    }
+}
+
+/// Where the self-test may read a Dopamine database from: nowhere with
+/// `--no-import`, so no path under the owner's data is even formed.
+fn dopamine_source(import: bool) -> Option<std::path::PathBuf> {
+    if !import {
+        return None;
+    }
+    dirs::data_dir().map(|d| d.join("Dopamine Enhanced").join("Dopamine.db"))
+}
+
+#[cfg(test)]
+mod no_import_tests {
+    #[test]
+    fn no_import_never_names_the_dopamine_database() {
+        assert_eq!(super::dopamine_source(false), None);
     }
 }
 
@@ -88,7 +107,7 @@ pub fn decode_test(files: &[String]) -> i32 {
     }
 }
 
-pub fn run() -> i32 {
+pub fn run(import: bool) -> i32 {
     let mut c = Checker { pass: 0, fails: Vec::new() };
 
     // ---- AlbumKeyGenerator.spec.ts ----
@@ -251,11 +270,12 @@ pub fn run() -> i32 {
             stage("overview");
             c.check("library overview zero", ov["tracks"] == json!(0), format!("{ov}"));
             // Import from a copy of the real Dopamine database when one is
-            // present; counts must match in vs out.
-            let dopamine_db = dirs::data_dir()
-                .map(|d| d.join("Dopamine Enhanced").join("Dopamine.db"))
-                .unwrap_or_default();
-            if dopamine_db.exists() {
+            // present and wanted; counts must match in vs out.
+            let dopamine_db = dopamine_source(import);
+            if !import {
+                stage("import-off");
+                c.check("import skipped (--no-import)", dopamine_db.is_none(), String::new());
+            } else if let Some(dopamine_db) = dopamine_db.filter(|p| p.exists()) {
                 stage("import-copy");
                 let copy = tmp.join("dopamine-copy.db");
                 match std::fs::copy(&dopamine_db, &copy) {
@@ -285,7 +305,11 @@ pub fn run() -> i32 {
 
     if c.fails.is_empty() {
         stage(&format!("PASS {} checks", c.pass));
-        println!("selftest: {} checks passed", c.pass);
+        if import {
+            println!("selftest: {} checks passed", c.pass);
+        } else {
+            println!("selftest: {} checks passed (synthetic, no import)", c.pass);
+        }
         0
     } else {
         for f in &c.fails {

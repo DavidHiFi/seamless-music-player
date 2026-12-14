@@ -1,16 +1,26 @@
 /* Headless UI check for Seamless Music Player.
-   Run with:  playwright-cli open
+   Run with:  node tests/ui/run.cjs            (offline; fails on any FAIL or page error)
+   or, from the project folder:
+              playwright-cli open
               playwright-cli --raw run-code --filename=tests/ui/ui_check.js
               playwright-cli close
    Loads ui/ with a stub window.ipc answering the SPEC.md contract with fake
    data, screenshots the main pages and a pop-up menu, and reports IPC checks
-   and console errors as JSON. Headless only, never a visible window. */
+   and console errors as JSON. Headless only, never a visible window. The
+   page and the reports folder come from the project folder it runs in, or
+   from globalThis.SMP_UI_CHECK = { url, reports } when a runner sets it. */
 async page => {
-  const REPORTS = "H:/System Configuration/work/seamless-music-player/reports/";
-  const URL = "file:///H:/System%20Configuration/work/seamless-music-player/ui/index.html";
+  const CFG = globalThis.SMP_UI_CHECK || {};
+  const HERE = String(typeof process !== "undefined" && process.cwd ? process.cwd() : ".").replace(/\\/g, "/").replace(/\/$/, "");
+  const REPORTS = CFG.reports || HERE + "/reports/";
+  const URL = CFG.url || "file://" + (HERE.startsWith("/") ? "" : "/") + encodeURI(HERE) + "/ui/index.html";
   const errors = [];
   const results = {};
-  const check = (name, ok) => { results[name] = ok ? "ok" : "FAIL"; };
+  // A failing check keeps its detail beside it (a diagnostic, not a check).
+  const check = (name, ok, detail) => {
+    results[name] = ok ? "ok" : "FAIL";
+    if (!ok && detail !== undefined) results[name + " detail"] = String(detail).slice(0, 600);
+  };
   const watch = (pg, label) => {
     pg.on("console", (m) => { if (m.type() === "error") errors.push(label + ": " + m.text()); });
     pg.on("pageerror", (e) => errors.push(label + ": " + ((e && e.message) || e)));
@@ -95,17 +105,19 @@ async page => {
           case "library.loved": { const l = TRACKS.filter((t) => t.love); reply({ total: l.length, items: l }); break; }
           case "playlists.list": reply(PLAYLISTS); break;
           case "playlists.tracks": reply((v.args && v.args.path) === "C:/p/dup.m3u"
-            ? { items: [0, 1, 0, 2].map((k, entry) => Object.assign({}, TRACKS[k], { entry })), missing: 0 }
+            ? { items: [0, 1, 0, 2].map((k, entry) => Object.assign({}, TRACKS[k], { entry })), missing: 0, playlistRevision: "rev-1" }
             : TRACKS.slice(0, 5)); break;
           case "player.state": reply({ trackId: TRACKS[0].id, track: TRACKS[0], playing: true, position: 63, duration: TRACKS[0].duration, volume: 0.64, shuffle: false, loop: "all", sleepTimer: null, speed: 1 }); break;
           case "player.queue": reply(window.__QUEUE_GAP
             // queue t1, t2, t3 playing t2, with t1 gone from the library
-            ? { items: [Object.assign({}, TRACKS[1], { slot: 1 }), Object.assign({}, TRACKS[2], { slot: 2 })], index: 0 }
-            : { items: TRACKS.slice(0, 6), index: 0 }); break;
+            ? { items: [Object.assign({}, TRACKS[1], { slot: 1 }), Object.assign({}, TRACKS[2], { slot: 2 })], index: 0, queueRevision: 7 }
+            : { items: TRACKS.slice(0, 6).map((t, k) => Object.assign({}, t, { slot: k + 1 })), index: 0, queueRevision: 7 }); break;
           case "devices.list": reply([{ id: "d1", name: "Desktop Output (VAIO 1) (VB-Audio Matrix VAIO)", default: true }, { id: "d2", name: "Headphones", default: false }]); break;
           case "app.startup": reply({ ok: true, on: !!(v.args || {}).on }); break;
           case "app.info": reply({ version: "0.1.0", memoryMb: 42 }); break;
           case "lyrics.get": reply(null); break;
+          // __HOLD_PL keeps a playlist edit's answer until __HELD_PL() lets it go
+          case "playlists.reorder": if (window.__HOLD_PL) window.__HELD_PL = () => reply({ ok: true }); else reply({ ok: true }); break;
           default: reply({ ok: true });
         }
       },
@@ -432,6 +444,45 @@ async page => {
     return !!p && p.args.startIndex === 2 && p.args.trackIds.join() === "t1,t2,t1,t3";
   }));
 
+  // playlist drags name the file the rows were drawn from (playlistRevision);
+  // plain text is never a line number, and a drag from an older drawing only
+  // reloads the page
+  const plDrop = (data) => page.evaluate(async (data) => {
+    const rows = document.querySelectorAll("#page .rows .row");
+    const dt = new DataTransfer();
+    Object.entries(data).forEach(([type, value]) => dt.setData(type, value));
+    const from = window.__POSTED.length;
+    rows[0].dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    rows[0].dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    await new Promise((r) => setTimeout(r, 300));
+    const sent = window.__POSTED.slice(from);
+    return { reorder: sent.filter((m) => m.cmd === "playlists.reorder").map((m) => m.args), reread: sent.some((m) => m.cmd === "playlists.tracks") };
+  }, data);
+  const ROW = "application/x-smp-playlist-row";
+  const textDrop = await plDrop({ "text/plain": "1" });
+  check("a plain text drop never reorders a playlist", textDrop.reorder.length === 0, JSON.stringify(textDrop));
+  const rowDrop = await plDrop({ [ROW]: JSON.stringify({ path: "C:/p/dup.m3u", rev: "rev-1", line: 2 }) });
+  check("a playlist drag sends the revision its rows were drawn from",
+    rowDrop.reorder.length === 1 && rowDrop.reorder[0].from === 2 && rowDrop.reorder[0].to === 0 &&
+    rowDrop.reorder[0].playlistRevision === "rev-1" && rowDrop.reorder[0].path === "C:/p/dup.m3u", JSON.stringify(rowDrop));
+  await page.waitForTimeout(300);
+  const oldDrop = await plDrop({ [ROW]: JSON.stringify({ path: "C:/p/dup.m3u", rev: "rev-0", line: 2 }) });
+  check("a drag from an older drawing only reloads the playlist", oldDrop.reorder.length === 0 && oldDrop.reread, JSON.stringify(oldDrop));
+  // a late answer to a playlist edit never takes the owner away from where they went
+  await page.waitForTimeout(300);
+  await page.evaluate(() => { window.__HOLD_PL = true; window.__HELD_PL = null; });
+  await plDrop({ [ROW]: JSON.stringify({ path: "C:/p/dup.m3u", rev: "rev-1", line: 2 }) });
+  const lateEdit = await page.evaluate(async () => {
+    nav("songs");
+    await new Promise((r) => setTimeout(r, 200));
+    const held = !!window.__HELD_PL;
+    window.__HOLD_PL = false;
+    if (held) window.__HELD_PL();
+    await new Promise((r) => setTimeout(r, 400));
+    return { held, page: S.page };
+  });
+  check("a late playlist edit answer leaves the owner on the page they went to", lateEdit.held && lateEdit.page === "songs", JSON.stringify(lateEdit));
+
   // page changes never show a blank page
   check("pages swap without a blank frame", await page.evaluate(async () => {
     let blank = false;
@@ -581,14 +632,28 @@ async page => {
   await page.screenshot({ path: REPORTS + "ui-settings.png" });
   const setLook = await page.evaluate(() => {
     const ctl = [...document.querySelectorAll(".settings-section :is(.combo, .tog, .btn, .txtbox, .hexchip, .swatch)")];
-    const bad = ctl.filter((c) => { const cs = getComputedStyle(c); return cs.borderTopWidth !== "2px" || cs.borderLeftWidth !== "2px" || cs.boxShadow !== "none"; });
+    // A real 2px edge on all four sides with the fill clipped inside it, and
+    // no ring or inset shadow. The selected colour swatch alone keeps its
+    // marker: two outer zero-blur layers, 2px base and 4px surface 2.
+    const MARK = "rgb(30, 30, 46) 0px 0px 0px 2px, rgb(88, 91, 112) 0px 0px 0px 4px";
+    const SIDES = ["Top", "Right", "Bottom", "Left"];
+    const bad = ctl.filter((c) => {
+      const cs = getComputedStyle(c);
+      const edged = SIDES.every((x) => cs["border" + x + "Width"] === "2px" && cs["border" + x + "Style"] === "solid");
+      const clipped = cs.backgroundClip.split(",")[0].trim() === "padding-box";
+      const ring = !(cs.outlineStyle === "none" || cs.outlineWidth === "0px");
+      const shadow = c.matches(".swatch.on") ? cs.boxShadow !== MARK : cs.boxShadow !== "none";
+      return !edged || !clipped || ring || shadow;
+    });
+    const marked = ctl.filter((c) => getComputedStyle(c).boxShadow !== "none").map((c) => c.className);
     const secs = [...document.querySelectorAll(".settings-section")];
-    const secBad = secs.filter((x) => getComputedStyle(x).borderTopWidth !== "2px");
+    // Sections are unboxed: no edge, shadow or fill of their own.
+    const boxed = secs.filter((x) => {
+      const cs = getComputedStyle(x);
+      return SIDES.some((y) => cs["border" + y + "Width"] !== "0px") || cs.boxShadow !== "none" ||
+        cs.backgroundColor !== "rgba(0, 0, 0, 0)" || cs.backgroundImage !== "none";
+    }).map((x) => x.id);
     const rows = [...document.querySelectorAll(".settings-section .srow")];
-    const curved = rows.filter((r) => { const cs = getComputedStyle(r); return cs.boxShadow !== "none" || parseFloat(cs.borderTopLeftRadius) > 0; });
-    const lefts = [...new Set(secs.map((x) => Math.round(x.getBoundingClientRect().left)))];
-    const bottoms = lefts.map((l) => Math.max(...secs.filter((x) => Math.round(x.getBoundingClientRect().left) === l).map((x) => x.getBoundingClientRect().bottom)));
-    const tallest = Math.max(...secs.map((x) => x.getBoundingClientRect().height));
     const names = rows.map((r) => (r.querySelector(".name") || {}).textContent || "");
     const dev = rows.find((r) => /Output device/.test(r.textContent));
     const lb = document.querySelector('.settings-section input[aria-label="ListenBrainz token"]');
@@ -596,14 +661,193 @@ async page => {
     const dcRow = rows.some((r) => /Show what you play on Discord/.test(r.textContent));
     const underArrow = [...document.querySelectorAll(".settings-section .combo")].filter((c) => { const rg = document.createRange(); rg.selectNodeContents(c); const t = [...rg.getClientRects()].pop(); const r = c.getBoundingClientRect(); const cs = getComputedStyle(c); if (c.scrollWidth > c.clientWidth) return cs.textOverflow !== "ellipsis" || cs.overflowX !== "hidden" || /flex/.test(cs.display); return t && t.right > r.right - parseFloat(cs.paddingRight) + 1; }).map((c) => c.textContent);
     const spill = ctl.filter((c) => { const s = c.closest(".settings-section").getBoundingClientRect(), r = c.getBoundingClientRect(); return r.width > 0 && (r.right > s.right - 2 || r.left < s.left + 2); }).map((c) => c.textContent || c.className);
-    return { ctl: ctl.length, bad: bad.map((c) => c.className), secBad: secBad.length, curved: curved.length, cols: lefts.length,
-      gap: Math.abs(bottoms[0] - (bottoms[1] || bottoms[0])), tallest, names,
+    return { ctl: ctl.length, bad: bad.map((c) => c.className), boxed, marked, names,
       dev: dev ? dev.querySelector(".combo").textContent : "", lbType: lb && lb.type, lbVal: lb && lb.value, lbHint: lb && lb.placeholder, dcBox: !!dc, dcRow, spill, underArrow };
   });
-  results["settings look"] = JSON.stringify({ ctl: setLook.ctl, bad: setLook.bad, cols: setLook.cols, gap: setLook.gap, tallest: setLook.tallest });
-  check("every settings control has a real 2px edge", setLook.ctl > 30 && setLook.bad.length === 0 && setLook.secBad === 0);
-  check("settings row lines are straight", setLook.curved === 0);
-  check("settings boxes pack into two columns with no hole", setLook.cols === 2 && setLook.gap < setLook.tallest / 2);
+  results["settings look"] = JSON.stringify({ ctl: setLook.ctl, bad: setLook.bad, boxed: setLook.boxed, marked: setLook.marked });
+  check("every settings control has a real 2px edge", setLook.ctl > 30 && setLook.bad.length === 0, JSON.stringify(setLook.bad));
+  check("settings sections are unboxed", setLook.boxed.length === 0, JSON.stringify(setLook.boxed));
+  check("only the selected colour swatch has the marker", setLook.marked.length === 1 && /\bswatch\b/.test(setLook.marked[0]) && /\bon\b/.test(setLook.marked[0]), JSON.stringify(setLook.marked));
+
+  // Row lines: a straight 1px line inset 12px at the top of each row after
+  // another. Hovering or keyboard-focusing a row fades the two lines beside it
+  // and shows its rounded 2px blue to mauve edge instead, with no fill.
+  const lineRows = await page.evaluate(() => {
+    const vis = (r) => !!r && r.classList.contains("srow") && !r.hidden && r.offsetParent !== null;
+    const one = (r) => r.querySelectorAll(".combo, .tog, .btn, .txtbox, .swatch, input, button, select").length === 1;
+    for (const r2 of document.querySelectorAll(".settings-section .srow")) {
+      const r1 = r2.previousElementSibling, r3 = r2.nextElementSibling;
+      if (vis(r1) && vis(r2) && vis(r3) && one(r1) && one(r2)) {
+        r1.dataset.lineTest = "1"; r2.dataset.lineTest = "2"; r3.dataset.lineTest = "3";
+        return true;
+      }
+    }
+    return false;
+  });
+  const lineLook = () => page.evaluate(() => {
+    const at = (n) => document.querySelector('[data-line-test="' + n + '"]');
+    const pseudo = (r, which) => {
+      const cs = getComputedStyle(r, which);
+      return { content: cs.content, op: cs.opacity, h: cs.height, l: cs.left, r: cs.right, rad: cs.borderTopLeftRadius,
+        bg: cs.backgroundColor, img: cs.backgroundImage, pad: cs.paddingTop, tf: cs.transform };
+    };
+    return { above: pseudo(at(2), "::before"), below: pseudo(at(3), "::before"), edge: pseudo(at(2), "::after"),
+      fill: getComputedStyle(at(2)).backgroundColor, rowRad: getComputedStyle(at(2)).borderTopLeftRadius,
+      focus: !!document.activeElement && at(2).contains(document.activeElement) };
+  });
+  const lineAtRest = (x) => x.content !== "none" && x.op === "1" && x.h === "1px" && x.l === "12px" && x.r === "12px" &&
+    x.rad === "0px" && x.tf === "none" && x.bg !== "rgba(0, 0, 0, 0)";
+  const restLook = (v) => lineAtRest(v.above) && lineAtRest(v.below) && v.edge.op === "0" && v.fill === "rgba(0, 0, 0, 0)";
+  const liftLook = (v) => v.above.op === "0" && v.below.op === "0" && v.edge.op === "1" && v.edge.rad === "10px" &&
+    v.edge.pad === "2px" && /gradient/.test(v.edge.img) && v.fill === "rgba(0, 0, 0, 0)" && v.rowRad === "10px";
+  let lineSeen = {};
+  if (lineRows) {
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(400);
+    lineSeen.rest = await lineLook();
+    await page.hover('[data-line-test="2"] :is(.combo, .tog, .btn, .txtbox, .swatch, input, button, select)');
+    await page.waitForTimeout(400);
+    lineSeen.hover = await lineLook();
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(400);
+    lineSeen.left = await lineLook();
+    await page.evaluate(() => document.querySelector('[data-line-test="1"] :is(.combo, .tog, .btn, .txtbox, .swatch, input, button, select)').focus());
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(400);
+    lineSeen.focus = await lineLook();
+    await page.evaluate(() => document.activeElement && document.activeElement.blur());
+    await page.waitForTimeout(400);
+    lineSeen.blur = await lineLook();
+  }
+  results["settings lines"] = JSON.stringify(lineSeen);
+  check("settings row lines are straight 1px lines inset 12px", lineRows && restLook(lineSeen.rest), JSON.stringify(lineSeen.rest));
+  check("a hovered settings row swaps its two lines for its rounded edge", lineRows && liftLook(lineSeen.hover) && restLook(lineSeen.left), JSON.stringify([lineSeen.hover, lineSeen.left]));
+  check("a keyboard-focused settings row does the same", lineRows && lineSeen.focus.focus && liftLook(lineSeen.focus) && restLook(lineSeen.blur), JSON.stringify([lineSeen.focus, lineSeen.blur]));
+
+  // The selected colour swatch: Blue to mauve at first, the picked one after,
+  // the same through hover and keyboard focus, none for a custom colour, and
+  // Blue to mauve alone again after Reset colours. The accent and the saved
+  // value follow.
+  const colourLook = () => page.evaluate(() => {
+    const MARK = "rgb(30, 30, 46) 0px 0px 0px 2px, rgb(88, 91, 112) 0px 0px 0px 4px";
+    const sw = [...document.querySelectorAll(".settings-section .swatch")];
+    const saved = window.__POSTED.filter((m) => m.cmd === "settings.set" && m.args.key === "appearance.colors").pop();
+    const rootStyle = getComputedStyle(document.documentElement);
+    const act = document.activeElement;
+    return {
+      on: sw.filter((x) => x.classList.contains("on")).map((x) => x.dataset.preset),
+      marked: sw.filter((x) => getComputedStyle(x).boxShadow !== "none").map((x) => x.dataset.preset),
+      exact: sw.filter((x) => x.classList.contains("on")).every((x) => getComputedStyle(x).boxShadow === MARK),
+      accent: rootStyle.getPropertyValue("--blue").trim().toUpperCase(),
+      end: rootStyle.getPropertyValue("--mauve").trim().toUpperCase(),
+      saved: saved ? saved.args.value : null,
+      focused: act && act.classList.contains("swatch") ? act.dataset.preset : null,
+    };
+  });
+  const colours = {};
+  colours.start = await colourLook();
+  await page.click('.settings-section .swatch[data-preset="peach"]');
+  await page.waitForTimeout(200);
+  colours.picked = await colourLook();
+  await page.hover('.settings-section .swatch[data-preset="teal"]');
+  await page.waitForTimeout(200);
+  colours.hover = await colourLook();
+  await page.mouse.move(5, 5);
+  await page.evaluate(() => document.querySelector('.settings-section .swatch[data-preset="teal"]').focus());
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(200);
+  colours.focus = await colourLook();
+  await page.evaluate(() => document.activeElement && document.activeElement.blur());
+  await page.fill('.settings-section input[aria-label="Gradient start colour"]', "#112233");
+  await page.evaluate(() => document.querySelector('.settings-section input[aria-label="Gradient start colour"]').dispatchEvent(new Event("change")));
+  await page.waitForTimeout(200);
+  colours.custom = await colourLook();
+  await page.evaluate(() => [...document.querySelectorAll(".settings-section .btn")].find((b) => b.textContent.trim() === "Reset colours").click());
+  await page.waitForTimeout(200);
+  colours.reset = await colourLook();
+  results["settings colours"] = JSON.stringify(colours);
+  const only = (v, id) => v.on.length === 1 && v.on[0] === id && v.marked.length === 1 && v.marked[0] === id && v.exact;
+  check("Blue to mauve is the selected swatch at first", only(colours.start, "mocha") && colours.start.accent === "#89B4FA", JSON.stringify(colours.start));
+  check("picking Peach to red moves the marker, the accent and the saved value",
+    only(colours.picked, "peach") && colours.picked.accent === "#FAB387" && colours.picked.end === "#F38BA8" &&
+    !!colours.picked.saved && colours.picked.saved.preset === "peach" && colours.picked.saved.from === "#FAB387" && colours.picked.saved.to === "#F38BA8",
+    JSON.stringify(colours.picked));
+  check("hover and keyboard focus leave the marker as it was",
+    only(colours.hover, "peach") && only(colours.focus, "peach") && colours.focus.focused === "peach", JSON.stringify([colours.hover, colours.focus]));
+  check("a custom colour selects no swatch",
+    colours.custom.on.length === 0 && colours.custom.marked.length === 0 && colours.custom.accent === "#112233" &&
+    !!colours.custom.saved && colours.custom.saved.preset === "custom" && colours.custom.saved.from === "#112233",
+    JSON.stringify(colours.custom));
+  check("Reset colours brings back Blue to mauve alone",
+    only(colours.reset, "mocha") && colours.reset.accent === "#89B4FA" && colours.reset.end === "#CBA6F7" &&
+    JSON.stringify(colours.reset.saved) === JSON.stringify({ preset: "mocha", from: "#89B4FA", to: "#CBA6F7", fill: "#181825", glass: 60 }),
+    JSON.stringify(colours.reset));
+
+  // One scrolling column of sections with the category list kept beside it;
+  // a category jumps to its section; Find narrows, says when nothing matches,
+  // and Escape clears it.
+  const setLayout = await page.evaluate(() => {
+    const nav = document.querySelector(".set-nav"), body = document.querySelector(".set-body");
+    const secs = [...document.querySelectorAll(".settings-section")];
+    const items = [...nav.querySelectorAll(".set-nav-item")];
+    const n = nav.getBoundingClientRect(), b = body.getBoundingClientRect();
+    return {
+      secs: secs.length, items: items.length,
+      targets: items.every((it) => secs.some((x) => x.dataset.cat === it.dataset.cat)),
+      sticky: getComputedStyle(nav).position, list: getComputedStyle(nav).flexDirection,
+      beside: n.right <= b.left + 1 && n.top < b.bottom,
+      cols: new Set(secs.map((x) => Math.round(x.getBoundingClientRect().left))).size,
+      ordered: secs.every((x, i) => i === 0 || x.getBoundingClientRect().top >= secs[i - 1].getBoundingClientRect().bottom - 1),
+    };
+  });
+  check("settings is one column of sections with the category list beside it",
+    setLayout.secs === 14 && setLayout.items === 14 && setLayout.targets && setLayout.sticky === "sticky" &&
+    setLayout.list === "column" && setLayout.beside && setLayout.cols === 1 && setLayout.ordered, JSON.stringify(setLayout));
+  await page.click('.set-nav-item[data-cat="library"]');
+  await page.waitForTimeout(1000);
+  const jump = await page.evaluate(() => {
+    const s = document.getElementById("set-library");
+    let sc = s.parentElement;
+    while (sc && !(/(auto|scroll)/.test(getComputedStyle(sc).overflowY) && sc.scrollHeight > sc.clientHeight)) sc = sc.parentElement;
+    const it = document.querySelector('.set-nav-item[data-cat="library"]');
+    const nav = document.querySelector(".set-nav").getBoundingClientRect();
+    return { top: Math.round(s.getBoundingClientRect().top - (sc ? sc.getBoundingClientRect().top : 0)), scrolled: sc ? Math.round(sc.scrollTop) : 0,
+      lit: it.classList.contains("on") && it.getAttribute("aria-current") === "true",
+      navShown: nav.top >= -1 && nav.top < window.innerHeight };
+  });
+  check("a category jumps to its section and stays lit", jump.scrolled > 0 && jump.top >= -2 && jump.top <= 40 && jump.lit && jump.navShown, JSON.stringify(jump));
+  const findLook = (q) => page.evaluate((query) => {
+    const secs = [...document.querySelectorAll(".settings-section")];
+    const shown = secs.filter((x) => !x.classList.contains("is-filtered") && x.offsetParent !== null);
+    const strays = [];
+    for (const x of shown) {
+      const desc = x.querySelector(".desc");
+      const whole = (x.dataset.title + " " + (desc ? desc.textContent : "")).toLowerCase().includes(query);
+      for (const r of x.querySelectorAll(".srow")) {
+        if (r.offsetParent === null || whole) continue;
+        const t = (r.querySelector(".slabel") || r).textContent.toLowerCase() + " " + ((r.querySelector(".kbd-keys") || {}).textContent || "").toLowerCase();
+        if (!t.includes(query)) strays.push(t.trim().slice(0, 40));
+      }
+    }
+    const empty = document.querySelector(".set-empty");
+    return { sections: shown.length, items: [...document.querySelectorAll(".set-nav-item")].filter((b) => b.offsetParent !== null).length,
+      strays, empty: !!empty && !empty.hidden && empty.offsetParent !== null, value: document.getElementById("setFind").value };
+  }, q);
+  await page.fill("#setFind", "tray");
+  await page.waitForTimeout(200);
+  const found = await findLook("tray");
+  check("Find keeps only matching settings and their categories",
+    found.sections >= 1 && found.sections < 14 && found.items === found.sections && found.strays.length === 0 && !found.empty, JSON.stringify(found));
+  await page.fill("#setFind", "zqxj no such setting");
+  await page.waitForTimeout(200);
+  const none = await findLook("zqxj no such setting");
+  check("Find with no match says so", none.sections === 0 && none.items === 0 && none.empty, JSON.stringify(none));
+  await page.focus("#setFind");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  const cleared = await findLook("");
+  check("Escape clears Find and shows every setting again", cleared.value === "" && cleared.sections === 14 && cleared.items === 14 && !cleared.empty, JSON.stringify(cleared));
+  await page.evaluate(() => document.activeElement && document.activeElement.blur());
   check("dropdown text never runs under its arrow", setLook.underArrow.length === 0, setLook.underArrow.join(" | "));
   check("no control runs past its box, even a long device name", setLook.spill.length === 0, setLook.spill.join(" | "));
   check("output device names the device, never an id", /^System default \(Desktop Output \(VAIO 1\) \(VB-Audio Matrix VAIO\)\)$/.test(setLook.dev), setLook.dev);
@@ -670,12 +914,42 @@ async page => {
       }
     }
     const lefts = new Set(secs.map((x) => Math.round(x.getBoundingClientRect().left)));
-    return { over, cols: lefts.size, wide: document.documentElement.scrollWidth > window.innerWidth + 1 };
+    const nav = document.querySelector(".set-nav");
+    const firstShown = secs.find((x) => x.offsetParent !== null);
+    // Judge the chip row where the page starts: scrolled down, the sticky
+    // row rightly sits over the sections.
+    let sc = firstShown.parentElement;
+    while (sc && !(/(auto|scroll)/.test(getComputedStyle(sc).overflowY) && sc.scrollHeight > sc.clientHeight)) sc = sc.parentElement;
+    // Scrolled down to the last section, the chip row stays pinned in view.
+    const scTop = sc ? sc.getBoundingClientRect().top : 0;
+    const pinnedNav = nav.getBoundingClientRect();
+    const pinned = { scrolled: sc ? Math.round(sc.scrollTop) : 0, top: Math.round(pinnedNav.top - scTop) };
+    if (sc) sc.scrollTo({ top: 0, behavior: "instant" });
+    const under = [...document.querySelectorAll(".settings-section .srow")].filter((r) => r.offsetParent !== null).filter((r) => {
+      const l = r.querySelector(".slabel"), c = r.lastElementChild;
+      return l && c && c !== l && c.getBoundingClientRect().height > 0 && c.getBoundingClientRect().top < l.getBoundingClientRect().bottom - 1;
+    }).map((r) => (r.querySelector(".name") || r).textContent);
+    return { over, cols: lefts.size, wide: document.documentElement.scrollWidth > window.innerWidth + 1,
+      chips: getComputedStyle(nav).flexDirection === "row" && nav.getBoundingClientRect().bottom <= firstShown.getBoundingClientRect().top + 1,
+      under, items: nav.querySelectorAll(".set-nav-item").length, pinned };
   });
   await page.screenshot({ path: REPORTS + "ui-settings-narrow.png", fullPage: false });
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForTimeout(300);
   check("settings fit a phone width", setNarrow.cols === 1 && setNarrow.over.length === 0 && !setNarrow.wide, JSON.stringify(setNarrow));
+  check("narrow settings put category chips above one column, controls under labels",
+    setNarrow.chips && setNarrow.items === 14 && setNarrow.under.length === 0, JSON.stringify(setNarrow));
+  check("narrow category chips stay pinned while the settings scroll",
+    setNarrow.pinned.scrolled > 0 && setNarrow.pinned.top >= -1 && setNarrow.pinned.top <= 24, JSON.stringify(setNarrow.pinned));
+  const layoutAt = async (w) => {
+    await page.setViewportSize({ width: w, height: 800 });
+    await page.waitForTimeout(250);
+    return page.evaluate(() => getComputedStyle(document.querySelector(".set-layout")).display);
+  };
+  const at721 = await layoutAt(721), at720 = await layoutAt(720);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForTimeout(300);
+  check("the narrow settings layout starts at 720px", at721 === "grid" && at720 === "block", at721 + " / " + at720);
 
   // context menu posts popup.open and popup.picked runs the action
   await page.evaluate(() => { nav("songs"); });
