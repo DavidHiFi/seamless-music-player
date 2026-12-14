@@ -1499,7 +1499,9 @@ async function playFromList(trackIds, startIndex) {
       }
       ids = items.map((t) => t.id);
     }
-    const at = ids.indexOf(want.id);
+    // The row picked, not its first copy: a song listed twice must play
+    // from the spot that was clicked.
+    const at = startIndex != null && ids[startIndex] === want.id ? startIndex : ids.indexOf(want.id);
     if (at < 0) {
       toast("error", "Nothing played", "That song is no longer in the library.");
       return null;
