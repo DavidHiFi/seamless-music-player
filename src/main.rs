@@ -414,11 +414,10 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
         }
         "playlists.reorder" => {
             let path = arg("path").as_str().unwrap_or("").to_string();
-            let order: Vec<usize> = arg("order")
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
-                .unwrap_or_default();
-            Some(app.lib.playlist_reorder(&path, &order))
+            Some(match library::line_numbers(&arg("order")) {
+                Some(order) => app.lib.playlist_reorder(&path, &order),
+                None => Err("reorder needs every index once".into()),
+            })
         }
 
         // ---- player ----

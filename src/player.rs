@@ -676,7 +676,7 @@ impl Player {
 
     pub fn queue_json(&self) -> Value {
         let st = self.state.lock().unwrap();
-        json!({ "items": self.lib.tracks_by_ids(&st.queue), "index": st.index })
+        queue_view(&st.queue, st.index, |id| self.lib.tracks_by_ids(&[id]).into_iter().next())
     }
 
     pub fn queue_add(&self, track_ids: &[i64], next: bool) -> Result<Value, String> {
@@ -1156,9 +1156,78 @@ pub fn selftest(path: &Path, secs: f64) -> Result<String, String> {
     ))
 }
 
+/// The queue as the drawer shows it. A queued song can vanish from the
+/// library (file deleted, folder removed, rescan), and only songs still found
+/// are listed, so each item carries `slot`, its position in the real queue,
+/// for Remove and drag; `index` is the playing song's place in `items`, or -1
+/// when that song is not listed.
+fn queue_view(queue: &[i64], index: usize, mut find: impl FnMut(i64) -> Option<Value>) -> Value {
+    let mut items = Vec::with_capacity(queue.len());
+    let mut shown = -1i64;
+    for (slot, id) in queue.iter().enumerate() {
+        if let Some(mut track) = find(*id) {
+            if slot == index {
+                shown = items.len() as i64;
+            }
+            if let Some(obj) = track.as_object_mut() {
+                obj.insert("slot".into(), json!(slot));
+            }
+            items.push(track);
+        }
+    }
+    json!({ "items": items, "index": shown })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(ids: &[i64]) -> impl FnMut(i64) -> Option<Value> + '_ {
+        move |id| ids.contains(&id).then(|| json!({ "id": id }))
+    }
+
+    fn slots(view: &Value) -> Vec<(i64, i64)> {
+        view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["id"].as_i64().unwrap(), t["slot"].as_i64().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn queue_view_keeps_each_song_on_its_queue_slot() {
+        // Queue 11, 22, 33 playing 22; song 11 is gone from the library.
+        let view = queue_view(&[11, 22, 33], 1, found(&[22, 33]));
+        assert_eq!(slots(&view), vec![(22, 1), (33, 2)]);
+        // The playing song is the first listed row, not the second.
+        assert_eq!(view["index"], json!(0));
+    }
+
+    #[test]
+    fn queue_view_with_everything_found_matches_the_queue() {
+        let view = queue_view(&[11, 22, 11, 33], 2, found(&[11, 22, 33]));
+        assert_eq!(slots(&view), vec![(11, 0), (22, 1), (11, 2), (33, 3)]);
+        assert_eq!(view["index"], json!(2));
+    }
+
+    #[test]
+    fn queue_view_marks_nothing_when_the_playing_song_is_gone() {
+        let view = queue_view(&[11, 22, 33], 0, found(&[22, 33]));
+        assert_eq!(slots(&view), vec![(22, 1), (33, 2)]);
+        assert_eq!(view["index"], json!(-1));
+        let empty = queue_view(&[], 0, found(&[]));
+        assert_eq!(empty["items"], json!([]));
+        assert_eq!(empty["index"], json!(-1));
+    }
+
+    #[test]
+    fn queue_view_skips_several_missing_and_repeated_songs() {
+        // 44 is queued twice and missing both times; 11 repeats and is found.
+        let view = queue_view(&[44, 11, 44, 22, 11], 4, found(&[11, 22]));
+        assert_eq!(slots(&view), vec![(11, 1), (22, 3), (11, 4)]);
+        assert_eq!(view["index"], json!(2));
+    }
 
     #[test]
     fn loop_one_never_walks_off_the_song() {

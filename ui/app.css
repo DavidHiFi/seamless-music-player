@@ -1807,7 +1807,8 @@ body.toastpage .toast.fit { min-width: 100vw; min-height: 100vh; }
   padding: 3px 10px;
   border: var(--edge-width) solid var(--edge);
   border-radius: 8px;
-  background: var(--mantle);
+  /* Fill inside the edge only, like every other edged box: no dark rim past the corners. */
+  background: var(--mantle) padding-box;
   color: var(--sub1);
   font-family: inherit;
   font-size: 12px;

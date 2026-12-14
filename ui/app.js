@@ -394,7 +394,11 @@ function trackRow(t, opts) {
   r.classList.toggle("playing", S.player.track && S.player.track.id === t.id);
   r.addEventListener("dblclick", () => {
     if (enqueueByDefault()) { addToQueue([t.id]); return; }
-    playFromList(opts.listIds || [t.id], (opts.listIds || [t.id]).indexOf(t.id));
+    const list = opts.listIds || [t.id];
+    // Start at this row's own slot: a playlist can hold the same song twice,
+    // and the first copy's slot would play the wrong one and skip ahead wrong.
+    const at = opts.listIndex != null && list[opts.listIndex] === t.id ? opts.listIndex : list.indexOf(t.id);
+    playFromList(list, at);
   });
   r.addEventListener("contextmenu", (e) => { e.preventDefault(); trackMenu([t.id], e.clientX, e.clientY, opts.ctx); });
   keyRow(r, () => r.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
@@ -856,7 +860,7 @@ async function screenHome(root, token) {
     blk.appendChild(el("div", "h2", "Most played"));
     const rows = el("div", "rows");
     const ids = top.items.map((t) => t.id);
-    top.items.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+    top.items.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i })));
     blk.appendChild(rows);
     root.appendChild(blk);
   }
@@ -882,7 +886,7 @@ function streamResult(resultId) {
 async function rescanNow() {
   if (await IPC.call("library.rescan", {})) toast("ok", "Rescan started", "New songs show up as they are found.", { ic: "sort" });
 }
-/* Queue a whole album, artist or genre; the app looks up its songs. */
+/* Queue a whole album, artist, genre or playlist; the app looks up its songs. */
 async function queueSource(src, next, name, art) {
   const r = await IPC.call("player.queueAdd", Object.assign({ next: !!next }, src));
   if (r) toast("ok", name || "Added", next ? "Plays next" : "Added to the queue", { art: art || null, ic: next ? "next" : "queueadd" });
@@ -1020,8 +1024,16 @@ async function screenSongs(root, token) {
   const tools = el("div", "songs-tools");
   const shuffle = el("button", "btn", icon("shuffle") + "Shuffle all");
   shuffle.addEventListener("click", async () => {
-    const all = await IPC.call("library.tracks", { sort: S.songsSort + ":" + S.songsDir, offset: 0, limit: 50000 });
-    if (all && all.items) playFromList(all.items.map((t) => t.id), Math.floor(Math.random() * all.items.length));
+    // Every song, from one read of the library. When the first answer says
+    // there are more, read them all again at once (limit -1: no limit, one
+    // query) rather than page by page: a rescan between pages could repeat or
+    // skip songs. A failed read plays nothing.
+    const sort = S.songsSort + ":" + S.songsDir;
+    let all = await IPC.call("library.tracks", { sort, offset: 0, limit: 50000 });
+    if (all && all.items && all.total > all.items.length) {
+      all = await IPC.call("library.tracks", { sort, offset: 0, limit: -1 });
+    }
+    if (all && all.items) shuffleFromList(all.items.map((t) => t.id));
   });
   const colsBtn = el("button", "btn", icon("columns") + "Columns");
   colsBtn.addEventListener("click", columnPicker);
@@ -1367,6 +1379,19 @@ function kbdKey(e) {
   }
   markKbd();
 }
+/* Shuffle buttons: every song of the list, in a random order, from the first.
+   When the player's own shuffle is on it already mixes the queue around the
+   start, so it gets the list as it is. The shuffle setting is left alone. */
+function shuffleFromList(ids) {
+  if (!ids || !ids.length) return;
+  if (S.player && S.player.shuffle) return playFromList(ids, Math.floor(Math.random() * ids.length));
+  const order = ids.slice();
+  for (let k = order.length - 1; k > 0; k--) {
+    const j = Math.floor(Math.random() * (k + 1));
+    [order[k], order[j]] = [order[j], order[k]];
+  }
+  return playFromList(order, 0);
+}
 /* Plays a list from one song. With no list it plays the songs table in its
    current order: the table only holds the rows seen so far, so when rows are
    missing the whole order is asked for, and the start is found by song. */
@@ -1437,7 +1462,7 @@ async function screenArtist(root, token) {
   const shuffle = el("button", "btn", icon("shuffle") + "Shuffle");
   shuffle.addEventListener("click", async () => {
     const ids = (res.tracks || []).map((t) => t.id);
-    playFromList(ids, Math.floor(Math.random() * Math.max(1, ids.length)));
+    shuffleFromList(ids);
   });
   const radio = el("button", "btn", icon("radio") + "Radio");
   radio.addEventListener("click", () => IPC.call("player.radio", { artist: name }));
@@ -1457,7 +1482,7 @@ async function screenArtist(root, token) {
     blk.appendChild(el("div", "h2", "Songs"));
     const rows = el("div", "rows");
     const ids = res.tracks.map((t) => t.id);
-    res.tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+    res.tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i })));
     blk.appendChild(rows);
     root.appendChild(blk);
   }
@@ -1487,7 +1512,7 @@ async function screenAlbum(root, token) {
   const shuffle = el("button", "btn", icon("shuffle") + "Shuffle");
   shuffle.addEventListener("click", () => {
     const ids = (res.tracks || []).map((t) => t.id);
-    playFromList(ids, Math.floor(Math.random() * Math.max(1, ids.length)));
+    shuffleFromList(ids);
   });
   actions.append(play, shuffle);
   text.appendChild(actions);
@@ -1496,7 +1521,7 @@ async function screenAlbum(root, token) {
 
   const rows = el("div", "rows block");
   const ids = (res.tracks || []).map((t) => t.id);
-  (res.tracks || []).forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, noAlbum: true })));
+  (res.tracks || []).forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i, noAlbum: true })));
   root.appendChild(rows);
 }
 async function screenGenre(root, token) {
@@ -1529,7 +1554,7 @@ async function screenGenre(root, token) {
     blk.appendChild(el("div", "h2", "Top songs"));
     const rows = el("div", "rows");
     const ids = tracks.items.map((t) => t.id);
-    tracks.items.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+    tracks.items.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i })));
     blk.appendChild(rows);
     root.appendChild(blk);
   }
@@ -1546,7 +1571,7 @@ async function screenLikes(root, token) {
   const play = el("button", "btn primary", icon("play") + "Play");
   play.addEventListener("click", () => playFromList(ids, 0));
   const shuf = el("button", "btn", icon("shuffle") + "Shuffle");
-  shuf.addEventListener("click", () => playFromList(ids, Math.floor(Math.random() * ids.length)));
+  shuf.addEventListener("click", () => shuffleFromList(ids));
   play.disabled = shuf.disabled = !ids.length;
   root.appendChild(pageHead("Likes", `${tracks.length} ${tracks.length === 1 ? "song" : "songs"}`, [play, shuf]));
   if (!tracks.length) {
@@ -1555,7 +1580,7 @@ async function screenLikes(root, token) {
     return;
   }
   const rows = el("div", "rows");
-  tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+  tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i })));
   root.appendChild(rows);
 }
 
@@ -1581,6 +1606,8 @@ async function screenPlaylists(root, token) {
       e.preventDefault();
       showMenu([
         { label: "Open", ic: "chevron-right", fn: () => nav("playlist", { path: p.path }) },
+        { label: "Play next", ic: "next", fn: () => queueSource({ playlist: p.path }, true, p.name) },
+        { label: "Add to queue", ic: "queueadd", fn: () => queueSource({ playlist: p.path }, false, p.name) },
         { label: "Rename", ic: "edit", fn: () => renamePlaylist(p) },
         { label: "Delete", ic: "trash", fn: () => confirmPlaylistDelete(p) },
       ], e.clientX, e.clientY);
@@ -1637,7 +1664,7 @@ async function screenPlaylist(root, token) {
   const ids = tracks.map((t) => t.id);
   tracks.forEach((t, i) => {
     const line = t.entry != null ? t.entry : i;
-    const r = trackRow(t, { num: i + 1, listIds: ids, noAlbum: false, ctx: { playlist: true, indexes: [line] } });
+    const r = trackRow(t, { num: i + 1, listIds: ids, listIndex: i, noAlbum: false, ctx: { playlist: true, indexes: [line] } });
     r.draggable = true;
     r.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", String(line)); r.classList.add("dragging"); });
     r.addEventListener("dragend", () => r.classList.remove("dragging"));
@@ -1702,7 +1729,7 @@ async function screenFolders(root, token) {
     if (res && res.tracks && res.tracks.length) {
       const rows = el("div", "rows");
       const ids = res.tracks.map((t) => t.id);
-      res.tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+      res.tracks.forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i })));
       root.appendChild(rows);
     }
     if ((!res || !res.subfolders || !res.subfolders.length) && (!res || !res.tracks || !res.tracks.length)) {
@@ -1782,7 +1809,7 @@ async function screenSearch(root, token) {
     blk.appendChild(el("div", "h2", "Songs"));
     const rows = el("div", "rows");
     const ids = res.tracks.map((t) => t.id);
-    res.tracks.slice(0, 50).forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids })));
+    res.tracks.slice(0, 50).forEach((t, i) => rows.appendChild(trackRow(t, { num: i + 1, listIds: ids, listIndex: i })));
     blk.appendChild(rows);
     root.appendChild(blk);
   }
@@ -2054,26 +2081,34 @@ async function renderQueue() {
     return;
   }
   res.items.forEach((t, i) => {
+    // Its place in the real queue: songs missing from the library are not
+    // listed, so the row number can be smaller than the queue slot.
+    const slot = Number.isInteger(t.slot) ? t.slot : i;
     const r = el("div", "row");
     r.classList.toggle("playing", i === res.index);
     r.draggable = true;
     r.innerHTML = `<div class="r-num">${i + 1}</div>
       <div class="r-titles"><div class="r-name">${esc(t.title)}</div><div class="r-sub">${esc((t.artists || []).join(", "))}</div></div>
       <div class="r-meta">${fmtTime(t.duration)}</div>`;
-    r.addEventListener("dblclick", () => IPC.call("player.play", { trackIds: res.items.map((x) => x.id), startIndex: i }));
+    // Playing from here replaces the queue with the listed songs. Redraw the
+    // drawer even when the same song keeps playing (no track change, so no
+    // redraw from the player state), or its rows keep the old queue's slots.
+    const playHere = () => IPC.call("player.play", { trackIds: res.items.map((x) => x.id), startIndex: i })
+      .then(() => { if (S.queueOpen) renderQueue(); });
+    r.addEventListener("dblclick", playHere);
     r.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       showMenu([
-        { label: "Play now", ic: "play", fn: () => IPC.call("player.play", { trackIds: res.items.map((x) => x.id), startIndex: i }) },
-        { label: "Remove from queue", ic: "x", fn: async () => { await IPC.call("player.queueRemove", { indexes: [i] }); renderQueue(); } },
+        { label: "Play now", ic: "play", fn: playHere },
+        { label: "Remove from queue", ic: "x", fn: async () => { await IPC.call("player.queueRemove", { indexes: [slot] }); renderQueue(); } },
       ], e.clientX, e.clientY);
     });
-    r.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", String(i)));
+    r.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", String(slot)));
     r.addEventListener("dragover", (e) => e.preventDefault());
     r.addEventListener("drop", async (e) => {
       e.preventDefault();
       const from = parseInt(e.dataTransfer.getData("text/plain"), 10);
-      if (!isNaN(from) && from !== i) { await IPC.call("player.queueMove", { from, to: i }); renderQueue(); }
+      if (!isNaN(from) && from !== slot) { await IPC.call("player.queueMove", { from, to: slot }); renderQueue(); }
     });
     body.appendChild(r);
   });

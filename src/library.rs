@@ -842,13 +842,14 @@ impl Library {
     }
 
     /// The playlist's entries as written in the file, so a rewrite keeps
-    /// relative paths relative.
-    fn playlist_lines(&self, file: &Path) -> Vec<String> {
+    /// relative paths relative. A file that can't be read (another program
+    /// holds it, a disk error) is an error, never an empty list: an edit
+    /// built on an empty list would write over every song in it.
+    fn playlist_lines(&self, file: &Path) -> Result<Vec<String>, String> {
         let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-        logic::read_m3u(&read_playlist_text(file).unwrap_or_default(), &dir)
-            .into_iter()
-            .map(|e| e.raw_path)
-            .collect()
+        let body = read_playlist_text(file)
+            .map_err(|e| format!("Couldn't read the playlist, so it was left as it was: {e}"))?;
+        Ok(logic::read_m3u(&body, &dir).into_iter().map(|e| e.raw_path).collect())
     }
 
     pub fn album_track_ids(&self, album_key: &str) -> Vec<i64> {
@@ -927,7 +928,7 @@ impl Library {
 
     pub fn playlist_add(&self, path: &str, ids: &[i64]) -> Result<Value, String> {
         let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let mut entries = self.playlist_lines(&file);
+        let mut entries = self.playlist_lines(&file)?;
         for id in ids {
             if let Some(t) = self.track_by_id(*id) {
                 entries.push(t["path"].as_str().unwrap_or_default().to_string());
@@ -940,7 +941,7 @@ impl Library {
 
     pub fn playlist_remove(&self, path: &str, indexes: &[usize]) -> Result<Value, String> {
         let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let mut entries = self.playlist_lines(&file);
+        let mut entries = self.playlist_lines(&file)?;
         let mut idx: Vec<usize> = indexes.to_vec();
         idx.sort_unstable();
         idx.dedup();
@@ -957,7 +958,7 @@ impl Library {
     /// Move one line of the playlist file to where another sits.
     pub fn playlist_move(&self, path: &str, from: usize, to: usize) -> Result<Value, String> {
         let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let mut entries = self.playlist_lines(&file);
+        let mut entries = self.playlist_lines(&file)?;
         if from >= entries.len() || to >= entries.len() {
             return Err("That song is no longer in the playlist".into());
         }
@@ -972,16 +973,20 @@ impl Library {
 
     pub fn playlist_reorder(&self, path: &str, order: &[usize]) -> Result<Value, String> {
         let Some(file) = self.playlist_file(path) else { return Err("playlist not found".into()) };
-        let entries = self.playlist_lines(&file);
+        let entries = self.playlist_lines(&file)?;
         if order.len() != entries.len() {
             return Err("reorder needs every index once".into());
         }
+        // Each line exactly once: [0, 0, 2] would copy the first song over
+        // the second and lose it.
+        let mut used = vec![false; entries.len()];
         let mut reordered = Vec::with_capacity(entries.len());
-        for i in order {
-            match entries.get(*i) {
-                Some(e) => reordered.push(e.clone()),
-                None => return Err("reorder index out of range".into()),
+        for &i in order {
+            let Some(seen) = used.get_mut(i) else { return Err("reorder index out of range".into()) };
+            if std::mem::replace(seen, true) {
+                return Err("reorder needs every index once".into());
             }
+            reordered.push(entries[i].clone());
         }
         std::fs::write(&file, logic::write_m3u(&reordered)).map_err(|e| e.to_string())?;
         self.events.emit("library.changed", json!({}));
@@ -1578,6 +1583,14 @@ mod rescan_tests {
     }
 }
 
+/// A full playlist order from the page: every entry a line number. One that
+/// isn't (negative, a fraction, text) refuses the whole order rather than
+/// being dropped, which could turn a wrong order into a shorter one that
+/// passes the every-line-once check.
+pub fn line_numbers(order: &Value) -> Option<Vec<usize>> {
+    order.as_array()?.iter().map(|v| v.as_u64().map(|n| n as usize)).collect()
+}
+
 /// A playlist file as text. UTF-8 first (byte-order mark dropped); anything
 /// else is read as Windows-1252, the old Windows default, so a playlist
 /// saved by an older player keeps its songs instead of reading as empty and
@@ -1617,6 +1630,91 @@ mod playlist_text_tests {
         assert_eq!(read_playlist_text(&f).unwrap(), "D:\\M\u{fa}sica\\Caf\u{e9}.mp3\r\n");
         std::fs::write(&f, b"\xEF\xBB\xBFa.flac\n").unwrap();
         assert_eq!(read_playlist_text(&f).unwrap(), "a.flac\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod playlist_edit_tests {
+    use super::*;
+
+    /// A scratch folder with its own library and one playlist, all synthetic.
+    fn scratch(tag: &str, songs: &[&str]) -> (PathBuf, Library, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("smp-pledit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = Library::open(&dir.join("t.db"), crate::Events::new()).unwrap();
+        let file = dir.join("Mix.m3u");
+        let lines: Vec<String> = songs.iter().map(|s| s.to_string()).collect();
+        std::fs::write(&file, logic::write_m3u(&lines)).unwrap();
+        (dir, lib, file)
+    }
+
+    fn songs_in(file: &Path) -> Vec<String> {
+        let dir = file.parent().unwrap();
+        logic::read_m3u(&read_playlist_text(file).unwrap(), dir).into_iter().map(|e| e.raw_path).collect()
+    }
+
+    /// Another program holds the playlist open and lets nobody read it, while
+    /// writing still works. Every edit must fail and leave the songs alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_playlist_that_cannot_be_read_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let (dir, lib, file) = scratch("locked", &["A.mp3", "B.mp3", "C.mp3"]);
+        let before = std::fs::read(&file).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let hold = std::fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_WRITE).open(&file).unwrap();
+        assert!(std::fs::read(&file).is_err(), "the test lock must stop reading");
+        let failed = [
+            lib.playlist_add(&path, &[]).is_err(),
+            lib.playlist_remove(&path, &[1]).is_err(),
+            lib.playlist_move(&path, 0, 2).is_err(),
+            lib.playlist_reorder(&path, &[2, 1, 0]).is_err(),
+        ];
+        drop(hold);
+        let after = std::fs::read(&file).unwrap();
+        assert!(after == before, "the songs were written over: now {:?}", songs_in(&file));
+        assert_eq!(failed, [true; 4], "add, remove, move and reorder must each report the failure");
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The page's order must be all line numbers: a bad entry is never
+    /// dropped to make the rest fit.
+    #[test]
+    fn a_reorder_with_a_bad_entry_is_refused_whole() {
+        assert_eq!(line_numbers(&json!([2, 1, 0])), Some(vec![2, 1, 0]));
+        assert_eq!(line_numbers(&json!([])), Some(vec![]));
+        assert_eq!(line_numbers(&json!([2, -1, 1, 0])), None);
+        assert_eq!(line_numbers(&json!([2, 1.5, 0])), None);
+        assert_eq!(line_numbers(&json!([2, "1", 0])), None);
+        assert_eq!(line_numbers(&json!(null)), None);
+        assert_eq!(line_numbers(&json!({ "0": 1 })), None);
+    }
+
+    /// A full reorder names every line once. A repeat such as [0, 0, 2, 3]
+    /// would copy one song over another; a song in the list twice is still
+    /// two lines and keeps both.
+    #[test]
+    fn reorder_must_name_every_line_once() {
+        let (dir, lib, file) = scratch("order", &["A.mp3", "B.mp3", "A.mp3", "C.mp3"]);
+        let path = file.to_string_lossy().to_string();
+        let before = std::fs::read(&file).unwrap();
+        let bad: [&[usize]; 5] = [&[0, 0, 2, 3], &[3, 2, 1, 1], &[2, 2, 2, 2], &[0, 1, 2], &[0, 1, 2, 4]];
+        for order in bad {
+            let result = lib.playlist_reorder(&path, order);
+            assert!(std::fs::read(&file).unwrap() == before, "order {order:?} changed the playlist to {:?}", songs_in(&file));
+            assert!(result.is_err(), "order {order:?} was accepted");
+        }
+        lib.playlist_reorder(&path, &[2, 3, 1, 0]).unwrap();
+        assert_eq!(songs_in(&file), ["A.mp3", "C.mp3", "B.mp3", "A.mp3"]);
+        lib.playlist_move(&path, 3, 0).unwrap();
+        assert_eq!(songs_in(&file), ["A.mp3", "A.mp3", "C.mp3", "B.mp3"]);
+        lib.playlist_remove(&path, &[1]).unwrap();
+        assert_eq!(songs_in(&file), ["A.mp3", "C.mp3", "B.mp3"]);
+        drop(lib);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

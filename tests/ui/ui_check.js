@@ -73,7 +73,15 @@ async page => {
           case "settings.get": reply(SETTINGS); break;
           case "library.overview": reply({ tracks: 36, albums: 8, artists: 6, genres: 4, playlists: 3, folders: 1 }); break;
           case "library.tracks": {
-            const off = (v.args && v.args.offset) || 0, lim = (v.args && v.args.limit) || 200;
+            // __FIRST_CAP shortens the next answer once; __TRACKS_FAIL_AT fails that call number
+            window.__TRACKS_CALLS = (window.__TRACKS_CALLS || 0) + 1;
+            if (window.__TRACKS_FAIL_AT && window.__TRACKS_FAIL_AT === window.__TRACKS_CALLS) {
+              setTimeout(() => { try { window.__smp.reply(v.id, false, "the library could not be read"); } catch (e) {} }, 5);
+              break;
+            }
+            const want = v.args && v.args.limit;  // -1 means no limit, as in SQLite
+            const off = (v.args && v.args.offset) || 0, lim = Math.min(want === -1 ? Infinity : (want || 200), window.__FIRST_CAP || Infinity);
+            window.__FIRST_CAP = 0;
             // __SHIFT puts a new song on top; __FRESH hands back copies, like the real app's JSON
             const list = window.__SHIFT ? [Object.assign({}, TRACKS[0], { id: "tnew", title: "Brand new song", artworkId: "art3" }), ...TRACKS] : TRACKS;
             let items = list.slice(off, off + lim);
@@ -86,9 +94,14 @@ async page => {
           case "library.search": reply({ tracks: TRACKS.slice(0, 3), albums: ALBUMS.slice(0, 2), artists: ARTISTS.slice(0, 2) }); break;
           case "library.loved": { const l = TRACKS.filter((t) => t.love); reply({ total: l.length, items: l }); break; }
           case "playlists.list": reply(PLAYLISTS); break;
-          case "playlists.tracks": reply(TRACKS.slice(0, 5)); break;
+          case "playlists.tracks": reply((v.args && v.args.path) === "C:/p/dup.m3u"
+            ? { items: [0, 1, 0, 2].map((k, entry) => Object.assign({}, TRACKS[k], { entry })), missing: 0 }
+            : TRACKS.slice(0, 5)); break;
           case "player.state": reply({ trackId: TRACKS[0].id, track: TRACKS[0], playing: true, position: 63, duration: TRACKS[0].duration, volume: 0.64, shuffle: false, loop: "all", sleepTimer: null, speed: 1 }); break;
-          case "player.queue": reply({ items: TRACKS.slice(0, 6), index: 0 }); break;
+          case "player.queue": reply(window.__QUEUE_GAP
+            // queue t1, t2, t3 playing t2, with t1 gone from the library
+            ? { items: [Object.assign({}, TRACKS[1], { slot: 1 }), Object.assign({}, TRACKS[2], { slot: 2 })], index: 0 }
+            : { items: TRACKS.slice(0, 6), index: 0 }); break;
           case "devices.list": reply([{ id: "d1", name: "Desktop Output (VAIO 1) (VB-Audio Matrix VAIO)", default: true }, { id: "d2", name: "Headphones", default: false }]); break;
           case "app.startup": reply({ ok: true, on: !!(v.args || {}).on }); break;
           case "app.info": reply({ version: "0.1.0", memoryMb: 42 }); break;
@@ -293,6 +306,131 @@ async page => {
   check("Likes tab is in the bar", await page.evaluate(() => !!document.querySelector('#tabs .tab[data-page="likes"]')));
   check("Likes page lists only hearted songs", await page.evaluate(() =>
     document.querySelectorAll("#page .rows .row").length === 8));
+
+  // a whole playlist goes into the queue from its menu, by path, never song by song
+  check("a playlist's menu queues it whole", await page.evaluate(async () => {
+    nav("playlists");
+    await new Promise((r) => setTimeout(r, 400));
+    const row = document.querySelector("#page .rows .row");
+    if (!row) return false;
+    const picks = {};
+    for (const label of ["Play next", "Add to queue"]) {
+      const from = window.__POSTED.length;
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 300, clientY: 300 }));
+      await new Promise((r) => setTimeout(r, 50));
+      const open = window.__POSTED.slice(from).filter((m) => m.cmd === "popup.open").pop();
+      const item = open && (open.args.items || []).find((m) => m.label === label);
+      if (!item) return false;
+      window.__smp.event("popup.picked", { token: open.args.token, id: item.id });
+      await new Promise((r) => setTimeout(r, 100));
+      picks[label] = window.__POSTED.slice(from);
+    }
+    const one = (msgs, next, text) => {
+      const sent = msgs.filter((m) => m.cmd.startsWith("player."));
+      const told = msgs.filter((m) => m.cmd === "toast.show").pop();
+      return sent.length === 1 && sent[0].cmd === "player.queueAdd" && sent[0].args.playlist === "C:/p/Liked.m3u"
+        && sent[0].args.next === next && !("trackIds" in sent[0].args)
+        && !!told && told.args.title === "Liked" && told.args.text === text;
+    };
+    return one(picks["Play next"], true, "Plays next") && one(picks["Add to queue"], false, "Added to the queue");
+  }));
+
+  // Shuffle plays every song once in a mixed order from the first; with the
+  // player's own shuffle on it gets the list as it is; Shuffle all reads every page
+  check("Shuffle plays the whole list in a mixed order", await page.evaluate(async () => {
+    const real = Math.random;
+    let seed = 7;
+    Math.random = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const lastPlay = (from) => window.__POSTED.slice(from).filter((m) => m.cmd === "player.play").pop();
+    try {
+      nav("likes");
+      await new Promise((r) => setTimeout(r, 400));
+      const likes = [...document.querySelectorAll("#page .rows .row")].map((r) => r.dataset.id);
+      const btn = [...document.querySelectorAll("#page button")].find((b) => /Shuffle/.test(b.textContent));
+      S.player.shuffle = false;
+      let from = window.__POSTED.length;
+      btn.click();
+      await new Promise((r) => setTimeout(r, 100));
+      const off = lastPlay(from);
+      const mixed = !!off && off.args.startIndex === 0
+        && [...off.args.trackIds].sort().join() === [...likes].sort().join()
+        && off.args.trackIds.join() !== likes.join();
+      S.player.shuffle = true;
+      from = window.__POSTED.length;
+      btn.click();
+      await new Promise((r) => setTimeout(r, 100));
+      const on = lastPlay(from);
+      const handedOver = !!on && on.args.trackIds.join() === likes.join();
+      S.player.shuffle = false;
+      nav("songs");
+      await new Promise((r) => setTimeout(r, 500));
+      const shuffleAll = async (firstCap, failAt) => {
+        window.__TRACKS_CALLS = 0;
+        window.__TRACKS_FAIL_AT = failAt;
+        window.__FIRST_CAP = firstCap;
+        const start = window.__POSTED.length;
+        [...document.querySelectorAll("#page button")].find((b) => /Shuffle all/.test(b.textContent)).click();
+        await new Promise((r) => setTimeout(r, 300));
+        const reads = window.__POSTED.slice(start).filter((m) => m.cmd === "library.tracks").map((m) => m.args);
+        return { play: lastPlay(start), reads };
+      };
+      const whole = (p) => !!p && p.args.startIndex === 0 && new Set(p.args.trackIds).size === 36 && p.args.trackIds.length === 36;
+      const one = await shuffleAll(0, 0);
+      const two = await shuffleAll(10, 0);
+      const failed = await shuffleAll(10, 2);
+      return mixed && handedOver
+        && whole(one.play) && one.reads.length === 1
+        && whole(two.play) && two.reads.length === 2 && two.reads[1].offset === 0 && two.reads[1].limit === -1
+        && !failed.play;
+    } finally {
+      Math.random = real;
+      window.__FIRST_CAP = 0;
+      window.__TRACKS_FAIL_AT = 0;
+      S.player.shuffle = false;
+    }
+  }));
+
+  // a queued song missing from the library: the drawer still acts on the right slot
+  check("queue Remove and highlight follow the queue slot", await page.evaluate(async () => {
+    window.__QUEUE_GAP = true;
+    try {
+      await renderQueue();
+      const rows = document.querySelectorAll("#queueBody .row");
+      if (rows.length !== 2 || !rows[0].classList.contains("playing") || rows[1].classList.contains("playing")) return false;
+      const from = window.__POSTED.length;
+      rows[1].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 300, clientY: 300 }));
+      await new Promise((r) => setTimeout(r, 50));
+      const open = window.__POSTED.slice(from).filter((m) => m.cmd === "popup.open").pop();
+      const remove = open && (open.args.items || []).find((m) => /Remove from queue/.test(m.label));
+      if (!remove) return false;
+      window.__smp.event("popup.picked", { token: open.args.token, id: remove.id });
+      await new Promise((r) => setTimeout(r, 100));
+      const p = window.__POSTED.slice(from).filter((m) => m.cmd === "player.queueRemove").pop();
+      if (!p || JSON.stringify(p.args.indexes) !== "[2]") return false;
+      // playing the drawer's own list replaces the queue: the drawer asks again
+      S.queueOpen = true;
+      const before = window.__POSTED.length;
+      document.querySelectorAll("#queueBody .row")[0].dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 100));
+      const after = window.__POSTED.slice(before).map((m) => m.cmd);
+      return after.includes("player.play") && after.indexOf("player.queue") > after.indexOf("player.play");
+    } finally {
+      window.__QUEUE_GAP = false;
+    }
+  }) === true);
+
+  // a playlist can hold the same song twice: playing a row starts at that row
+  check("a repeated song plays from the row picked", await page.evaluate(async () => {
+    nav("playlist", { path: "C:/p/dup.m3u" });
+    await new Promise((r) => setTimeout(r, 400));
+    const rows = document.querySelectorAll("#page .rows .row");
+    if (rows.length !== 4) return false;
+    const from = window.__POSTED.length;
+    rows[2].dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    const p = window.__POSTED.slice(from).filter((m) => m.cmd === "player.play").pop();
+    return !!p && p.args.startIndex === 2 && p.args.trackIds.join() === "t1,t2,t1,t3";
+  }));
 
   // page changes never show a blank page
   check("pages swap without a blank frame", await page.evaluate(async () => {
@@ -1008,33 +1146,46 @@ await page.evaluate(() => { window.__cornerProbe = (root) => {
     return Math.abs(g.top - g.bottom) < 0.5 && g.top >= 1.5 && (k === "off" ? Math.abs(g.left - g.top) < 0.5 : Math.abs(g.right - g.top) < 0.5);
   }));
 
-  // ---- toast window page (?toast=1): a song toast leads with its edged cover ----
-  const p3 = await page.context().newPage();
-  watch(p3, "toast");
-  await p3.route("http://localhost:9/art/**", (route) => route.fulfill({ status: 200, contentType: "image/svg+xml",
-    body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60" fill="#89b4fa"/></svg>' }));
-  await p3.addInitScript(STUB);
-  await p3.setViewportSize({ width: 420, height: 260 });
-  await p3.goto(URL + "?toast=1", { waitUntil: "load" });
-  await p3.waitForTimeout(300);
-  await p3.evaluate(() => {
+  // ---- toast window pages (?toast=1&slot=N): a song toast leads with its edged cover ----
+  // Each toast has its own glass window (one page per slot); a new add replaces that page's
+  // toast in place. The app keeps one window per toast key, so Likes and the newest rating
+  // are two windows: slot 0 gets the Likes toast, slot 1 both ratings.
+  const toastPage = async (slot) => {
+    const tp = await page.context().newPage();
+    watch(tp, "toast" + slot);
+    await tp.route("http://localhost:9/art/**", (route) => route.fulfill({ status: 200, contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60" fill="#89b4fa"/></svg>' }));
+    await tp.addInitScript(STUB);
+    await tp.setViewportSize({ width: 420, height: 260 });
+    await tp.goto(URL + "?toast=1&slot=" + slot, { waitUntil: "load" });
+    await tp.waitForTimeout(300);
+    return tp;
+  };
+  const toastAdd = (tp, adds) => tp.evaluate((adds) => {
     document.documentElement.style.background = "#1E1E2E";
     window.__smpToast.shown && window.__smpToast.shown();
-    window.__smpToast.add({ kind: "ok", title: "Little Talks", text: "Added to Likes", art: "art1", ic: "heart", key: "love:t1", motion: { on: false } });
-    window.__smpToast.add({ kind: "ok", title: "Little Talks", text: "Rated 4 stars", art: "art1", ic: "star", key: "rate:t1", motion: { on: false } });
-    window.__smpToast.add({ kind: "ok", title: "Little Talks", text: "Rated 5 stars", art: "art1", ic: "star", key: "rate:t1", motion: { on: false } });
-  });
-  await p3.waitForTimeout(400);
-  const tl = await p3.evaluate(() => {
+    adds.forEach((a) => window.__smpToast.add(Object.assign({ kind: "ok", title: "Little Talks", art: "art1", motion: { on: false } }, a)));
+  }, adds);
+  const toastRead = (tp) => tp.evaluate(() => {
     const ts = [...document.querySelectorAll("#toasts .toast")];
     const img = document.querySelector("#toasts .toast .toast-art");
     const cs = img && getComputedStyle(img);
     return { n: ts.length, texts: ts.map((t) => t.querySelector("p").textContent), edge: cs ? cs.borderTopWidth + " " + cs.borderTopColor : "",
       loaded: !!(img && img.complete && img.naturalWidth) };
   });
+  const p3 = await toastPage(0);
+  const p4 = await toastPage(1);
+  await toastAdd(p3, [{ text: "Added to Likes", ic: "heart", key: "love:t1" }]);
+  await toastAdd(p4, [{ text: "Rated 4 stars", ic: "star", key: "rate:t1" }, { text: "Rated 5 stars", ic: "star", key: "rate:t1" }]);
+  await p3.waitForTimeout(400);
+  const tl = await toastRead(p3);
+  const tr = await toastRead(p4);
   check("song toast shows the cover with a 2px edge", tl.loaded && tl.edge === "2px rgb(69, 71, 90)");
-  check("a newer rating toast replaces the older one", tl.n === 2 && tl.texts.join("|") === "Added to Likes|Rated 5 stars");
+  check("a newer rating toast replaces the older one in its window", tr.n === 1 && tr.texts.join("|") === "Rated 5 stars");
+  check("the Likes toast keeps its own window", tl.n === 1 && tl.texts.join("|") === "Added to Likes");
   await p3.screenshot({ path: REPORTS + "ui-toasts.png" });
+  await p4.screenshot({ path: REPORTS + "ui-toasts-rating.png" });
   await p3.close();
+  await p4.close();
   return JSON.stringify({ results, consoleErrors: errors }, null, 2);
 }
