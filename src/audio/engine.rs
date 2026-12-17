@@ -74,7 +74,7 @@ pub enum EngineEv {
 
 /// Position ledger: maps frames the device has consumed to seconds inside
 /// the current track, surviving gapless switches and seeks.
-struct Ledger {
+pub struct Ledger {
     /// (frames written, seconds in the track, playback speed from there on)
     marks: VecDeque<(u64, f64, f64)>,
     speed: f64,
@@ -220,6 +220,9 @@ impl Worker {
                 };
                 *self.state.device.lock().unwrap() = status.clone();
                 let _ = self.ev.send(EngineEv::Device(status));
+                if self.settings.settings.lock().unwrap().full_app_volume {
+                    crate::audio::session::raise_to_full();
+                }
                 if self.playing && self.dec.is_some() {
                     o.shared.set_playback(true, self.settings.settings.lock().unwrap().playback_fades);
                 }
@@ -544,14 +547,10 @@ impl Worker {
     /// fit (the ring is sized to hold hundreds of ms, so this is rare).
     fn write(&mut self, stereo: &[f32]) -> usize {
         let ch = self.shared.channels.load(Ordering::Relaxed).max(1) as usize;
-        // The last guard before the device: the resampler can overshoot a
-        // loud master and a crossfade adds two songs together, and anything
-        // past full scale is clipped hard by Windows, which crackles.
-        let mut guarded = stereo.to_vec();
-        for s in &mut guarded {
-            *s = crate::audio::dsp::clip_guard(*s as f64) as f32;
-        }
-        self.out_buf = crate::audio::dsp::from_stereo(&guarded, ch);
+        // A loud master or two songs crossfading can pass full scale here;
+        // the limiter in the device callback brings that down cleanly.
+        self.out_buf = crate::audio::dsp::from_stereo(stereo, ch);
+        self.shared.ending.store(false, Ordering::Relaxed);
         let n = self.shared.ring.read().unwrap().write(&self.out_buf);
         self.written += n as u64;
         n
@@ -559,6 +558,7 @@ impl Worker {
 
     fn drain_or_end(&mut self, elapsed: f64) {
         // Let the device play the last buffered frames, then end.
+        self.shared.ending.store(true, Ordering::Relaxed);
         loop {
             if let Ok(cmd) = self.rx.try_recv() {
                 // A new command arrived mid-drain; it takes over the end.
@@ -628,7 +628,7 @@ fn run(mut w: Worker) {
             let gap = if w.playing { RETRY_PLAYING } else { RETRY_IDLE };
             if last_retry.map(|t| t.elapsed() >= gap).unwrap_or(true) {
                 last_retry = Some(Instant::now());
-                out = None;
+                drop(out.take());
                 out = w.open_output();
             }
         } else {
@@ -663,7 +663,7 @@ fn run(mut w: Worker) {
         if last_check.elapsed() >= DEFAULT_CHECK {
             last_check = Instant::now();
             if w.device_moved() {
-                out = None;
+                drop(out.take());
                 out = w.open_output();
                 continue;
             }
@@ -834,7 +834,9 @@ impl Engine {
             device: Mutex::new(DeviceStatus::default()),
             eq: Arc::new({
                 let s = settings.settings.lock().unwrap();
-                EqControl::new(EqSpec::new(s.eq_enabled, &s.eq_gains, s.preamp_db))
+                let eq = EqControl::new(EqSpec::new(s.eq_enabled, &s.eq_gains, s.preamp_db));
+                eq.set_loudness(&s.loudness);
+                eq
             }),
         });
         let mut w = Worker {
@@ -899,6 +901,10 @@ impl Engine {
     /// The loudness boost: heard on the device's next buffer.
     pub fn set_preamp(&self, db: f64) {
         self.state.eq.set_preamp(db);
+    }
+    /// How loud every song plays overall: heard on the next buffer.
+    pub fn set_loudness(&self, mode: &str) {
+        self.state.eq.set_loudness(mode);
     }
     /// The ReplayGain mode: the song is re-read from the heard spot, so the
     /// new level is heard within a buffer.

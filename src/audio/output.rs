@@ -23,6 +23,8 @@ pub struct Shared {
     pub alive: AtomicBool,
     /// Device callbacks that ran short of audio mid-song (heard as a crackle).
     pub underruns: AtomicU64,
+    /// The decoder has no more audio to give: running dry is the song's end.
+    pub ending: AtomicBool,
     /// Samples that left the callback above full scale (heard as distortion).
     pub clipped: AtomicU64,
 }
@@ -40,6 +42,7 @@ impl Shared {
             channels: AtomicU32::new(channels),
             alive: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
+            ending: AtomicBool::new(false),
             clipped: AtomicU64::new(0),
         })
     }
@@ -169,7 +172,7 @@ pub fn open(
             sample_rate: cpal::SampleRate(rate),
             buffer_size: cpal::BufferSize::Default,
         };
-        // About 200 ms of cushion; the ring is a power of two.
+        // At least half a second of cushion; the ring is a power of two.
         let ring_frames = (rate as usize * channels as usize / 4).next_power_of_two();
         let shared = Shared::new(rate, channels as u32, ring_frames);
         let cb_shared = Arc::clone(&shared);
@@ -251,7 +254,10 @@ fn fill(shared: &Shared, data: &mut [f32], live: &mut LiveEq, eq: &EqControl) {
     // The EQ and preamp: a new setting lands on this very buffer.
     live.sync(eq);
     live.process(&mut data[..n * ch]);
-    if target == 1.0 && cur == 1.0 && n < frames {
+    // Only a song that had started and is not at its end can run short: a
+    // fresh ring is empty for a moment after every play and seek.
+    let started = shared.consumed.load(Ordering::Relaxed) > 0;
+    if target == 1.0 && cur == 1.0 && n < frames && started && !shared.ending.load(Ordering::Relaxed) {
         shared.underruns.fetch_add(1, Ordering::Relaxed);
     }
     let vol = Shared::f32a(&shared.volume);
@@ -273,69 +279,48 @@ fn fill(shared: &Shared, data: &mut [f32], live: &mut LiveEq, eq: &EqControl) {
             cur = 0.0;
         }
     }
-    // Loudness: the same makeup every player applies, so 100% is as loud as
-    // elsewhere, with a fast peak limiter under it so nothing clips. Peaks
-    // are only pulled down while they exceed the ceiling, so quiet songs
-    // gain the most and loud ones keep their shape.
-    const MAKEUP: f32 = 1.25;
-    const CEIL: f32 = 0.97;
-    let rel = live.lim_release;
-    let mut env = live.lim_env;
-    for frame in data[..n * ch].chunks_exact_mut(ch) {
-        let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs())) * MAKEUP;
-        let want = if peak > CEIL { CEIL / peak } else { 1.0 };
-        if want < env {
-            env = want; // instant attack: a peak never gets through
-        } else {
-            env += (want - env) * rel; // smooth release: no pumping
-        }
-        let g = MAKEUP * env;
-        for sample in frame {
-            *sample = (*sample * g).clamp(-1.0, 1.0);
-        }
-    }
-    live.lim_env = env;
-    if vol > 1.0 {
-        let over = data[..n * ch].iter().filter(|s| s.abs() > 1.0).count();
-        if over > 0 {
-            shared.clipped.fetch_add(over as u64, Ordering::Relaxed);
-        }
+    // Loudness, then the limiter. It runs over the silence after short or
+    // paused audio too, so the few milliseconds it holds always play out.
+    let over = live.limiter.process(data, eq.makeup());
+    if over > 0 {
+        shared.clipped.fetch_add(over, Ordering::Relaxed);
     }
     shared.fade_cur.store(cur.to_bits(), Ordering::Relaxed);
     shared.consumed.fetch_add(n as u64, Ordering::Relaxed);
 }
 
-/// Watch for a device that went away: returns true when the stream errored.
-pub fn is_dead(shared: &Shared) -> bool {
-    !shared.alive.load(Ordering::Relaxed)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::dsp::EqSpec;
+    use crate::audio::dsp::{makeup_gain, EqSpec};
+    use crate::audio::limiter::Limiter;
 
     fn flat() -> (LiveEq, EqControl) {
         let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));
-        (LiveEq::new(48_000, 1), ctl)
+        // No look-ahead, so each sample comes out in the buffer it went in.
+        let mut live = LiveEq::new(48_000, 1);
+        live.limiter = Limiter::with(48_000, 1, 1, 1);
+        ctl.set_loudness("normal");
+        (live, ctl)
     }
 
     #[test]
     fn pause_without_fade_preserves_the_buffer() {
         let shared = Shared::new(48_000, 1, 16);
-        shared.ring.read().unwrap().write(&[0.5, 0.75]);
+        shared.ring.read().unwrap().write(&[0.5, 0.6]);
         let mut sample = [0.0];
         let (mut live, ctl) = flat();
         shared.set_playback(true, false);
         fill(&shared, &mut sample, &mut live, &ctl);
-        assert!((sample[0] - 0.5 * 1.25).abs() < 1e-6, "got {sample:?}");
+        assert!((sample[0] - 0.5 * makeup_gain("normal")).abs() < 1e-6, "got {sample:?}");
         shared.set_playback(false, false);
         fill(&shared, &mut sample, &mut live, &ctl);
         assert_eq!(sample, [0.0]);
         assert_eq!(shared.consumed.load(Ordering::Relaxed), 1);
         shared.set_playback(true, false);
         fill(&shared, &mut sample, &mut live, &ctl);
-        assert!((sample[0] - 0.75 * 1.25).abs() < 1e-6, "got {sample:?}");
+        assert!((sample[0] - 0.6 * makeup_gain("normal")).abs() < 1e-6, "got {sample:?}");
     }
 
     #[test]
@@ -350,7 +335,8 @@ mod tests {
         let mut data = [0.0f32; 2];
         let (mut live, ctl) = flat();
         fill(&shared, &mut data, &mut live, &ctl);
-        assert!((data[0] - 0.025 * 1.25).abs() < 1e-6 && (data[1] - 0.1 * 1.25).abs() < 1e-6, "got {data:?}");
+        let up = makeup_gain("normal");
+        assert!((data[0] - 0.025 * up).abs() < 1e-6 && (data[1] - 0.1 * up).abs() < 1e-6, "got {data:?}");
     }
 
     #[test]
@@ -363,33 +349,55 @@ mod tests {
         let (mut live, ctl) = flat();
         let mut s = [0.0f32];
         fill(&shared, &mut s, &mut live, &ctl);
-        assert!((s[0] - 0.5 * 1.25).abs() < 1e-6, "got {}", s[0]);
+        assert!((s[0] - 0.5 * makeup_gain("normal")).abs() < 1e-6, "got {}", s[0]);
         ctl.set(EqSpec::new(true, &[0.0; 10], -6.0));
         fill(&shared, &mut s, &mut live, &ctl);
-        assert!((s[0] - 0.5 * 0.501_187 * 1.25).abs() < 1e-4, "got {}", s[0]);
+        assert!((s[0] - 0.5 * 0.501_187 * makeup_gain("normal")).abs() < 1e-4, "got {}", s[0]);
     }
 
     #[test]
-    fn the_limiter_keeps_peaks_under_the_ceiling() {
-        let shared = Shared::new(48_000, 2, 64);
-        // A loud stereo burst well over full scale.
-        shared.ring.read().unwrap().write(&[0.9, 0.9, 0.9, 0.9, 0.2, 0.2, 0.2, 0.2]);
+    fn a_boosted_song_never_clips_on_the_way_out() {
+        // The whole path at its loudest: the boost slider at the top and
+        // "Louder" on, a full-level song, buffers of the usual size.
+        let shared = Shared::new(48_000, 2, 4096);
         shared.set_playback(true, false);
-        let mut data = [0.0f32; 8];
-        let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));
+        let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 15.0));
+        ctl.set_loudness("loud");
         let mut live = LiveEq::new(48_000, 2);
-        fill(&shared, &mut data, &mut live, &ctl);
-        assert!(data[..4].iter().all(|s| s.abs() <= 0.97 + 1e-6), "peaks clipped: {data:?}");
-        // Left and right keep the same gain: the image does not shift.
-        assert!((data[0] - data[1]).abs() < 1e-6);
-        // After the burst the envelope lets go instead of staying squashed.
-        let squashed = live.lim_env;
-        for _ in 0..4000 {
-            shared.ring.read().unwrap().write(&[0.05, 0.05]);
-            let mut one = [0.0f32; 2];
-            fill(&shared, &mut one, &mut live, &ctl);
+        let mut top = 0.0f32;
+        for block in 0..100 {
+            let song: Vec<f32> = (0..480)
+                .flat_map(|i| {
+                    let t = (block * 480 + i) as f32 / 48_000.0;
+                    [(t * 440.0 * 6.283).sin(), (t * 60.0 * 6.283).sin()]
+                })
+                .collect();
+            shared.ring.read().unwrap().write(&song);
+            let mut data = [0.0f32; 960];
+            fill(&shared, &mut data, &mut live, &ctl);
+            top = data.iter().fold(top, |m, s| m.max(s.abs()));
         }
-        assert!(live.lim_env > squashed + 0.05, "release too slow: {} -> {}", squashed, live.lim_env);
+        assert!(top <= 0.9701 && top > 0.9, "top level was {top}");
+        assert_eq!(shared.clipped.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn only_a_gap_inside_a_song_counts_as_a_dropout() {
+        let shared = Shared::new(48_000, 1, 16);
+        let (mut live, ctl) = flat();
+        let mut data = [0.0f32; 4];
+        let count = || shared.underruns.load(Ordering::Relaxed);
+        shared.set_playback(true, false);
+        fill(&shared, &mut data, &mut live, &ctl);
+        assert_eq!(count(), 0, "a song that has not started is not a dropout");
+        shared.ring.read().unwrap().write(&[0.1; 6]);
+        fill(&shared, &mut data, &mut live, &ctl);
+        fill(&shared, &mut data, &mut live, &ctl);
+        assert_eq!(count(), 1, "running short mid-song is");
+        shared.ending.store(true, Ordering::Relaxed);
+        fill(&shared, &mut data, &mut live, &ctl);
+        assert_eq!(count(), 1, "the end of a song is not");
     }
 
     fn names(list: &[&str]) -> Vec<String> {

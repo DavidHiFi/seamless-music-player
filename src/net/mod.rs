@@ -150,7 +150,7 @@ fn request(method: &str, route: &str, body: Option<&Value>, token: &str) -> Resu
     if !token.is_empty() {
         req = req.set("Authorization", &format!("Bearer {token}"));
     }
-    let mut resp = match body {
+    let resp = match body {
         Some(b) => req.send_json(b.clone()),
         None => req.call(),
     }
@@ -255,29 +255,6 @@ pub fn spawn_hidden(program: &str, args: &[String]) -> std::io::Result<std::proc
         .spawn()
 }
 
-/// yt-dlp reads "@value" as plain text and copies it into the tag; % and :
-/// are escaped because yt-dlp treats them as a field reference and the field
-/// separator. Same as the TS tagArgs().
-pub fn tag_args(tags: &Value) -> Vec<String> {
-    let mut args = Vec::new();
-    for field in ["artist", "title", "album"] {
-        let text = tags[field]
-            .as_str()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<&str>>()
-            .join(" ");
-        if !text.is_empty() {
-            args.push("--parse-metadata".into());
-            args.push(format!(
-                "@{}:@(?P<meta_{field}>.+)",
-                text.replace('%', "%%").replace(':', "\\:")
-            ));
-        }
-    }
-    args
-}
-
 // ---- name parsing, ported from music-search.service.ts ----
 
 // Matches the formats our decoders can actually read (ape, wv, ac3, tta and mpc
@@ -345,6 +322,28 @@ pub fn parse_name(filename: &str) -> (String, String, String) {
         return (pieces[0].clone(), pieces[pieces.len() - 1].clone(), f_album);
     }
     (f_artist, pieces.first().cloned().unwrap_or(base), f_album)
+}
+
+/// The track number in front of a peer file's name and the year in its folder
+/// name, only where they cannot be part of a title ("50 Cent", "1999").
+pub fn parse_track_year(filename: &str) -> (Option<u32>, Option<u32>) {
+    let first = |pattern: &str, text: &str| -> Option<u32> {
+        let found = regex::Regex::new(pattern).ok()?.captures(text)?;
+        let hit = found.iter().skip(1).flatten().next()?.as_str().parse::<u32>().ok();
+        hit
+    };
+    let mut parts = filename.rsplit('\\').filter(|p| !p.is_empty());
+    let file = parts.next().unwrap_or("");
+    let track = first(
+        r"(?i)^\s*(?:cd\s*\d+\s*[-.]?\s*)?(?:(0\d{1,2})[\s_.)\]-]|(\d{1,3})\s*[.)\]]\s|(\d{1,3})\s+-\s)",
+        file,
+    )
+    .filter(|n| (1..=99).contains(n));
+    let cd = regex::Regex::new(r"(?i)^(cd|disc|disk)\s*\d+$").ok();
+    let folder = parts.find(|p| !cd.as_ref().is_some_and(|re| re.is_match(p.trim()))).unwrap_or("");
+    let year = first(r"[\[\(]((?:19|20)\d{2})[\]\)]", folder)
+        .or_else(|| first(r"(?:^|\s-\s)((?:19|20)\d{2})\s+-\s", folder));
+    (track, year)
 }
 
 /// parseFolder(): artist and album out of the peer folder path.
@@ -435,6 +434,16 @@ mod tests {
         }
         assert!(is_audio_file("Artist\\Album\\01 - Song.mp3"));
         assert!(!is_lossless("Artist\\Album\\01 - Song.mp3"));
+    }
+
+    #[test]
+    fn track_and_year_are_read_only_when_clear() {
+        let read = |f: &str| parse_track_year(f);
+        assert_eq!(read("Music\\Artist - Album (1994)\\03 - Song.flac"), (Some(3), Some(1994)));
+        assert_eq!(read("Music\\1982 - 1999\\CD1\\11. Song.flac"), (Some(11), Some(1982)));
+        assert_eq!(read("Music\\Artist - 2004 - Album\\07 Song.mp3"), (Some(7), Some(2004)));
+        assert_eq!(read("Music\\1999\\50 Cent - In Da Club.mp3"), (None, None));
+        assert_eq!(read("99 Luftballons.mp3"), (None, None));
     }
 
     #[test]

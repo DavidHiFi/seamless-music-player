@@ -248,7 +248,7 @@ pub fn run_import(db_copy: &Path, config: Option<&Path>, lib: &Library) -> Resul
             .map_err(|e| e.to_string())?
             .filter_map(|r| r.ok())
             .collect();
-        let mut lc = lib.conn.lock().unwrap();
+        let lc = lib.conn.lock().unwrap();
         for p in paths {
             if lc.execute("INSERT OR IGNORE INTO folders(path) VALUES (?1)", [p]).is_ok() {
                 folders_out += 1;
@@ -323,7 +323,7 @@ pub fn run_import(db_copy: &Path, config: Option<&Path>, lib: &Library) -> Resul
 
     let mut inserted = 0i64;
     {
-        let mut lc = lib.conn.lock().unwrap();
+        let lc = lib.conn.lock().unwrap();
         for row in &rows {
             let (
                 path, title, file_name, artists, album_artists, album, album_key_src, genres,
@@ -335,7 +335,6 @@ pub fn run_import(db_copy: &Path, config: Option<&Path>, lib: &Library) -> Resul
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
             let title = if title.trim().is_empty() { fallback_title } else { title.clone() };
-            let artists_list = logic::from_delimited_string(artists);
             let album_artists_list = logic::from_delimited_string(album_artists);
             let album_key = if album_key_src.trim().is_empty() {
                 logic::album_key(album, &album_artists_list)
@@ -399,7 +398,7 @@ pub fn run_import(db_copy: &Path, config: Option<&Path>, lib: &Library) -> Resul
             .map_err(|e| e.to_string())?
             .filter_map(|r| r.ok())
             .collect();
-        let mut lc = lib.conn.lock().unwrap();
+        let lc = lib.conn.lock().unwrap();
         let mut seen: HashSet<String> = HashSet::new();
         for (artist, art_id) in rows {
             let key = artist.trim().to_lowercase();
@@ -562,7 +561,7 @@ fn merge_ratings_backup(lib: &Library) -> i64 {
         return 0;
     };
     let mut applied = 0i64;
-    let mut lc = lib.conn.lock().unwrap();
+    let lc = lib.conn.lock().unwrap();
     for e in entries {
         let path = e["trackPath"].as_str().unwrap_or("");
         let love = e["love"].as_i64().unwrap_or(0);

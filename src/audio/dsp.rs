@@ -1,6 +1,10 @@
 //! The dsp stage: ReplayGain on the decode thread, and the 10-band peaking
 //! EQ with its preamp in the device callback (so every change is heard on
-//! the next buffer), plus the clip guard and the crossfade curve.
+//! the next buffer), plus the crossfade curve. Nothing here guards against
+//! peaks: boosted samples may pass full scale and the limiter, the last stage
+//! before the device, brings them down as a whole.
+
+use crate::audio::limiter::Limiter;
 
 /// The 10 classic bands, 31 Hz to 16 kHz.
 pub const EQ_BANDS: [f64; 10] =
@@ -86,15 +90,14 @@ impl Dsp {
         g.unwrap_or(0.0).clamp(-24.0, 24.0)
     }
 
-    /// Process one interleaved stereo chunk in place: ReplayGain, then the
-    /// clip guard.
+    /// Process one interleaved stereo chunk in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         let rg = 10.0f64.powf(self.rg_gain_db() / 20.0);
         if (rg - 1.0).abs() <= 1e-4 {
             return;
         }
         for s in samples.iter_mut() {
-            *s = clip_guard(*s as f64 * rg) as f32;
+            *s = (*s as f64 * rg) as f32;
         }
     }
 }
@@ -126,11 +129,36 @@ impl EqSpec {
 pub struct EqControl {
     spec: std::sync::Mutex<EqSpec>,
     version: std::sync::atomic::AtomicU64,
+    /// How far every song is raised before the limiter, f32 bits.
+    makeup: std::sync::atomic::AtomicU32,
+}
+
+/// The overall loudness: "off" plays songs as they were made, "normal" adds
+/// 3 dB and "loud" 6 dB.
+pub fn makeup_gain(mode: &str) -> f32 {
+    let db: f32 = match mode {
+        "off" => 0.0,
+        "loud" => 6.0,
+        _ => 3.0,
+    };
+    10.0f32.powf(db / 20.0)
 }
 
 impl EqControl {
     pub fn new(spec: EqSpec) -> EqControl {
-        EqControl { spec: std::sync::Mutex::new(spec), version: std::sync::atomic::AtomicU64::new(1) }
+        EqControl {
+            spec: std::sync::Mutex::new(spec),
+            version: std::sync::atomic::AtomicU64::new(1),
+            makeup: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+        }
+    }
+
+    pub fn set_loudness(&self, mode: &str) {
+        self.makeup.store(makeup_gain(mode).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn makeup(&self) -> f32 {
+        f32::from_bits(self.makeup.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn set(&self, spec: EqSpec) {
@@ -168,10 +196,7 @@ pub struct LiveEq {
     bands: [bool; 10],
     gain: f64,
     filters: [[Biquad; MAX_CH]; 10],
-    /// Peak limiter envelope, shared by every channel so the stereo image
-    /// never shifts, and its per-frame release.
-    pub lim_env: f32,
-    pub lim_release: f32,
+    pub limiter: Limiter,
 }
 
 impl LiveEq {
@@ -186,8 +211,7 @@ impl LiveEq {
             bands: [false; 10],
             gain: 1.0,
             filters: [[Biquad::default(); MAX_CH]; 10],
-            lim_env: 1.0,
-            lim_release: 1.0 - (-1.0f32 / (0.12 * rate.max(1) as f32)).exp(),
+            limiter: Limiter::new(rate, channels),
         }
     }
 
@@ -249,16 +273,12 @@ impl LiveEq {
     }
 
     /// True when the EQ changes the sound at all.
+    #[cfg(test)]
     pub fn active(&self) -> bool {
         self.on
     }
 
-    pub fn spec(&self) -> EqSpec {
-        self.spec
-    }
-
-    /// Process interleaved samples in place: preamp, the live bands, then
-    /// the clip guard so a boost never hits the hard ceiling.
+    /// Process interleaved samples in place: preamp, then the live bands.
     pub fn process(&mut self, data: &mut [f32]) {
         if !self.on {
             return;
@@ -271,7 +291,7 @@ impl LiveEq {
                         x = self.filters[b][c].run(x);
                     }
                 }
-                *s = clip_guard(x) as f32;
+                *s = x as f32;
             }
         }
     }
@@ -295,19 +315,6 @@ impl LiveEq {
             db += 20.0 * mag.log10();
         }
         db
-    }
-}
-
-/// Soft guard: only touches samples near full scale so ordinary levels pass
-/// through untouched.
-#[inline]
-pub(crate) fn clip_guard(x: f64) -> f64 {
-    let a = x.abs();
-    if a <= 0.95 {
-        x
-    } else {
-        let over = (a - 0.95) / 0.05;
-        x.signum() * (0.95 + 0.05 * over.tanh())
     }
 }
 
@@ -594,9 +601,23 @@ mod tests {
     }
 
     #[test]
-    fn clip_guard_kicks_in_only_at_the_top() {
-        assert_eq!(clip_guard(0.5), 0.5);
-        let g = clip_guard(1.4);
-        assert!(g > 0.99 && g < 1.0, "guard gave {g}");
+    fn a_boost_keeps_the_shape_of_a_peak() {
+        // Two peaks 2:1 apart stay 2:1 apart however far past full scale the
+        // boost takes them; only the limiter may lower them, together.
+        let mut eq = LiveEq::new(48_000, 1);
+        eq.apply(EqSpec::new(false, &[0.0; 10], 12.0));
+        let mut s = [0.9f32, 0.45];
+        eq.process(&mut s);
+        assert!(s[0] > 3.0 && (s[0] / s[1] - 2.0).abs() < 1e-5, "{s:?}");
+    }
+
+    #[test]
+    fn loudness_modes_rise_in_order() {
+        assert_eq!(makeup_gain("off"), 1.0);
+        assert!(makeup_gain("normal") > 1.0 && makeup_gain("loud") > makeup_gain("normal"));
+        assert_eq!(makeup_gain("what"), makeup_gain("normal"));
+        let ctl = EqControl::new(EqSpec::new(false, &[0.0; 10], 0.0));
+        ctl.set_loudness("loud");
+        assert_eq!(ctl.makeup(), makeup_gain("loud"));
     }
 }

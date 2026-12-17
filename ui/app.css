@@ -5,6 +5,7 @@
    One 2px edge owner per surface, grey at rest, blue to mauve on hover. */
 
 :root {
+  color-scheme: dark;
   --base: #1E1E2E;
   --mantle: #181825;
   --crust: #11111B;
@@ -574,7 +575,7 @@ body:has(#page:focus-visible)::after {
   background: rgba(69, 71, 90, 0.6);
   display: flex; align-items: center; justify-content: center;
   color: var(--text);
-  transition: transform 120ms ease-out;
+  transition: transform 150ms ease-out;
 }
 .playbtn .inner {
   display: flex; align-items: center; justify-content: center;
@@ -610,7 +611,9 @@ body:has(#page:focus-visible)::after {
   flex: 0 0 auto;
   height: 34px;
   margin-bottom: 6px;
-  padding: 3px 0;
+  /* the gutter keeps the header lined up with the rows below */
+  padding: 2px 9px 2px 3px;
+  overflow: hidden; scrollbar-gutter: stable;
   position: relative; z-index: 5;
   border-radius: 10px;
   background: var(--mantle);
@@ -638,7 +641,7 @@ body:has(#page:focus-visible)::after {
 .tbl-head .col-resizer::after {
   content: ""; width: 1px; height: 100%;
   background: var(--s1);
-  transition: background-color 120ms ease-out, width 120ms ease-out;
+  transition: background-color 150ms ease-out, width 150ms ease-out;
 }
 /* the last column ends at the dock's own edge: no second line there */
 .tbl-head > div:last-child .col-resizer::after { background: transparent; }
@@ -658,7 +661,7 @@ body:has(#page:focus-visible)::after {
   content: ""; position: absolute; left: 0; right: 1px; bottom: 0; height: 2px;
   border-radius: 1px; background: var(--grad-90);
   opacity: 0; pointer-events: none;
-  transition: opacity 120ms ease-out;
+  transition: opacity 150ms ease-out;
 }
 /* The line runs the full column, divider to divider (owner, 2026-12-10).
    The end columns stop 8px in, clear of the header's rounded inner edge. */
@@ -672,8 +675,6 @@ body:has(#page:focus-visible)::after {
 .tbl-head .arrow { display: inline-flex; flex: none; color: var(--mauve); }
 .tbl-head .arrow .ic, .tbl-head .arrow svg { width: 14px; height: 14px; }
 
-/* both reserve the scrollbar's room so the header lines up with the rows */
-.tbl-head { overflow: hidden; scrollbar-gutter: stable; padding: 2px 9px 2px 3px; }
 .tbl-scroll { flex: 1; min-height: 0; overflow-y: auto; position: relative; scrollbar-gutter: stable; }
 
 .tbl-row {
@@ -1028,7 +1029,7 @@ body:has(#page:focus-visible)::after {
   width: 30px; height: 30px; border-radius: 10px;
   border: var(--edge-width) solid transparent;
   background: var(--sw) padding-box, linear-gradient(var(--edge), var(--edge)) border-box;
-  transition: transform 120ms ease-out;
+  transition: transform 150ms ease-out;
 }
 .swatch:hover, .swatch:focus-visible { background: var(--sw) padding-box, var(--grad) border-box; }
 .swatch.on:focus-visible { box-shadow: inset 0 0 0 2px var(--base), inset 0 0 0 4px var(--s2); }
@@ -1161,7 +1162,7 @@ body:has(#page:focus-visible)::after {
   -webkit-mask-composite: xor;
           mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
           mask-composite: exclude;
-  opacity: 0; pointer-events: none; transition: opacity 120ms ease-out;
+  opacity: 0; pointer-events: none; transition: opacity 150ms ease-out;
 }
 .menu-item:hover, .menu-item.kbd { outline: none; }
 .menu-item:hover .ic, .menu-item.kbd .ic { color: var(--blue); }
@@ -1199,7 +1200,7 @@ body:has(#page:focus-visible)::after {
   -webkit-mask-composite: xor;
           mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
           mask-composite: exclude;
-  opacity: 0; pointer-events: none; transition: opacity 120ms ease-out;
+  opacity: 0; pointer-events: none; transition: opacity 150ms ease-out;
 }
 .col-opt:hover::after { opacity: 1; }
 .col-opt .box {
@@ -1337,12 +1338,9 @@ body:has(#page:focus-visible)::after {
   border-radius: 999px;
   background: var(--s0);
   overflow: hidden;
-  transition: height 140ms ease-out, background-color 140ms ease-out;
+  transition: height 150ms ease-out;
 }
-.wave:hover .wave-track, .wave.dragging .wave-track {
-  height: 6px;
-  background: var(--s1);
-}
+.wave:hover .wave-track, .wave.dragging .wave-track { height: 6px; }
 .wave-fill {
   position: absolute; inset: 0;
   border-radius: 999px;
@@ -1356,7 +1354,7 @@ body:has(#page:focus-visible)::after {
   box-shadow: 0 0 8px color-mix(in srgb, var(--blue) 65%, transparent);
   transform: translate(-50%, -50%) scale(0.6);
   opacity: 0; pointer-events: none;
-  transition: opacity 140ms ease-out, transform 140ms ease-out;
+  transition: opacity 150ms ease-out, transform 150ms ease-out;
   will-change: left;
 }
 .wave:hover .wave-thumb, .wave.dragging .wave-thumb { opacity: 1; transform: translate(-50%, -50%) scale(1); }
@@ -1422,16 +1420,12 @@ body:has(#page:focus-visible)::after {
 .vol::-webkit-slider-runnable-track {
   height: 4px; border-radius: 999px;
   background: var(--grad-90) left center / calc(6px + var(--vp, 0.64) * (100% - 12px)) 100% no-repeat, var(--s0);
-  transition: background-color 140ms ease-out;
-}
-.vol:hover::-webkit-slider-runnable-track, .vol:focus-visible::-webkit-slider-runnable-track {
-  background: var(--grad-90) left center / calc(6px + var(--vp, 0.64) * (100% - 12px)) 100% no-repeat, var(--s1);
 }
 .vol::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4px;
   border-radius: 999px; background: var(--text);
   box-shadow: 0 0 6px color-mix(in srgb, var(--blue) 45%, transparent);
-  transition: transform 140ms ease-out, box-shadow 140ms ease-out;
+  transition: transform 150ms ease-out, box-shadow 150ms ease-out;
 }
 .vol:hover::-webkit-slider-thumb, .vol:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 8px color-mix(in srgb, var(--blue) 70%, transparent); }
 .vol:active::-webkit-slider-thumb { background: var(--mauve); }
@@ -1457,6 +1451,21 @@ body:has(#page:focus-visible)::after {
 }
 
 /* ---------- now playing page ---------- */
+/* Files held over the window. Solid, because it sits over the page's text. */
+.drop-hint {
+  position: fixed; inset: 0; z-index: 90; pointer-events: none;
+  display: flex; align-items: center; justify-content: center;
+}
+.drop-card {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  max-width: calc(100% - 32px); padding: 24px 32px; text-align: center;
+  color: var(--text); border: var(--edge-width) solid transparent; border-radius: 16px;
+  background: linear-gradient(var(--panel-solid), var(--panel-solid)) padding-box, var(--grad) border-box;
+  box-shadow: var(--shadow-big);
+}
+.drop-card svg { width: 32px; height: 32px; color: var(--blue); }
+.drop-card p { margin: 0; color: var(--sub0); }
+
 .np-page {
   position: fixed; inset: 0; z-index: 60;
   display: flex; flex-direction: column;
@@ -1530,7 +1539,7 @@ body:has(#page:focus-visible)::after {
   font-size: 15px; line-height: 1.7;
   color: var(--ov1);
   white-space: pre-wrap;
-  transition: color 200ms ease-out;
+  transition: color 150ms ease-out;
 }
 .lyric-line.past { color: var(--ov1); opacity: 0.6; }
 .lyric-line.now {

@@ -1951,6 +1951,56 @@ async function screenFolders(root, token) {
   root.appendChild(rows);
 }
 
+/* ---------- songs dragged in from Explorer ---------- */
+function setupFileDrop() {
+  const hint = document.getElementById("dropHint");
+  let own = false, t = 0;
+  const hide = () => { clearTimeout(t); closePop(hint, "centre"); };
+  // A cover dragged inside the page also calls itself a file. Those drags
+  // start here; Explorer's never do.
+  window.addEventListener("dragstart", () => { own = true; }, true);
+  window.addEventListener("dragend", () => { own = false; }, true);
+  // A row redrawn mid-drag never reports its end. The pointer only moves again once the drag is over.
+  window.addEventListener("pointermove", () => { own = false; }, true);
+  const files = (e) => !own && e.dataTransfer && e.dataTransfer.types.includes("Files");
+  window.addEventListener("dragover", (e) => {
+    if (!files(e)) return;
+    e.preventDefault(); e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (hint.classList.contains("hidden") || hint.classList.contains("closing")) openPop(hint, "centre");
+    // Leaving the window is not always reported; dragover repeats while it is over us.
+    clearTimeout(t); t = setTimeout(hide, 900);
+  }, true);
+  window.addEventListener("dragleave", (e) => { if (files(e) && !e.relatedTarget) hide(); }, true);
+  window.addEventListener("drop", (e) => {
+    if (!files(e)) { own = false; return; }
+    e.preventDefault(); e.stopPropagation();
+    hide();
+    const list = Array.from(e.dataTransfer.files);
+    if (!list.length) return;
+    const failed = () => toast("error", "Could not add those", "Use Add a folder on the Folders page instead.");
+    // A text message: the web view's own handler drops anything else before ours sees it.
+    try { window.chrome.webview.postMessageWithAdditionalObjects(JSON.stringify({ dropped: list.length }), list); }
+    catch (err) { failed(); return; }
+    // The app always answers a drop. Silence means the files never reached it.
+    clearTimeout(S.dropWait); S.dropWait = setTimeout(failed, 20000);
+  }, true);
+}
+/* What became of the dropped files, in one line. */
+function droppedToast(d) {
+  clearTimeout(S.dropWait);
+  const got = [];
+  if (d.folders.length) got.push(d.folders.length === 1 ? `the folder ${d.folders[0]} (${countOf(d.folderSongs, "song")})` : `${d.folders.length} folders (${countOf(d.folderSongs, "song")})`);
+  if (d.songs) got.push(countOf(d.songs, "song"));
+  if (d.playlists) got.push(countOf(d.playlists, "playlist"));
+  const known = d.knownFolders + d.knownSongs;
+  if (got.length) {
+    const text = got.join(" and ");
+    toast("ok", "Added to your library", text.charAt(0).toUpperCase() + text.slice(1) + (d.skipped ? `. ${countOf(d.skipped, "file")} could not be played.` : ""), { ic: "folderplus" });
+  } else if (known) toast("ok", "Already in your library", "Anything new in there shows up in a moment.", { ic: "check" });
+  else toast("warn", "Nothing to add", "Those are not songs, folders or playlists.");
+}
+
 /* ---------- search screen and online panel ---------- */
 async function screenSearch(root, token) {
   const q = S.params.q || "";
@@ -2636,6 +2686,12 @@ async function screenSettings(root, token) {
     devCombo.refresh();
   };
   so.appendChild(srow("Output device", "Follows Windows unless you pick one", devCombo));
+  so.appendChild(srow("Full volume in Windows", "Windows has its own volume for each app. This keeps it from holding the player down", mkToggle(
+    () => st.full_app_volume !== false, (v) => setSetting("full_app_volume", v))));
+  so.appendChild(srow("Overall loudness", "Louder lifts quiet parts too. Peaks are eased down so nothing crackles", mkCombo(
+    [{ label: "As recorded", value: "off" }, { label: "Normal", value: "normal" }, { label: "Louder", value: "loud" }],
+    () => (["off", "loud"].includes(st.loudness) ? st.loudness : "normal"),
+    (v) => setSetting("loudness", v), 150)));
   so.appendChild(srow("Even out loudness", "Uses the loudness saved in each file", mkCombo(
     [{ label: "Off", value: "off" }, { label: "Per song", value: "track" }, { label: "Per album", value: "album" }],
     () => (["track", "album"].includes(st.replaygain) ? st.replaygain : "off"),
@@ -3439,6 +3495,8 @@ function wireEvents() {
       else if (S.page !== "settings") renderPage();
     }, 400);
   });
+  setupFileDrop();
+  IPC.on("library.dropped", droppedToast);
   IPC.on("scan.progress", (p) => {
     const done = p.done >= p.total;
     S.scan = done ? null : p;
@@ -3482,7 +3540,12 @@ function wireEvents() {
         d.pct = p.pct;
         d.label = p.label || "";
         d.state = p.state;
-        if (p.state === "done") toast("ok", "Added to your songs", "It is in Songs now, ready to like and rate.");
+        if (p.state === "done") {
+          // Part of an album can arrive: say how much, and which songs did not.
+          if (p.missing && p.missing.length) toast("warn", "Some songs are missing", p.label);
+          else if ((p.saved || 0) > 1) toast("ok", "Added to your songs", `All ${p.saved} songs are in Songs now.`);
+          else toast("ok", "Added to your songs", "It is in Songs now, ready to like and rate.");
+        }
         else if (p.state === "error") { toast("error", "Download failed", p.label || "The source stopped answering."); S.downloads.delete(rid); }
         else if (p.state === "cancelled") S.downloads.delete(rid);
         break;

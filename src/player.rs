@@ -3,10 +3,13 @@
 //! public surface is the one main.rs dispatches on; state goes to the UI
 //! on change and at 4 Hz while playing.
 
+#[cfg(test)]
 use crate::audio::decode::Decoder;
+#[cfg(test)]
 use crate::audio::dsp::{Dsp, to_stereo};
 use crate::audio::engine::{DeviceStatus, Engine};
 use crate::audio::output;
+#[cfg(test)]
 use crate::audio::resample::Resampler;
 use crate::library::Library;
 use crate::settings::{SettingsFile, MAX_VOLUME};
@@ -1008,11 +1011,6 @@ impl Player {
         }
     }
 
-    pub fn eq_get(&self) -> Value {
-        let s = self.settings.settings.lock().unwrap();
-        json!({ "enabled": s.eq_enabled, "preset": s.eq_preset, "gains": s.eq_gains })
-    }
-
     pub fn eq_set(&self, enabled: bool, preset: &str, gains: &[f64]) -> Result<Value, String> {
         if gains.len() != 10 {
             return Err("eq needs 10 gains".into());
@@ -1293,8 +1291,9 @@ pub fn device_json(st: &DeviceStatus, id: &str) -> Value {
 }
 
 /// Decode a real file through the whole chain to a null sink for `secs`,
-/// checking the samples are not silent and the timing tracks. Used by the
-/// load gate check and as a cargo test when a local music library exists.
+/// checking the samples are not silent and the timing tracks. Run as a cargo
+/// test when a local music library exists.
+#[cfg(test)]
 pub fn selftest(path: &Path, secs: f64) -> Result<String, String> {
     let mut dec = Decoder::open(path)?;
     let (rg_t, rg_a) = (dec.info.rg_track, dec.info.rg_album);
@@ -1302,7 +1301,6 @@ pub fn selftest(path: &Path, secs: f64) -> Result<String, String> {
     dsp.set_rg_gains(rg_t, rg_a);
     let rate = 48000u32;
     let mut res = Resampler::new(dec.info.sample_rate, rate, 2)?;
-    let mut dsp_out: Vec<f32> = Vec::new();
     let mut chunk = Vec::new();
     let mut peak = 0.0f32;
     let mut frames = 0u64;

@@ -19,21 +19,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Timing, from the original service.
-const YOUTUBE_AFTER_MS: u128 = 12_000;
 const STALL_MS: u128 = 20_000;
 const REMOTE_QUEUE_MS: u128 = 25_000;
 const MIN_QUERY_LEN: usize = 3;
 const POLL_MS: u64 = 1000;
 const CACHE_LIFE_MS: u128 = 14 * 24 * 60 * 60 * 1000;
 const YT_STALL_MS: u128 = 45_000;
-const SLTransfer_MIN_STEP: u64 = 256 * 1024;
+const SL_TRANSFER_MIN_STEP: u64 = 256 * 1024;
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
+// Album songs: tries for each one, and the pause before the same one is asked again.
+const FILE_TRIES: u32 = 3;
+const FILE_RETRY_MS: u128 = 10_000;
+// Names spelled out in the message; the rest are counted.
+const MISSING_NAMED: usize = 5;
+const MOVE_PROBLEM: &str = "The file could not be moved into the Downloads folder";
+
 struct Attempt {
     source: Value,
+    file: Option<usize>, // which album song this is for
+    skip: Vec<String>,   // transfers of earlier failed tries
     id: Option<String>,
     last_bytes: u64,
     last_move_at: u128,
@@ -41,6 +49,132 @@ struct Attempt {
     big_at: u128,
     requested_at: u128,
     percent: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FileState {
+    Waiting,
+    Arrived,
+    GivenUp,
+}
+
+/// One song of an album job, followed on its own.
+struct AlbumFile {
+    source: Value,
+    state: FileState,
+    tries: u32,
+    retry_at: u128,
+    path: Option<PathBuf>,
+    problem: String,
+    old_ids: Vec<String>, // transfers of failed tries, never read as the new one
+}
+
+impl AlbumFile {
+    fn new(source: Value) -> Self {
+        AlbumFile {
+            source,
+            state: FileState::Waiting,
+            tries: 0,
+            retry_at: 0,
+            path: None,
+            problem: String::new(),
+            old_ids: Vec::new(),
+        }
+    }
+
+    fn name(&self) -> String {
+        let filename = self.source["filename"].as_str().unwrap_or("");
+        let title = net::parse_name(filename).1;
+        if title.is_empty() { filename.rsplit('\\').next().unwrap_or(filename).to_string() } else { title }
+    }
+
+    /// One try went wrong: pause before the next, or give the song up.
+    fn fail(&mut self, why: &str, old_id: Option<String>, now: u128) {
+        self.tries += 1;
+        self.problem = why.to_string();
+        self.old_ids.extend(old_id);
+        match retry_at(self.tries, now) {
+            Some(at) => self.retry_at = at,
+            None => self.state = FileState::GivenUp,
+        }
+    }
+}
+
+/// When a song that failed `tries` times may be asked for again. None: no more.
+fn retry_at(tries: u32, now: u128) -> Option<u128> {
+    (tries < FILE_TRIES).then_some(now + FILE_RETRY_MS)
+}
+
+#[derive(Debug, PartialEq)]
+enum NextFile {
+    Ask(usize),
+    Pause,
+    Done,
+}
+
+/// The next album song to ask for: the least tried one whose pause is over.
+fn next_file(files: &[AlbumFile], now: u128) -> NextFile {
+    if !files.iter().any(|f| f.state == FileState::Waiting) {
+        return NextFile::Done;
+    }
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.state == FileState::Waiting && f.retry_at <= now)
+        .min_by_key(|(_, f)| f.tries)
+        .map_or(NextFile::Pause, |(i, _)| NextFile::Ask(i))
+}
+
+/// Album progress: settled songs count whole, the current one by its percent.
+fn album_percent(files: &[AlbumFile], current: i64) -> i64 {
+    let settled = files.iter().filter(|f| f.state != FileState::Waiting).count() as i64;
+    ((settled * 100 + current) / files.len().max(1) as i64).clamp(0, 99)
+}
+
+#[derive(Debug, PartialEq)]
+enum AlbumEnd {
+    AllGood,
+    SomeMissing(String),
+    Nothing(String),
+}
+
+/// How an album job ended, with the words for the page.
+fn album_end(files: &[AlbumFile], mode: &str) -> AlbumEnd {
+    let total = files.len();
+    let saved = files.iter().filter(|f| f.state == FileState::Arrived).count();
+    if saved == total {
+        return AlbumEnd::AllGood;
+    }
+    if saved == 0 {
+        let why = files.iter().map(|f| f.problem.as_str()).find(|p| !p.is_empty()).unwrap_or("");
+        return AlbumEnd::Nothing(format!("None of the {total} songs arrived. {why}").trim().to_string());
+    }
+    let names = missing_names(files);
+    let mut list = names.iter().take(MISSING_NAMED).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > MISSING_NAMED {
+        list.push_str(&format!(" and {} more", names.len() - MISSING_NAMED));
+    }
+    let verb = if mode == "play" { "ready" } else { "saved" };
+    AlbumEnd::SomeMissing(format!("{saved} of {total} songs {verb}. Missing: {list}"))
+}
+
+fn missing_names(files: &[AlbumFile]) -> Vec<String> {
+    files.iter().filter(|f| f.state == FileState::GivenUp).map(|f| f.name()).collect()
+}
+
+/// Why a peer transfer was dropped, from its last slskd state.
+fn problem_text(state: &str) -> &'static str {
+    if state.contains("Succeeded") {
+        "The finished file could not be found."
+    } else if state.contains("Rejected") {
+        "The sender refused the download."
+    } else if state.contains("Completed") {
+        "The download broke off."
+    } else if state.contains("Queued") {
+        "The sender kept the download waiting too long."
+    } else {
+        "The sender stopped answering."
+    }
 }
 
 struct Job {
@@ -59,17 +193,19 @@ struct Job {
     tries: Vec<Attempt>,
     youtube_url: Option<String>,
     youtube_started: bool,
+    #[allow(dead_code)]
     youtube_failed: bool,
     youtube_percent: i64,
+    #[allow(dead_code)]
     gen: u64,
     last_progress_at: u128,
     queue_kind: String, // now | queue | next
+    #[allow(dead_code)]
     started_at: u128,
-    tags: Option<Value>,
-    files: Vec<Value>,
-    file_done: Vec<bool>,
-    next_to_hand: usize,
+    tags: Option<SongTags>, // from the Soulseek result, for a YouTube copy
+    files: Vec<AlbumFile>,
     requested_at: u128,
+    #[allow(dead_code)]
     last_move_at: u128,
     child: Option<Arc<Mutex<std::process::Child>>>,
     lines: Arc<Mutex<Vec<String>>>,
@@ -83,7 +219,7 @@ struct Job {
 
 impl Job {
     fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "jobId": self.key,
             "key": self.key,
             "title": self.title,
@@ -95,7 +231,14 @@ impl Job {
             "failed": self.failed,
             "mode": self.mode,
             "paths": self.paths,
-        })
+        });
+        // Albums only: how many songs made it and which did not.
+        if !self.files.is_empty() {
+            v["total"] = json!(self.files.len());
+            v["saved"] = json!(self.files.iter().filter(|f| f.state == FileState::Arrived).count());
+            v["missing"] = json!(missing_names(&self.files));
+        }
+        v
     }
 }
 
@@ -867,8 +1010,8 @@ impl Online {
             .join(" ").trim().to_string();
         let (sources, youtube_url): (Vec<Value>, Option<String>) = if let Some(u) = res["youtubeUrl"].as_str() {
             (Vec::new(), Some(u.to_string()))
-        } else if let Some(files) = res["files"].as_array() {
-            (files.clone(), None)
+        } else if res["files"].is_array() {
+            (Vec::new(), None) // an album: its songs are followed in job.files
         } else {
             let mut s = res["sources"].as_array().cloned().unwrap_or_default();
             s.sort_by(|a, b| source_cost(a).partial_cmp(&source_cost(b)).unwrap_or(std::cmp::Ordering::Equal));
@@ -892,7 +1035,12 @@ impl Online {
         if let Some(t) = &target {
             let _ = std::fs::create_dir_all(t);
         }
-        let files = res["files"].as_array().cloned().unwrap_or_default();
+        let files: Vec<AlbumFile> = res["files"]
+            .as_array()
+            .map(|a| a.iter().cloned().map(AlbumFile::new).collect())
+            .unwrap_or_default();
+        // Only a song that may fall back to YouTube needs its tags carried.
+        let tags = if youtube_url.is_none() && files.is_empty() { Some(wanted_tags(res)) } else { None };
         let job = Job {
             key: rid.to_string(),
             title,
@@ -915,10 +1063,8 @@ impl Online {
             last_progress_at: 0,
             queue_kind: "now".into(),
             started_at: now_ms(),
-            tags: None,
+            tags,
             files,
-            file_done: Vec::new(),
-            next_to_hand: 0,
             requested_at: 0,
             last_move_at: 0,
             child: None,
@@ -1070,6 +1216,7 @@ fn job_loop(
 /// Delete what a stopped job left behind: its partial media file and
 /// thumbnail in the slskd incomplete folder, matched by the job title.
 fn clean_partial(j: &Job) {
+    clean_peer_partials(j);
     let (_, incomplete) = net::Slskd::read_folders();
     let wanted = j.title.to_lowercase();
     let vid = j.youtube_id.clone().unwrap_or_default();
@@ -1091,9 +1238,40 @@ fn clean_partial(j: &Job) {
     }
 }
 
+/// Delete the half-fetched peer files of a job from the slskd incomplete folder.
+fn clean_peer_partials(j: &Job) {
+    let (downloads, incomplete) = net::Slskd::read_folders();
+    let incomplete = Path::new(&incomplete);
+    // Finished songs live there too when both folders are one: leave it alone.
+    if path_is_under(Path::new(&downloads), incomplete) {
+        return;
+    }
+    for attempt in &j.tries {
+        remove_partial(incomplete, &attempt.source);
+    }
+    for f in j.files.iter().filter(|f| f.state == FileState::GivenUp && f.path.is_none() && f.tries > 0) {
+        remove_partial(incomplete, &f.source);
+    }
+}
+
+/// Only a file shorter than the peer's own copy counts as half-fetched.
+fn remove_partial(incomplete: &Path, source: &Value) {
+    let Some((folder, name)) = local_parts(source) else { return };
+    let Some(full) = source["size"].as_u64() else { return };
+    let path = incomplete.join(folder).join(name);
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() < full) {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// End a job's yt-dlp copy and withdraw its peer transfer when there is one.
 fn stop_job(j: &mut Job, slskd: Option<&net::Slskd>) {
     j.active = false;
+    // No album song is asked for again.
+    for f in j.files.iter_mut().filter(|f| f.state == FileState::Waiting) {
+        f.state = FileState::GivenUp;
+        f.problem = "Stopped.".into();
+    }
     if let Some(c) = j.child.take() {
         let mut c = c.lock().unwrap();
         let _ = c.kill();
@@ -1101,9 +1279,16 @@ fn stop_job(j: &mut Job, slskd: Option<&net::Slskd>) {
     }
     if let Some(slskd) = slskd {
         for attempt in &j.tries {
-            if let Some(id) = &attempt.id {
+            // Stopped before the first check: its transfer still has to be found.
+            let id = attempt.id.clone().or_else(|| {
+                let all = slskd.api("GET", "/transfers/downloads", None).ok()?;
+                let user = attempt.source["username"].as_str().unwrap_or("");
+                let filename = attempt.source["filename"].as_str().unwrap_or("");
+                matching_transfer(&all, user, filename, &attempt.skip).and_then(transfer_id)
+            });
+            if let Some(id) = id {
                 let user = url_component(attempt.source["username"].as_str().unwrap_or(""));
-                let id = url_component(id);
+                let id = url_component(&id);
                 let _ = slskd.api("DELETE", &format!("/transfers/downloads/{user}/{id}?remove=true"), None);
             }
         }
@@ -1162,9 +1347,6 @@ fn start_youtube(j: &mut Job) {
     ];
     if let Some(loc) = net::ffmpeg_location() {
         args.splice(args.len() - 1..args.len() - 1, ["--ffmpeg-location".into(), loc]);
-    }
-    if let Some(tags) = &j.tags {
-        args.splice(args.len() - 1..args.len() - 1, net::tag_args(tags));
     }
     match net::spawn_hidden(&net::yt_dlp_path(), &args) {
         Ok(mut child) => {
@@ -1262,31 +1444,42 @@ fn tick_youtube(j: &mut Job, now: u128) {
             };
             return;
         };
-        finish(j, &[PathBuf::from(path)]);
+        let path = PathBuf::from(path);
+        // A copy standing in for a Soulseek song takes that song's tags.
+        if let Some(tags) = &j.tags {
+            if let Err(e) = write_tags(&path, tags) {
+                eprintln!("online: could not write the tags into {}: {e}", path.display());
+            }
+        }
+        finish(j, path);
     }
 }
 
-/// The slskd side: enqueue the next source, watch the transfer, finish or
-/// move on when it stalls.
+/// The slskd side: enqueue the next source or album song, watch the
+/// transfer, finish or move on when it stalls.
 fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
     let album = !j.files.is_empty();
     if j.tries.is_empty() {
-        let Some(source) = j.sources.get(j.next_source).cloned() else {
-            if album {
-                j.active = false;
-                let paths: Vec<_> = j.paths.iter().map(PathBuf::from).collect();
-                if paths.len() == j.files.len() {
-                    finish(j, &paths);
-                } else {
-                    j.failed = true;
-                    j.label = "The sender could not deliver the whole album".into();
+        let (source, file, skip) = if album {
+            match next_file(&j.files, now) {
+                NextFile::Ask(i) => (j.files[i].source.clone(), Some(i), j.files[i].old_ids.clone()),
+                NextFile::Pause => {
+                    j.label = "Trying the missing songs again soon".into();
+                    return;
                 }
-            } else {
-                start_youtube(j);
+                NextFile::Done => {
+                    finish_album(j);
+                    return;
+                }
             }
-            return;
+        } else {
+            let Some(source) = j.sources.get(j.next_source).cloned() else {
+                start_youtube(j);
+                return;
+            };
+            j.next_source += 1;
+            (source, None, Vec::new())
         };
-        j.next_source += 1;
         let user = source["username"].as_str().unwrap_or("");
         let body = json!({
             "username": user,
@@ -1296,10 +1489,15 @@ fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
             Ok(_) => {
                 j.label = format!("Asking {user}");
                 j.tries.push(Attempt {
-                    source, id: None, last_bytes: 0, last_move_at: now, big_bytes: 0, big_at: now, requested_at: now, percent: 0,
+                    source, file, skip, id: None, last_bytes: 0, last_move_at: now, big_bytes: 0, big_at: now, requested_at: now, percent: 0,
                 });
             }
-            Err(e) => j.label = error_text(&e),
+            Err(e) => {
+                j.label = error_text(&e);
+                if let Some(i) = file {
+                    j.files[i].fail(&j.label, None, now);
+                }
+            }
         }
         return;
     }
@@ -1308,34 +1506,38 @@ fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
     let user = attempt.source["username"].as_str().unwrap_or("");
     let filename = attempt.source["filename"].as_str().unwrap_or("");
     let transfers = slskd.api("GET", "/transfers/downloads", None).ok();
-    let transfer = transfers.as_ref().and_then(|all| matching_transfer(all, user, filename));
+    let transfer = transfers.as_ref().and_then(|all| matching_transfer(all, user, filename, &attempt.skip));
     let state = transfer.and_then(|t| t["state"].as_str()).unwrap_or("");
     if let Some(t) = transfer {
-        attempt.id = t["id"].as_str().map(str::to_owned).or_else(|| t["id"].as_u64().map(|id| id.to_string()));
+        attempt.id = transfer_id(t);
         let bytes = t["bytesTransferred"].as_u64().unwrap_or(0);
         if bytes > attempt.last_bytes {
             attempt.last_bytes = bytes;
             attempt.last_move_at = now;
         }
-        if bytes >= attempt.big_bytes + SLTransfer_MIN_STEP {
+        if bytes >= attempt.big_bytes + SL_TRANSFER_MIN_STEP {
             attempt.big_bytes = bytes;
             attempt.big_at = now;
         }
         attempt.percent = t["percentComplete"].as_f64().unwrap_or(0.0).round().clamp(0.0, 99.0) as i64;
         j.percent = if album {
-            (j.paths.len() as i64 * 100 + attempt.percent) / j.files.len() as i64
+            // Never backwards when a song starts over.
+            j.percent.max(album_percent(&j.files, attempt.percent))
         } else {
             attempt.percent
         };
         j.label = if state.contains("InProgress") { "Downloading".into() } else { format!("Waiting for {user}") };
         if state.contains("Succeeded") {
             if let Some(path) = find_downloaded(&attempt.source) {
+                let file = attempt.file;
                 j.tries.clear();
-                if album {
+                if let Some(i) = file {
                     j.paths.push(path.to_string_lossy().into_owned());
+                    j.files[i].path = Some(path);
+                    j.files[i].state = FileState::Arrived;
                 } else {
                     j.active = false;
-                    finish(j, &[path]);
+                    finish(j, path);
                 }
                 return;
             }
@@ -1356,16 +1558,53 @@ fn tick_slskd(j: &mut Job, slskd: &net::Slskd, now: u128) {
                 let _ = slskd.api("DELETE", &format!("/transfers/downloads/{user}/{id}?remove=true"), None);
             }
         }
+        let file = attempt.file;
+        let old_id = attempt.id.clone();
         j.tries.clear();
+        if let Some(i) = file {
+            j.files[i].fail(problem_text(state), old_id, now);
+        }
     }
 }
 
-fn matching_transfer<'a>(all: &'a Value, user: &str, filename: &str) -> Option<&'a Value> {
+/// Every album song has arrived or run out of tries: hand over the good
+/// ones, in album order, and say which are missing.
+fn finish_album(j: &mut Job) {
+    j.active = false;
+    let paths: Vec<PathBuf> = j.files.iter().filter_map(|f| f.path.clone()).collect();
+    j.paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    if !paths.is_empty() {
+        let stuck = hand_over(j, &paths);
+        for f in j.files.iter_mut() {
+            if f.path.as_ref().is_some_and(|p| stuck.contains(p)) {
+                f.state = FileState::GivenUp;
+                f.problem = MOVE_PROBLEM.into();
+            }
+        }
+    }
+    match album_end(&j.files, &j.mode) {
+        AlbumEnd::AllGood => {}
+        AlbumEnd::SomeMissing(text) => j.label = text,
+        AlbumEnd::Nothing(text) => {
+            j.failed = true;
+            j.label = text;
+        }
+    }
+    clean_peer_partials(j);
+}
+
+fn transfer_id(t: &Value) -> Option<String> {
+    t["id"].as_str().map(str::to_owned).or_else(|| t["id"].as_u64().map(|id| id.to_string()))
+}
+
+/// The newest slskd transfer of this file, leaving out the ids in `skip`.
+fn matching_transfer<'a>(all: &'a Value, user: &str, filename: &str, skip: &[String]) -> Option<&'a Value> {
     all.as_array()?.iter().flat_map(|peer| {
         peer["directories"].as_array().into_iter().flatten().flat_map(move |dir| {
             dir["files"].as_array().into_iter().flatten().filter(move |file| {
                 file["username"].as_str().or_else(|| peer["username"].as_str()) == Some(user)
                     && file["filename"].as_str() == Some(filename)
+                    && !transfer_id(file).is_some_and(|id| skip.contains(&id))
             })
         })
     }).last()
@@ -1378,9 +1617,9 @@ fn url_component(text: &str) -> String {
     }).collect()
 }
 
-/// A completed slskd transfer lands in its downloads folder; find it.
-fn find_downloaded(source: &Value) -> Option<PathBuf> {
-    let (downloads, _) = net::Slskd::read_folders();
+/// The folder and file name slskd gives a peer file on this disk. None when
+/// either could point outside its folder.
+fn local_parts(source: &Value) -> Option<(&str, &str)> {
     let mut parts = source["filename"].as_str()?.rsplit('\\');
     let name = parts.next()?;
     let folder = parts.next().unwrap_or("");
@@ -1391,6 +1630,13 @@ fn find_downloaded(source: &Value) -> Option<PathBuf> {
     if !normal(name) || (!folder.is_empty() && !normal(folder)) {
         return None;
     }
+    Some((folder, name))
+}
+
+/// A completed slskd transfer lands in its downloads folder; find it.
+fn find_downloaded(source: &Value) -> Option<PathBuf> {
+    let (downloads, _) = net::Slskd::read_folders();
+    let (folder, name) = local_parts(source)?;
     let base = Path::new(&downloads);
     // No size in the source: a file with the right name is still it.
     let expected_size = source["size"].as_u64();
@@ -1422,52 +1668,170 @@ fn find_downloaded(source: &Value) -> Option<PathBuf> {
     walk(base, name, expected_size, 0)
 }
 
-/// A job finished with files on disk: play them or move them into place.
-fn finish(j: &mut Job, paths: &[PathBuf]) {
+/// A single song is on disk: play it or move it into place.
+fn finish(j: &mut Job, path: PathBuf) {
+    if !hand_over(j, &[path]).is_empty() {
+        j.failed = true;
+        j.label = MOVE_PROBLEM.into();
+    }
+}
+
+/// Play the files or move them into the target folder. Returns the ones that
+/// could not be moved; one stuck file never holds back the rest.
+fn hand_over(j: &mut Job, paths: &[PathBuf]) -> Vec<PathBuf> {
     j.percent = 100;
     if j.mode == "play" {
         play_or_queue(paths, &j.key, &j.queue_kind);
-        return;
+        return Vec::new();
     }
-    let Some(target) = j.target.clone() else {
-        j.failed = true;
-        return;
-    };
+    let Some(target) = j.target.clone() else { return paths.to_vec() };
     let _ = std::fs::create_dir_all(&target);
     let mut moved: Vec<String> = Vec::new();
+    let mut stuck: Vec<PathBuf> = Vec::new();
     for src in paths {
-        let Some(name) = src.file_name() else { continue };
-        // Never overwrite an existing library file: song (2).m4a instead.
-        let mut dest = target.join(name);
-        if src != &dest && dest.exists() {
-            let stem = Path::new(name).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            let ext = Path::new(name).extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            for n in 2..100 {
-                let cand = target.join(if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") });
-                if !cand.exists() {
-                    dest = cand;
-                    break;
-                }
-            }
+        match move_into(src, &target) {
+            Some(dest) => moved.push(dest.to_string_lossy().into_owned()),
+            None => stuck.push(src.clone()),
         }
-        if src == &dest {
-            moved.push(dest.to_string_lossy().into_owned());
-            continue;
-        }
-        if std::fs::rename(src, &dest).is_err() {
-            if std::fs::copy(src, &dest).is_ok() {
-                let _ = std::fs::remove_file(src);
-            } else {
-                j.failed = true;
-                j.label = "The file could not be moved into the Downloads folder".into();
-                // The ones already moved are still imported.
-                j.paths = moved;
-                return;
-            }
-        }
-        moved.push(dest.to_string_lossy().to_string());
     }
     j.paths = moved;
+    stuck
+}
+
+/// Move one file into a folder and say where it landed. None when it could not be.
+fn move_into(src: &Path, target: &Path) -> Option<PathBuf> {
+    let name = src.file_name()?;
+    let mut dest = target.join(name);
+    if src == dest {
+        return Some(dest);
+    }
+    // Never overwrite an existing library file: song (2).m4a instead.
+    if dest.exists() {
+        let stem = Path::new(name).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let ext = Path::new(name).extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        dest = (2..100)
+            .map(|n| target.join(if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") }))
+            .find(|cand| !cand.exists())?;
+    }
+    if std::fs::rename(src, &dest).is_err() {
+        std::fs::copy(src, &dest).ok()?;
+        let _ = std::fs::remove_file(src);
+    }
+    Some(dest)
+}
+
+// ---- tags for a YouTube copy ----
+
+/// What is known about a song. Blank or None means unknown.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SongTags {
+    title: String,
+    artist: String,
+    album: String,
+    album_artist: String,
+    track: Option<u32>,
+    year: Option<u32>,
+}
+
+/// The tags a Soulseek song result stands for. Track number, year and album
+/// artist come from the peer file names, and only from copies of the same album.
+fn wanted_tags(res: &Value) -> SongTags {
+    let text = |key: &str| res[key].as_str().unwrap_or("").trim().to_string();
+    let mut tags = SongTags {
+        title: text("title"),
+        artist: text("artist"),
+        album: text("album"),
+        ..Default::default()
+    };
+    let album = net::normalize(&tags.album, true);
+    if album.is_empty() {
+        return tags;
+    }
+    for source in res["sources"].as_array().into_iter().flatten() {
+        let filename = source["filename"].as_str().unwrap_or("");
+        let folder: Vec<&str> = filename
+            .rsplit_once('\\')
+            .map(|(f, _)| f.split('\\').filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        let (folder_artist, folder_album) = net::parse_folder(&folder);
+        if net::normalize(&folder_album, true) != album {
+            continue;
+        }
+        let (track, year) = net::parse_track_year(filename);
+        tags.track = tags.track.or(track);
+        tags.year = tags.year.or(year);
+        // A folder name is a guess: trusted when it is the artist or a compilation.
+        let guess = net::normalize(&folder_artist, true);
+        let trusted = !guess.is_empty()
+            && (guess == net::normalize(&tags.artist, true) || guess == "various artists");
+        if tags.album_artist.is_empty() && trusted {
+            tags.album_artist = folder_artist.trim().to_string();
+        }
+    }
+    tags
+}
+
+/// Only what has to be written: known, and different from what the file has.
+/// A blank never replaces a good tag.
+fn tag_changes(wanted: &SongTags, have: &SongTags) -> SongTags {
+    let text = |want: &str, have: &str| {
+        let want = want.trim();
+        if want == have.trim() { String::new() } else { want.to_string() }
+    };
+    let number = |want: Option<u32>, have: Option<u32>| want.filter(|n| *n > 0 && Some(*n) != have);
+    SongTags {
+        title: text(&wanted.title, &have.title),
+        artist: text(&wanted.artist, &have.artist),
+        album: text(&wanted.album, &have.album),
+        album_artist: text(&wanted.album_artist, &have.album_artist),
+        track: number(wanted.track, have.track),
+        year: number(wanted.year, have.year),
+    }
+}
+
+/// Write the wanted tags into a finished file, leaving its other tags alone.
+fn write_tags(path: &Path, wanted: &SongTags) -> Result<(), String> {
+    use lofty::prelude::*;
+    let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let kind = tagged.primary_tag_type();
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(lofty::tag::Tag::new(kind));
+    }
+    let Some(tag) = tagged.primary_tag_mut() else {
+        return Err("this kind of file holds no tags".into());
+    };
+    let have = SongTags {
+        title: tag.title().map(|s| s.to_string()).unwrap_or_default(),
+        artist: tag.artist().map(|s| s.to_string()).unwrap_or_default(),
+        album: tag.album().map(|s| s.to_string()).unwrap_or_default(),
+        album_artist: tag.get_string(&ItemKey::AlbumArtist).unwrap_or("").to_string(),
+        track: tag.track(),
+        year: tag.year(),
+    };
+    let change = tag_changes(wanted, &have);
+    if change == SongTags::default() {
+        return Ok(());
+    }
+    if !change.title.is_empty() {
+        tag.set_title(change.title);
+    }
+    if !change.artist.is_empty() {
+        tag.set_artist(change.artist);
+    }
+    if !change.album.is_empty() {
+        tag.set_album(change.album);
+    }
+    if !change.album_artist.is_empty() {
+        tag.insert_text(ItemKey::AlbumArtist, change.album_artist);
+    }
+    if let Some(n) = change.track {
+        tag.set_track(n);
+    }
+    if let Some(y) = change.year {
+        // Whole date replaced: the upload's month and day are not the song's.
+        tag.insert_text(ItemKey::RecordingDate, y.to_string());
+    }
+    tag.save_to_path(path, lofty::config::WriteOptions::default()).map_err(|e| e.to_string())
 }
 
 /// True when `path` is `root` or sits somewhere inside it (case-insensitive).
@@ -1481,4 +1845,265 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     };
     let (p, r) = (norm(path), norm(root));
     !r.is_empty() && (p == r || p.starts_with(&(r + "\\")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(n: usize) -> Value {
+        json!({ "username": "peer", "filename": format!("Music\\Artist - Album\\{n:02} - Song {n}.flac"), "size": 1000 })
+    }
+
+    fn album(count: usize) -> Vec<AlbumFile> {
+        (1..=count).map(|n| AlbumFile::new(source(n))).collect()
+    }
+
+    fn arrive(f: &mut AlbumFile) {
+        f.state = FileState::Arrived;
+        f.path = Some(PathBuf::from("song.flac"));
+    }
+
+    fn give_up(f: &mut AlbumFile, why: &str) {
+        while f.state == FileState::Waiting {
+            f.fail(why, None, 0);
+        }
+    }
+
+    fn album_job(files: Vec<AlbumFile>) -> Job {
+        Job {
+            key: "album|peer|x".into(),
+            title: String::new(),
+            song_key: String::new(),
+            label: "Downloading".into(),
+            percent: 0,
+            active: true,
+            failed: false,
+            paths: Vec::new(),
+            mode: "keep".into(),
+            query: String::new(),
+            sources: Vec::new(),
+            next_source: 0,
+            tries: Vec::new(),
+            youtube_url: None,
+            youtube_started: false,
+            youtube_failed: false,
+            youtube_percent: 0,
+            gen: 0,
+            last_progress_at: 0,
+            queue_kind: "now".into(),
+            started_at: 0,
+            tags: None,
+            files,
+            requested_at: 0,
+            last_move_at: 0,
+            child: None,
+            lines: Arc::new(Mutex::new(Vec::new())),
+            youtube_reader: None,
+            youtube_err_reader: None,
+            youtube_path: None,
+            youtube_error: None,
+            youtube_id: None,
+            target: None,
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smp-online-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_whole_album_ends_all_good() {
+        let mut files = album(3);
+        files.iter_mut().for_each(arrive);
+        assert_eq!(next_file(&files, 0), NextFile::Done);
+        assert_eq!(album_end(&files, "keep"), AlbumEnd::AllGood);
+        assert!(missing_names(&files).is_empty());
+    }
+
+    #[test]
+    fn one_missing_song_is_named_and_the_rest_are_kept() {
+        let mut files = album(3);
+        arrive(&mut files[0]);
+        arrive(&mut files[2]);
+        give_up(&mut files[1], "The download broke off.");
+        assert_eq!(next_file(&files, 0), NextFile::Done);
+        assert_eq!(album_end(&files, "keep"), AlbumEnd::SomeMissing("2 of 3 songs saved. Missing: Song 2".into()));
+        assert_eq!(album_end(&files, "play"), AlbumEnd::SomeMissing("2 of 3 songs ready. Missing: Song 2".into()));
+    }
+
+    #[test]
+    fn a_long_missing_list_is_counted() {
+        let mut files = album(8);
+        arrive(&mut files[0]);
+        files[1..].iter_mut().for_each(|f| give_up(f, "x"));
+        let want = "1 of 8 songs saved. Missing: Song 2, Song 3, Song 4, Song 5, Song 6 and 2 more";
+        assert_eq!(album_end(&files, "keep"), AlbumEnd::SomeMissing(want.into()));
+        assert_eq!(missing_names(&files).len(), 7);
+    }
+
+    #[test]
+    fn no_songs_at_all_fails_with_the_reason() {
+        let mut files = album(2);
+        files.iter_mut().for_each(|f| give_up(f, problem_text("Completed, Rejected")));
+        let want = "None of the 2 songs arrived. The sender refused the download.";
+        assert_eq!(album_end(&files, "keep"), AlbumEnd::Nothing(want.into()));
+        let mut j = album_job(files);
+        finish_album(&mut j);
+        let v = j.to_json();
+        assert_eq!(v["state"], json!("error"));
+        assert_eq!(v["label"], json!(want));
+        assert_eq!(v["saved"], json!(0));
+    }
+
+    #[test]
+    fn a_failed_song_waits_then_stops_at_the_limit() {
+        let mut files = album(1);
+        for n in 1..FILE_TRIES {
+            files[0].fail("x", Some(format!("id{n}")), 1_000);
+            assert_eq!(next_file(&files, 1_000), NextFile::Pause);
+            assert_eq!(next_file(&files, 1_000 + FILE_RETRY_MS), NextFile::Ask(0));
+        }
+        files[0].fail("x", None, 1_000);
+        assert_eq!(files[0].tries, FILE_TRIES);
+        assert_eq!(files[0].state, FileState::GivenUp);
+        assert_eq!(next_file(&files, u128::MAX), NextFile::Done);
+    }
+
+    #[test]
+    fn untried_songs_go_before_retries() {
+        let mut files = album(3);
+        files[0].fail("x", None, 0);
+        assert_eq!(next_file(&files, 0), NextFile::Ask(1));
+        assert_eq!(next_file(&files, FILE_RETRY_MS), NextFile::Ask(1));
+    }
+
+    #[test]
+    fn a_retry_never_reads_the_old_transfer() {
+        let all = json!([{ "username": "peer", "directories": [{ "files": [
+            { "id": "new", "filename": "a.flac", "state": "InProgress" },
+            { "id": "old", "filename": "a.flac", "state": "Completed, Errored" },
+        ]}]}]);
+        let hit = matching_transfer(&all, "peer", "a.flac", &["old".to_string()]);
+        assert_eq!(hit.and_then(transfer_id).as_deref(), Some("new"));
+        assert!(matching_transfer(&all, "peer", "a.flac", &["old".to_string(), "new".to_string()]).is_none());
+    }
+
+    #[test]
+    fn cancel_mid_album_asks_for_nothing_more() {
+        let mut files = album(4);
+        arrive(&mut files[0]);
+        files[1].fail("x", None, 0);
+        let mut j = album_job(files);
+        stop_job(&mut j, None);
+        assert!(!j.active);
+        assert_eq!(next_file(&j.files, u128::MAX), NextFile::Done);
+        assert_eq!(j.files[0].state, FileState::Arrived);
+        assert!(j.files[1..].iter().all(|f| f.state == FileState::GivenUp));
+    }
+
+    #[test]
+    fn a_part_album_is_moved_and_done() {
+        let dir = scratch("part");
+        let mut files = album(3);
+        for i in [0, 2] {
+            let from = dir.join(format!("song{i}.flac"));
+            std::fs::write(&from, b"x").unwrap();
+            files[i].state = FileState::Arrived;
+            files[i].path = Some(from);
+        }
+        give_up(&mut files[1], "x");
+        let mut j = album_job(files);
+        let target = dir.join("Downloads");
+        j.target = Some(target.clone());
+        finish_album(&mut j);
+        let v = j.to_json();
+        assert_eq!(v["state"], json!("done"));
+        assert_eq!(v["saved"], json!(2));
+        assert_eq!(v["total"], json!(3));
+        assert_eq!(v["missing"], json!(["Song 2"]));
+        assert_eq!(j.paths.len(), 2);
+        assert!(target.join("song0.flac").is_file() && target.join("song2.flac").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_will_not_move_counts_as_missing() {
+        let dir = scratch("stuck");
+        let good = dir.join("good.flac");
+        std::fs::write(&good, b"x").unwrap();
+        let mut files = album(2);
+        for (f, p) in files.iter_mut().zip([dir.join("gone.flac"), good]) {
+            f.state = FileState::Arrived;
+            f.path = Some(p);
+        }
+        let mut j = album_job(files);
+        j.target = Some(dir.join("Downloads"));
+        finish_album(&mut j);
+        assert!(!j.failed);
+        assert_eq!(j.label, "1 of 2 songs saved. Missing: Song 1");
+        assert_eq!(j.paths.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_shorter_file_is_removed_as_partial() {
+        let dir = scratch("partial");
+        let folder = dir.join("Artist - Album");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("01 - Song 1.flac");
+        std::fs::write(&file, vec![0u8; 1000]).unwrap();
+        remove_partial(&dir, &source(1));
+        assert!(file.exists());
+        std::fs::write(&file, vec![0u8; 10]).unwrap();
+        remove_partial(&dir, &source(1));
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_progress_counts_settled_songs() {
+        let mut files = album(4);
+        arrive(&mut files[0]);
+        give_up(&mut files[1], "x");
+        assert_eq!(album_percent(&files, 50), 62);
+        files.iter_mut().for_each(arrive);
+        assert_eq!(album_percent(&files, 0), 99);
+    }
+
+    #[test]
+    fn blanks_never_replace_good_tags() {
+        let have = SongTags {
+            title: "Song (Official Video)".into(),
+            artist: "Artist".into(),
+            album: "Good Album".into(),
+            album_artist: "Good Artist".into(),
+            track: Some(4),
+            year: Some(1999),
+        };
+        let wanted = SongTags { title: "Song".into(), artist: " Artist ".into(), album: "  ".into(), track: Some(0), ..Default::default() };
+        assert_eq!(tag_changes(&wanted, &have), SongTags { title: "Song".into(), ..Default::default() });
+        assert_eq!(tag_changes(&have, &have), SongTags::default());
+        assert_eq!(tag_changes(&have, &SongTags::default()), have);
+    }
+
+    #[test]
+    fn tags_come_from_copies_of_the_same_album() {
+        let res = json!({
+            "title": "Song", "artist": "Artist", "album": "Album",
+            "sources": [
+                { "filename": "Music\\Big Hits (2010)\\17 - Artist - Song.mp3" },
+                { "filename": "Music\\Artist - Album (1994)\\03 - Song.flac" },
+            ],
+        });
+        let tags = wanted_tags(&res);
+        assert_eq!((tags.title.as_str(), tags.artist.as_str(), tags.album.as_str()), ("Song", "Artist", "Album"));
+        assert_eq!(tags.album_artist, "Artist");
+        assert_eq!((tags.track, tags.year), (Some(3), Some(1994)));
+        let bare = wanted_tags(&json!({ "title": "Song", "artist": "Artist", "album": "", "sources": res["sources"] }));
+        assert_eq!((bare.track, bare.year), (None, None));
+    }
 }

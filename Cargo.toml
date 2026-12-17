@@ -33,6 +33,7 @@ windows = { version = "0.58", features = [
   "Win32_System_IO",
   "Win32_System_Com_StructuredStorage",
   "Win32_Storage_FileSystem",
+  "Win32_Media_Audio",
   "Win32_Media_MediaFoundation",
   "Win32_Security_Authorization",
   "Win32_UI_Controls",
@@ -58,13 +59,16 @@ realfft = "3"
 discord-rich-presence = "0.2"
 include_dir = "0.7"
 sha1 = "0.10"
-sha2 = "0.10"
 md5 = { package = "md-5", version = "0.10" }
 regex = "1"
 unicode-normalization = "0.1"
 dirs = "5"
 # Native folder picker for library.addFolder without a path.
 rfd = "0.14"
+raw-window-handle = "0.6"
+# The web view's own API at wry's versions, to learn where dropped files live.
+webview2-com = "0.39"
+webview2-core = { package = "windows-core", version = "0.62" }
 
 [build-dependencies]
 # Puts smp.ico into the exe file itself, so Explorer and shortcuts show it.

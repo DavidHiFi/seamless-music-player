@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub const MAX_VOLUME: f64 = 1.0;
@@ -55,6 +55,10 @@ pub struct Settings {
     pub playback_fades: bool,
     pub replaygain: String,
     pub preamp_db: f64,
+    /// "off", "normal" or "loud": how far every song is raised.
+    pub loudness: String,
+    /// Keep this app at full in Windows' own volume mixer.
+    pub full_app_volume: bool,
     pub eq_enabled: bool,
     pub eq_preset: String,
     pub eq_gains: Vec<f64>,
@@ -116,6 +120,8 @@ impl Default for Settings {
             playback_fades: false,
             replaygain: "off".into(),
             preamp_db: 0.0,
+            loudness: "normal".into(),
+            full_app_volume: true,
             eq_enabled: false,
             eq_preset: "Flat".into(),
             eq_gains: vec![0.0; 10],
@@ -222,6 +228,12 @@ impl Settings {
             "preamp_db" => {
                 if let Some(v) = value.as_f64() { self.preamp_db = v.clamp(-15.0, 15.0) }
             }
+            "loudness" => {
+                if let Some(v) = value.as_str().filter(|v| ["off", "normal", "loud"].contains(v)) {
+                    self.loudness = v.to_string()
+                }
+            }
+            "full_app_volume" => self.full_app_volume = value.as_bool().unwrap_or(true),
             "eq_enabled" => self.eq_enabled = value.as_bool().unwrap_or(false),
             "eq_preset" => {
                 if let Some(v) = value.as_str() { self.eq_preset = v.to_string() }
@@ -541,11 +553,6 @@ impl SettingsFile {
     }
 }
 
-/// Copy a file if the source exists, creating the target folder. Used by the
-/// import for artwork and playlists.
-pub fn copy_if_exists(from: &Path, to: &Path) -> Option<u64> {
-    fs::copy(from, to).ok()
-}
 
 #[cfg(test)]
 mod tests {
@@ -574,6 +581,10 @@ mod tests {
         assert_eq!(s.read_key("motion.speed"), json!(1.5));
         s.set_key("preamp_db", json!(-4));
         assert_eq!(s.read_key("preamp_db"), json!(-4.0));
+        assert!(s.set_key("loudness", json!("loud")) && s.set_key("loudness", json!("huge")));
+        assert_eq!(s.read_key("loudness"), json!("loud"), "an unknown mode changes nothing");
+        assert!(s.set_key("full_app_volume", json!(false)));
+        assert_eq!(s.read_key("full_app_volume"), json!(false));
         s.set_key("eq.gains", json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
         assert_eq!(s.read_key("eq.gains"), json!([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]));
         assert_eq!(s.read_key("listenbrainz_token"), Value::Null, "secrets never come back");

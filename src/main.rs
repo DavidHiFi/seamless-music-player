@@ -24,6 +24,8 @@ mod settings;
 mod smtc;
 mod startup;
 mod winanim;
+mod worker;
+mod dropped;
 
 use library::Library;
 use online::Online;
@@ -62,12 +64,18 @@ pub enum UserEvent {
     PopupIpc(String),
     ToastIpc(String),
     Emit(String),
+    /// The same, for the pop-up window's page.
+    PopupEmit(String),
+    /// A setting changed: zoom, glass and the title bar may need to follow.
+    LookChanged,
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Loaded,
     Show,
     /// Files to open, from the first launch or from a second one.
     OpenFiles(Vec<PathBuf>),
+    /// Files and folders dragged onto the window from Explorer.
+    DroppedFiles(Vec<PathBuf>),
     Quit,
     /// A main-window open (true) or close finished its move.
     WinAnimDone(u64, bool),
@@ -94,7 +102,7 @@ impl Events {
         *self.proxy.lock().unwrap() = Some(proxy);
     }
 
-    fn send(&self, ev: UserEvent) {
+    pub fn send(&self, ev: UserEvent) {
         if let Ok(p) = self.proxy.lock() {
             if let Some(p) = p.as_ref() {
                 let _ = p.send_event(ev);
@@ -225,7 +233,7 @@ fn reply(events: &Arc<Events>, id: u64, ok: bool, data: Value) {
     events.eval(format!("try{{window.__smp.reply({id},{ok},{d})}}catch(e){{}}"));
 }
 
-/// One IPC command. Returns None when the reply is sent later by a worker
+/// One IPC command, run on a worker thread (see `worker`). Returns None when the reply is sent later by a worker
 /// thread; otherwise the result is sent right away.
 fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value, String>> {
     let arg = |k: &str| args.get(k).cloned().unwrap_or(Value::Null);
@@ -271,10 +279,8 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             let path = match arg("path").as_str() {
                 Some(p) if !p.is_empty() => p.to_string(),
                 _ => {
-                    // No path: the native folder picker, on the main thread.
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Choose a folder to add to the library")
-                        .pick_folder();
+                    // No path: the native folder picker.
+                    let picked = worker::picker("Choose a folder to add to the library").pick_folder();
                     match picked {
                         Some(p) => p.to_string_lossy().to_string(),
                         None => return Some(Ok(json!({ "ok": false, "cancelled": true }))),
@@ -284,19 +290,14 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             let r = app.lib.add_folder(&path);
             if r.is_ok() {
                 let _ = app.watcher.send(library::WatcherCmd::Add(path.clone()));
-                let lib = Arc::clone(&app.lib);
-                let ev = Arc::clone(&app.events);
-                std::thread::Builder::new()
-                    .name("rescan".into())
-                    .spawn(move || lib.rescan(&ev))
-                    .ok();
+                library::scan_soon(&app.lib);
             }
             Some(r)
         }
         "app.pickFolder" => {
             // A plain folder pick that adds nothing to the library.
             let title = arg("title").as_str().unwrap_or("Choose a folder").to_string();
-            match rfd::FileDialog::new().set_title(&title).pick_folder() {
+            match worker::picker(&title).pick_folder() {
                 Some(p) => Some(Ok(json!({ "ok": true, "path": p.to_string_lossy() }))),
                 None => Some(Ok(json!({ "ok": false, "cancelled": true }))),
             }
@@ -318,12 +319,7 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             Some(r)
         }
         "library.rescan" => {
-            let lib = Arc::clone(&app.lib);
-            let ev = Arc::clone(&app.events);
-            std::thread::Builder::new()
-                .name("rescan".into())
-                .spawn(move || lib.rescan(&ev))
-                .ok();
+            library::scan_soon(&app.lib);
             Some(Ok(json!({ "ok": true })))
         }
         "library.search" => {
@@ -378,8 +374,7 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             Some(Ok(app.lib.playlist_tracks(&path)))
         }
         "playlists.import" => {
-            let picked = rfd::FileDialog::new()
-                .set_title("Choose a playlist to import")
+            let picked = worker::picker("Choose a playlist to import")
                 .add_filter("Playlists", &["m3u", "m3u8"])
                 .pick_file();
             match picked {
@@ -529,7 +524,6 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             arg("minutes").as_f64(),
             arg("endOfSong").as_bool().unwrap_or(false),
         )),
-        "eq.get" => Some(Ok(app.player.eq_get())),
         "eq.set" => {
             let gains: Vec<f64> = arg("gains")
                 .as_array()
@@ -728,6 +722,8 @@ fn apply_setting_side_effects(app: &App, key: &str, s: &settings::Settings) {
     match key {
         "replaygain" => app.player.engine.set_replaygain(&s.replaygain),
         "preamp_db" => app.player.engine.set_preamp(s.preamp_db),
+        "loudness" => app.player.engine.set_loudness(&s.loudness),
+        "full_app_volume" if s.full_app_volume => audio::session::raise_to_full(),
         // The sound follows at once: the EQ runs where the device reads.
         "eq.enabled" | "eq.gains" | "eq_enabled" | "eq_gains" => app.player.engine.set_eq(s.eq_enabled, &s.eq_gains),
         "online.slskdAddress" | "slskd_url" => net::set_api_base(&s.slskd_url),
@@ -1223,8 +1219,8 @@ fn main() {
         .with_devtools(false)
         .with_default_context_menus(false)
         .with_hotkeys_zoom(false)
-        .with_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>| {
-            serve_uri(req.uri().path())
+        .with_asynchronous_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>, out| {
+            worker::serve(req.uri().path(), out);
         })
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
@@ -1237,6 +1233,9 @@ fn main() {
         .with_navigation_handler(move |url| app_nav_ok(&url))
         .build(&window)
         .expect("webview");
+    if let Err(e) = dropped::listen(&webview, event_loop.create_proxy()) {
+        eprintln!("dragging files in is off: {e}");
+    }
 
     // The warm pop-up window: hidden, owned by the main window, no taskbar
     // entry, real acrylic. It shares the main webview's browser process.
@@ -1268,8 +1267,8 @@ fn main() {
         .with_devtools(false)
         .with_default_context_menus(false)
         .with_hotkeys_zoom(false)
-        .with_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>| {
-            serve_uri(req.uri().path())
+        .with_asynchronous_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>, out| {
+            worker::serve(req.uri().path(), out);
         })
         .with_ipc_handler(move |req| {
             let _ = popup_ipc.send_event(UserEvent::PopupIpc(req.into_body()));
@@ -1309,8 +1308,8 @@ fn main() {
             .with_devtools(false)
             .with_default_context_menus(false)
             .with_hotkeys_zoom(false)
-            .with_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>| {
-                serve_uri(req.uri().path())
+            .with_asynchronous_custom_protocol("smp".into(), move |_, req: Request<Vec<u8>>, out| {
+                worker::serve(req.uri().path(), out);
             })
             .with_ipc_handler(move |req| {
                 let _ = toast_ipc.send_event(UserEvent::ToastIpc(req.into_body()));
@@ -1367,6 +1366,8 @@ fn main() {
 
     let anim_proxy = event_loop.create_proxy();
     let mut initial_files = files;
+    worker::MAIN_HWND.store(window.hwnd(), std::sync::atomic::Ordering::Relaxed);
+    let workers = worker::Workers::start(&app);
     event_loop.run(move |event, _, cf| {
         let now = Instant::now();
         let mut wake = now + Duration::from_millis(1000);
@@ -1439,7 +1440,7 @@ fn main() {
                         show(&window, &webview, &settings, &anim_proxy);
                     }
                     log_open(&initial_files);
-                    let _ = player.play_files(&std::mem::take(&mut initial_files));
+                    workers.send(worker::Job::Open(std::mem::take(&mut initial_files)));
                 }
             }
             Event::UserEvent(UserEvent::OpenFiles(paths)) => {
@@ -1447,10 +1448,9 @@ fn main() {
                     show(&window, &webview, &settings, &anim_proxy);
                 }
                 log_open(&paths);
-                if let Err(e) = player.play_files(&paths) {
-                    eprintln!("open files: {e}");
-                }
+                workers.send(worker::Job::Open(paths));
             }
+            Event::UserEvent(UserEvent::DroppedFiles(paths)) => workers.send(worker::Job::Dropped(paths)),
             Event::UserEvent(UserEvent::WinAnimDone(gen, opened)) => {
                 let hwnd = window.hwnd();
                 if winanim::finish(hwnd, gen, opened) {
@@ -1484,16 +1484,9 @@ fn main() {
             Event::UserEvent(UserEvent::Tray(_)) => {}
             Event::UserEvent(UserEvent::Menu(e)) => match e.id.0.as_str() {
                 "show" => show(&window, &webview, &settings, &anim_proxy),
-                "toggle" => {
-                    let _ = player.toggle();
-                    player.push_state();
-                }
-                "next" => {
-                    let _ = player.next();
-                }
-                "prev" => {
-                    let _ = player.prev();
-                }
+                "toggle" => workers.send(worker::Job::Toggle),
+                "next" => workers.send(worker::Job::Next),
+                "prev" => workers.send(worker::Job::Prev),
                 "quit" => {
                     log_close("tray-quit");
                     close_requested(&settings, &window, &webview, &anim_proxy, cf, &mut tray, &player, true);
@@ -1505,6 +1498,10 @@ fn main() {
                 let id = v["id"].as_u64().unwrap_or(0);
                 let cmd = v["cmd"].as_str().unwrap_or("").to_string();
                 if cmd.is_empty() {
+                    // Dropped files arrive as their own message, read in dropped.rs.
+                    if v.get("dropped").is_some() {
+                        return;
+                    }
                     reply(&events, id, false, Value::from("empty command"));
                     return;
                 }
@@ -1624,30 +1621,27 @@ fn main() {
                         reply(&events, id, true, json!({ "ok": true }));
                     }
                     _ => {
-                        match dispatch(&app, id, &cmd, &v["args"]) {
-                            Some(Ok(data)) => reply(&events, id, true, data),
-                            Some(Err(e)) => reply(&events, id, false, Value::from(e)),
-                            None => {} // a worker thread replies when done
-                        }
-                        // Zoom, glass strength and the title bar act on the windows.
-                        if cmd == "settings.set" {
-                            let next = window_look(&settings);
-                            if next != look {
-                                if next.zoom != look.zoom {
-                                    for v in [&webview, &popup_view].into_iter().chain(toasts.iter().map(|s| &s.view)) {
-                                        let _ = v.zoom(next.zoom);
-                                    }
-                                }
-                                if next.native_bar != look.native_bar {
-                                    window.set_decorations(next.native_bar);
-                                }
-                                if next.glass != look.glass || next.native_bar != look.native_bar {
-                                    popup::main_glass(window.hwnd(), next.glass);
-                                }
-                                look = next;
-                            }
+                        let args = v["args"].clone();
+                        workers.send(worker::Job::Page { id, cmd, args, popup: false });
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::LookChanged) => {
+                // Zoom, glass strength and the title bar act on the windows.
+                let next = window_look(&settings);
+                if next != look {
+                    if next.zoom != look.zoom {
+                        for v in [&webview, &popup_view].into_iter().chain(toasts.iter().map(|s| &s.view)) {
+                            let _ = v.zoom(next.zoom);
                         }
                     }
+                    if next.native_bar != look.native_bar {
+                        window.set_decorations(next.native_bar);
+                    }
+                    if next.glass != look.glass || next.native_bar != look.native_bar {
+                        popup::main_glass(window.hwnd(), next.glass);
+                    }
+                    look = next;
                 }
             }
             Event::UserEvent(UserEvent::PopupIpc(msg)) => {
@@ -1727,14 +1721,7 @@ fn main() {
                     cmd if !cmd.is_empty() => {
                         // A dialog asking for data: answer straight into the pop-up page.
                         let id = v["id"].as_u64().unwrap_or(0);
-                        let (ok, data) = match dispatch(&app, id, cmd, args) {
-                            Some(Ok(d)) => (true, d),
-                            Some(Err(e)) => (false, Value::from(e)),
-                            None => (true, Value::Null),
-                        };
-                        let _ = popup_view.evaluate_script(&format!(
-                            "window.__smp&&window.__smp.reply({id},{ok},{data})"
-                        ));
+                        workers.send(worker::Job::Page { id, cmd: cmd.into(), args: args.clone(), popup: true });
                     }
                     _ => {}
                 }
@@ -1815,6 +1802,9 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Emit(script)) => {
                 let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::PopupEmit(script)) => {
+                let _ = popup_view.evaluate_script(&script);
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(true), .. }
                 if window_id == window.id() =>

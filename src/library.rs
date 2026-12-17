@@ -492,7 +492,7 @@ impl Library {
                 }))
             })
             .map(|it| it.collect::<Vec<_>>()).unwrap_or_default();
-        let mut items: Vec<Value> = rows.into_iter().filter_map(|r| r.ok()).collect();
+        let items: Vec<Value> = rows.into_iter().filter_map(|r| r.ok()).collect();
         items
     }
 
@@ -1262,9 +1262,9 @@ impl Library {
         }
         let total = files.len() as i64;
         events.emit("scan.progress", json!({ "done": 0, "total": total }));
-        let existing: HashMap<String, (i64, i64)> = {
+        let existing: HashMap<String, (i64, i64, bool)> = {
             let conn = self.conn.lock().unwrap();
-            let mut st = match conn.prepare("SELECT path, mtime, id FROM tracks") {
+            let mut st = match conn.prepare("SELECT path, mtime, id, duration FROM tracks") {
                 Ok(s) => s,
                 Err(_) => {
                     events.emit("scan.progress", json!({ "done": total, "total": total }));
@@ -1276,7 +1276,8 @@ impl Library {
                 // missed every lookup, so each scan re-added every song under a
                 // new id and wiped likes, plays and the queue (owner bug, 2026-12-03).
                 .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?.to_lowercase(), (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+                    let unread = r.get::<_, Option<f64>>(3)?.unwrap_or(0.0) <= 0.0;
+                    Ok((r.get::<_, String>(0)?.to_lowercase(), (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, unread)))
                 })
                 .map(|it| it.collect::<Vec<_>>()).unwrap_or_default();
             rows.into_iter().filter_map(|r| r.ok()).collect()
@@ -1286,11 +1287,24 @@ impl Library {
         let mut seen: HashSet<String> = HashSet::new();
         for path in &files {
             let key = path.to_string_lossy().to_string();
-            seen.insert(key.to_lowercase());
             let mtime = file_mtime(path);
+            // A watched folder inside another one lists its songs twice.
+            let first = seen.insert(key.to_lowercase());
             match existing.get(&key.to_lowercase()) {
-                Some((m, _)) if *m == mtime => {}
-                Some((_, id)) => {
+                _ if !first => {}
+                Some((m, id, unread)) if *m == mtime => {
+                    // Read while it was still being copied, the row has no
+                    // length. File times are whole seconds here, so the time
+                    // alone can't tell the finished file from the half one.
+                    if *unread {
+                        let meta = read_tags(path);
+                        if meta.duration > 0.0 {
+                            self.store_track(path, mtime, Some(*id), meta);
+                            changed = true;
+                        }
+                    }
+                }
+                Some((_, id, _)) => {
                     self.upsert_track(path, mtime, Some(*id));
                     changed = true;
                 }
@@ -1308,7 +1322,7 @@ impl Library {
         let gone: Vec<i64> = existing
             .iter()
             .filter(|(p, _)| !seen.contains(p.as_str()) && row_is_gone(p, &roots))
-            .map(|(_, (_, id))| *id)
+            .map(|(_, (_, id, _))| *id)
             .collect();
         if !gone.is_empty() {
             changed = true;
@@ -1353,9 +1367,83 @@ impl Library {
         }
     }
 
+    /// Files and folders dragged in from Explorer. A folder joins the watched
+    /// folders, a song is added where it is, and a playlist is copied in.
+    /// Returns what happened, plus the folders the watcher must follow.
+    pub fn add_dropped(&self, paths: &[PathBuf]) -> (Value, Vec<String>) {
+        let (mut watch, mut names) = (Vec::new(), Vec::new());
+        let (mut in_folders, mut known_folders) = (0usize, 0usize);
+        let (mut songs, mut known_songs, mut playlists, mut skipped) = (Vec::new(), 0usize, 0usize, 0usize);
+        for p in paths {
+            let text = p.to_string_lossy().to_string();
+            if p.is_dir() {
+                let same = |f: &String| {
+                    f.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(text.trim_end_matches(['\\', '/']))
+                };
+                if self.folders_paths().iter().any(same) || self.folder_contains(p) {
+                    known_folders += 1;
+                    continue;
+                }
+                let Ok(added) = self.add_folder(&text) else {
+                    skipped += 1;
+                    continue;
+                };
+                let mut found = Vec::new();
+                walk_audio(p, 0, &mut found);
+                in_folders += found.len();
+                names.push(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(text));
+                watch.push(added["path"].as_str().unwrap_or_default().to_string());
+            } else if p.is_file() && crate::filetypes::is_audio_ext(p) {
+                if self.track_id_by_path(p).is_some() {
+                    known_songs += 1;
+                } else {
+                    songs.push(p.clone());
+                }
+            } else if is_playlist_name(p) && self.playlist_import(&text).is_ok() {
+                playlists += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        self.add_files(&songs);
+        let added = songs.iter().filter(|p| self.track_id_by_path(p).is_some()).count();
+        skipped += songs.len() - added;
+        let said = json!({
+            "folders": names, "folderSongs": in_folders, "knownFolders": known_folders,
+            "songs": added, "knownSongs": known_songs, "playlists": playlists, "skipped": skipped,
+        });
+        (said, watch)
+    }
+
+    /// Whether a change at this path can touch the library: a song, a
+    /// playlist or a folder. "Dr. Dre - 2001" is a folder although its name
+    /// looks like it ends in a file type, so the disk is asked; one that has
+    /// gone counts when songs inside it are still listed.
+    fn change_matters(&self, path: &Path) -> bool {
+        match path.extension().and_then(|x| x.to_str()) {
+            None => true,
+            Some(x) if AUDIO_EXTS.contains(&x.to_ascii_lowercase().as_str()) => true,
+            Some(_) if is_playlist_name(path) || path.is_dir() => true,
+            Some(_) => !path.exists() && self.has_songs_under(path),
+        }
+    }
+
+    fn has_songs_under(&self, dir: &Path) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM tracks WHERE path LIKE ?1 ESCAPE '^' LIMIT 1",
+            params![under_like(&dir.to_string_lossy())],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
     /// Read the tags of one file and insert or update its row.
     fn upsert_track(&self, path: &Path, mtime: i64, id: Option<i64>) {
-        let meta = read_tags(path);
+        self.store_track(path, mtime, id, read_tags(path));
+    }
+
+    fn store_track(&self, path: &Path, mtime: i64, id: Option<i64>, meta: FileMeta) {
         let conn = self.conn.lock().unwrap();
         if let Some(id) = id {
             let _ = conn.execute(
@@ -1461,31 +1549,21 @@ impl Library {
                     match ev_rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(Ok(events)) => {
                             // Only changes that can touch the library start a
-                            // rescan: a song, a playlist, or a folder (a name
-                            // with no extension). The scan diffs by path and
-                            // mtime, so it only touches what actually moved.
-                            let relevant = events.iter().any(|e| {
-                                e.paths.iter().any(|p| match p.extension().and_then(|x| x.to_str()) {
-                                    None => true,
-                                    Some(x) => {
-                                        let x = x.to_ascii_lowercase();
-                                        AUDIO_EXTS.contains(&x.as_str()) || x == "m3u" || x == "m3u8"
-                                    }
-                                })
-                            });
+                            // rescan, or a notice that Windows dropped some.
+                            // The scan compares paths and times, so it only
+                            // touches what actually moved.
+                            let relevant = events
+                                .iter()
+                                .any(|e| e.need_rescan() || e.paths.iter().any(|p| lib.change_matters(p)));
                             if relevant {
-                                let lib2 = Arc::clone(&lib);
-                                let ev = Arc::clone(&lib.events);
-                                std::thread::Builder::new()
-                                    .name("rescan".into())
-                                    .spawn(move || lib2.rescan(&ev))
-                                    .ok();
+                                scan_soon(&lib);
                             }
                         }
                         Ok(Err(errs)) => {
                             for e in errs {
                                 eprintln!("folder watcher: {e}");
                             }
+                            scan_soon(&lib);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1507,20 +1585,23 @@ impl Library {
                             }
                         }
                     }
-                    if !unwatched.is_empty() && std::time::Instant::now() >= retry_at {
+                    if std::time::Instant::now() >= retry_at {
                         retry_at = std::time::Instant::now() + Duration::from_secs(60);
+                        // When a watched drive goes away Windows ends the watch
+                        // for good, so it is set up again once the drive is back.
+                        for f in lib.folders_paths() {
+                            if !unwatched.contains(&f) && !Path::new(&f).is_dir() {
+                                let _ = debouncer.unwatch(Path::new(&f));
+                                unwatched.push(f);
+                            }
+                        }
                         let before = unwatched.len();
                         unwatched.retain(|p| {
                             debouncer.watch(Path::new(p), notify::RecursiveMode::Recursive).is_err()
                         });
                         if unwatched.len() < before {
                             // A folder came back: pick up what changed while away.
-                            let lib2 = Arc::clone(&lib);
-                            let ev = Arc::clone(&lib.events);
-                            std::thread::Builder::new()
-                                .name("rescan".into())
-                                .spawn(move || lib2.rescan(&ev))
-                                .ok();
+                            scan_soon(&lib);
                         }
                     }
                 }
@@ -1530,13 +1611,19 @@ impl Library {
     }
 }
 
+/// A rescan on its own thread. One that is already running goes round again.
+pub fn scan_soon(lib: &Arc<Library>) {
+    let lib = Arc::clone(lib);
+    let _ = std::thread::Builder::new().name("rescan".into()).spawn(move || lib.rescan(&lib.events));
+}
+
 pub enum WatcherCmd {
     Add(String),
     Remove(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct FileMeta {
+pub struct FileMeta {
     title: String,
     artists_json: String,
     album_artists_json: String,
@@ -2143,6 +2230,129 @@ mod rescan_tests {
         assert_eq!(love, 1);
         let n: i64 = lib.conn.lock().unwrap().query_row("SELECT count(*) FROM tracks", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second of silence as a WAV file.
+    fn wav() -> Vec<u8> {
+        let data = vec![0u8; 16000];
+        let mut b = b"RIFF".to_vec();
+        b.extend((36 + data.len() as u32).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(8000u32.to_le_bytes());
+        b.extend(16000u32.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend(data);
+        b
+    }
+
+    fn scratch(tag: &str) -> (PathBuf, PathBuf, Arc<Library>) {
+        let dir = std::env::temp_dir().join(format!("smp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let music = dir.join("Music");
+        std::fs::create_dir_all(&music).unwrap();
+        let lib = Arc::new(Library::open(&dir.join("t.db"), crate::Events::new()).unwrap());
+        (dir, music, lib)
+    }
+
+    fn count(lib: &Library) -> i64 {
+        lib.conn.lock().unwrap().query_row("SELECT count(*) FROM tracks", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A song first read half-copied gets its length once it is whole, even
+    /// when both reads land in the same second.
+    #[test]
+    fn a_half_copied_song_is_read_again() {
+        let (dir, music, lib) = scratch("half");
+        let song = music.join("Song.wav");
+        std::fs::write(&song, b"RIFF").unwrap();
+        let when = std::fs::metadata(&song).unwrap().modified().unwrap();
+        lib.add_folder(&music.to_string_lossy()).unwrap();
+        lib.rescan(&lib.events);
+        let row = |lib: &Library| -> (i64, f64) {
+            let c = lib.conn.lock().unwrap();
+            c.query_row("SELECT id, duration FROM tracks", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        let (id, len) = row(&lib);
+        assert_eq!(len, 0.0);
+        std::fs::write(&song, wav()).unwrap();
+        std::fs::File::options().write(true).open(&song).unwrap().set_modified(when).unwrap();
+        lib.rescan(&lib.events);
+        assert_eq!(row(&lib).0, id);
+        assert!((row(&lib).1 - 1.0).abs() < 0.05, "length {}", row(&lib).1);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_with_a_dot_in_its_name_counts_as_a_change() {
+        let (dir, music, lib) = scratch("dots");
+        let album = music.join("Dr. Dre - 2001");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("01.wav"), wav()).unwrap();
+        std::fs::write(music.join("cover.jpg"), b"x").unwrap();
+        lib.add_folder(&music.to_string_lossy()).unwrap();
+        lib.rescan(&lib.events);
+        assert!(lib.change_matters(&album));
+        assert!(lib.change_matters(&album.join("01.wav")));
+        assert!(!lib.change_matters(&music.join("cover.jpg")));
+        std::fs::rename(&album, dir.join("gone")).unwrap();
+        assert!(lib.change_matters(&album), "a moved-out album still has rows");
+        assert!(!lib.change_matters(&music.join("half.part")), "a deleted temporary file does not");
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real watcher: an album folder moved in shows up, moved out leaves.
+    #[test]
+    fn the_watcher_follows_a_moved_album() {
+        let (dir, music, lib) = scratch("watch");
+        let album = dir.join("Album [FLAC 24.96]");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("Beyoncé.wav"), wav()).unwrap();
+        lib.add_folder(&music.to_string_lossy()).unwrap();
+        let _watch = Library::start_watcher(Arc::clone(&lib));
+        let until = |want: i64| {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while count(&lib) != want && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(count(&lib), want);
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::rename(&album, music.join("Album [FLAC 24.96]")).unwrap();
+        until(1);
+        std::fs::rename(music.join("Album [FLAC 24.96]"), &album).unwrap();
+        until(0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_files_are_added_where_they_are() {
+        let (dir, music, lib) = scratch("drop");
+        let other = dir.join("Vol. 2");
+        std::fs::create_dir_all(other.join("Disc 1")).unwrap();
+        std::fs::write(other.join("Disc 1").join("a.wav"), wav()).unwrap();
+        std::fs::write(music.join("b.wav"), wav()).unwrap();
+        std::fs::write(music.join("notes.txt"), b"x").unwrap();
+        let drop_all = [other.clone(), music.join("b.wav"), music.join("notes.txt")];
+        let (said, watch) = lib.add_dropped(&drop_all);
+        assert_eq!(watch, vec![other.to_string_lossy().to_string()]);
+        assert_eq!(said["folders"], json!(["Vol. 2"]));
+        assert_eq!((&said["folderSongs"], &said["songs"], &said["skipped"]), (&json!(1), &json!(1), &json!(1)));
+        lib.rescan(&lib.events);
+        assert_eq!(count(&lib), 2, "a song outside the watched folders stays after a rescan");
+        let (again, watch) = lib.add_dropped(&drop_all);
+        assert!(watch.is_empty());
+        assert_eq!((&again["knownFolders"], &again["knownSongs"]), (&json!(1), &json!(1)));
+        assert_eq!(count(&lib), 2);
         drop(lib);
         let _ = std::fs::remove_dir_all(&dir);
     }
