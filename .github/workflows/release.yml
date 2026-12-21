@@ -1,0 +1,53 @@
+# A finished release from a vX.Y.Z tag: built, packaged and published.
+# Nightly tags (vX.Y.0-nightly.*) are left to nightly.yml.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build (like v0.1.11)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !contains(github.ref_name, 'nightly') }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: v
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "ver=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+      - name: Build
+        env:
+          SMP_BUILD_TAG: ${{ steps.v.outputs.tag }}
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version "${{ steps.v.outputs.ver }}"
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.v.outputs.tag }}"
+          $zip = "dist/SeamlessMusicPlayer-${{ steps.v.outputs.ver }}-win64.zip"
+          $notes = "notes/release-${{ steps.v.outputs.ver }}.md"
+          if (Test-Path $notes) {
+            gh release create $tag $zip dist/SHA256SUMS --title "Seamless Music Player ${{ steps.v.outputs.ver }}" --notes-file $notes
+          } else {
+            gh release create $tag $zip dist/SHA256SUMS --title "Seamless Music Player ${{ steps.v.outputs.ver }}" --generate-notes
+          }
