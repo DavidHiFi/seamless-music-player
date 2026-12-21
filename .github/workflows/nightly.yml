@@ -1,0 +1,46 @@
+# A Nightly build from main: a prerelease that is never marked Latest.
+# Stable releases are still cut by hand from a vX.Y.Z tag.
+name: Nightly
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  nightly:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Work out the version
+        id: v
+        shell: pwsh
+        run: |
+          $m = (Select-String -Path Cargo.toml -Pattern '^version = "(\d+)\.(\d+)\.(\d+)"').Matches[0]
+          $tag = "v$($m.Groups[1].Value).$([int]$m.Groups[2].Value + 1).0-nightly.$((Get-Date).ToUniversalTime().ToString('yyyyMMdd')).$env:GITHUB_RUN_NUMBER"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "ver=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+      - name: Build
+        env:
+          SMP_BUILD_TAG: ${{ steps.v.outputs.tag }}
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version "${{ steps.v.outputs.ver }}"
+      - name: Publish the prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.v.outputs.tag }}"
+          $zip = "dist/SeamlessMusicPlayer-${{ steps.v.outputs.ver }}-win64.zip"
+          gh release create $tag $zip dist/SHA256SUMS --prerelease --title "Nightly $tag" --notes "Nightly build of $env:GITHUB_SHA from main. It is not a finished release."

@@ -77,6 +77,7 @@
         <button id="volBtn" class="iconbtn" data-ic="volume" title="Mute" aria-label="Mute"></button>
         <input id="volSlider" class="vol" type="range" min="0" max="100" step="1" value="64" aria-label="Volume" aria-valuetext="64%" title="Volume, 64%">
         <input id="volValue" class="vol-value" type="text" inputmode="numeric" maxlength="4" value="64%" spellcheck="false" autocomplete="off" aria-label="Volume percent" title="Type a volume, 0 to 100">
+        <button id="lyricsBtn" class="iconbtn" data-ic="lyrics" title="Lyrics" aria-label="Lyrics"></button>
         <button id="queueBtn" class="iconbtn" data-ic="list" title="Queue" aria-label="Queue"></button>
         <button id="miniBtn" class="iconbtn" data-ic="mini" title="Mini player" aria-label="Mini player"></button>
       </div>
@@ -103,6 +104,7 @@
     </div>
     <div class="np-lyrics" id="lyricsBox">
       <div class="lyrics-head">
+        <span class="lyrics-title" data-ic="lyrics"></span>
         <span id="lyricsSource" class="dim"></span>
       </div>
       <div id="lyricsScroll" class="lyrics-scroll"></div>

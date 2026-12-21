@@ -115,7 +115,9 @@ async page => {
           case "devices.list": reply([{ id: "d1", name: "Desktop Output (VAIO 1) (VB-Audio Matrix VAIO)", default: true }, { id: "d2", name: "Headphones", default: false }]); break;
           case "app.startup": reply({ ok: true, on: !!(v.args || {}).on }); break;
           case "app.info": reply({ version: "0.1.0", memoryMb: 42 }); break;
-          case "lyrics.get": reply(null); break;
+          case "lyrics.get": reply({ synced: [{ t: 0, text: "First line" }, { t: 4, text: "Second line" }, { t: 9, text: "Third line" }], plain: null, source: "Test" }); break;
+          case "updates.status": reply({ channel: "stable", version: "0.1.0", latest: "", pending: false }); break;
+          case "updates.check": reply({ channel: "stable", version: "0.1.0", latest: "0.1.0", pending: false, message: "You are on the newest version." }); break;
           // __HOLD_PL keeps a playlist edit's answer until __HELD_PL() lets it go
           case "playlists.reorder": if (window.__HOLD_PL) window.__HELD_PL = () => reply({ ok: true }); else reply({ ok: true }); break;
           default: reply({ ok: true });
@@ -297,6 +299,33 @@ async page => {
     await page.evaluate(() => { localStorage.removeItem("smp.colWidths"); });
   } else check("dragging a line resizes the column", false);
 
+  // Right-click a header: size the album column to its text, so nothing is cut off
+  const fit = await page.evaluate(async () => {
+    const cell = document.querySelector('.tbl-head [data-col="album"]');
+    const rowCell = document.querySelector('#page .tbl-row [data-col="album"]');
+    if (!cell || !rowCell) return { missing: true };
+    const before = cell.getBoundingClientRect().width;
+    const from = window.__POSTED.length;
+    cell.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 320, clientY: 120 }));
+    const open = window.__POSTED.slice(from).filter((m) => m.cmd === "popup.open").pop();
+    if (!open) return { noMenu: true };
+    const labels = (open.args.items || []).map((it) => it.label || "");
+    const fitItem = (open.args.items || []).find((it) => /Size this column/.test(it.label || ""));
+    if (!fitItem) return { noItem: true, labels };
+    window.__smp.event("popup.picked", { token: open.args.token, id: fitItem.id });
+    await new Promise((r) => setTimeout(r, 80));
+    const after = cell.getBoundingClientRect().width;
+    const rowAfter = rowCell.getBoundingClientRect().width;
+    const cut = [...document.querySelectorAll('#page .tbl-row [data-col="album"]')]
+      .filter((c) => c.scrollWidth > c.clientWidth + 1).length;
+    const saved = JSON.parse(localStorage.getItem("smp.colWidths") || "{}");
+    return { before, after, rowAfter, cut, saved: saved.album, labels };
+  });
+  check("right-click sizes a column to its text", !fit.missing && !fit.noMenu && !fit.noItem
+    && fit.after > 0 && Math.abs(fit.after - fit.rowAfter) <= 0.5 && fit.cut === 0 && !!fit.saved);
+  if (!fit.missing) results["fit width"] = `${Math.round(fit.before || 0)} -> ${Math.round(fit.after || 0)} (row ${Math.round(fit.rowAfter || 0)}, cut ${fit.cut})`;
+  await page.evaluate(() => { localStorage.removeItem("smp.colWidths"); });
+
   // Now playing page, with visualizer bars
   await page.evaluate(() => {
     window.__smp.event("viz", { bars: Array.from({ length: 28 }, (_, i) => 0.2 + 0.8 * Math.abs(Math.sin(i * 0.9))) });
@@ -308,6 +337,23 @@ async page => {
   check("big artwork gets its source", await page.evaluate(() => {
     const a = document.querySelector("#npArtBig");
     return a && a.getAttribute("src") && a.complete && a.naturalWidth > 0;
+  }));
+  check("the lyrics button opens the words", await page.evaluate(async () => {
+    closeNp();
+    const btn = document.querySelector("#lyricsBtn");
+    if (!btn) return false;
+    btn.click();
+    await new Promise((r) => setTimeout(r, 800));
+    return !document.querySelector("#npPage").classList.contains("hidden")
+      && !!document.querySelector("#lyricsScroll .lyric-line.now");
+  }));
+  check("clicking a lyric asks to jump there", await page.evaluate(async () => {
+    const from = window.__POSTED.length;
+    const line = document.querySelector("#lyricsScroll .lyric-line");
+    if (!line) return false;
+    line.click();
+    await new Promise((r) => setTimeout(r, 80));
+    return window.__POSTED.slice(from).some((m) => m.cmd === "player.seek");
   }));
   await page.evaluate(() => closeNp());
 

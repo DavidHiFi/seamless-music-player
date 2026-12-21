@@ -7,6 +7,7 @@
 
 mod audio;
 mod discord;
+mod update;
 mod filetypes;
 mod instance;
 mod library;
@@ -673,6 +674,13 @@ fn dispatch(app: &App, id: u64, cmd: &str, args: &Value) -> Option<Result<Value,
             "version": env!("CARGO_PKG_VERSION"),
             "memoryMb": memory_mb(),
         }))),
+        // ---- updates ----
+        "updates.status" => Some(Ok(update::status(&app.settings.settings.lock().unwrap()))),
+        "updates.check" => {
+            let now = app.settings.settings.lock().unwrap().clone();
+            // GitHub is asked on this worker thread; the window never waits.
+            Some(Ok(update::check(&now)))
+        }
         _ => Some(Err(format!("unknown command: {cmd}"))),
     }
 }
@@ -1078,6 +1086,8 @@ fn main() {
     }
 
     library::ensure_app_dirs();
+    // A checked update goes in before anything opens; the next start runs it.
+    update::apply_staged_on_start();
     let settings = Arc::new(SettingsFile::load(settings::settings_path()));
     net::set_api_base(&settings.settings.lock().unwrap().slskd_url);
     net::set_yt_dlp_path(settings.settings.lock().unwrap().yt_dlp_path.as_deref());

@@ -76,6 +76,7 @@ const ICONS = {
   info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r="1" fill="currentColor" stroke="none"/>',
   warning: '<path d="M12 4 21 19.5H3L12 4Z"/><path d="M12 10v4.5"/><circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5.5l3.5 2"/>',
+  lyrics: '<path d="M4 6h9"/><path d="M4 10.5h7"/><path d="M4 15h5"/><path d="M16.5 17.5V7l4.5-1v10.5"/><circle cx="14.5" cy="17.5" r="2"/><circle cx="19" cy="16.5" r="2"/>',
 };
 function icon(name, cls) {
   return `<span class="ic ${cls || ""}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.info}</svg></span>`;
@@ -1077,6 +1078,49 @@ async function screenSongs(root, token) {
     if (colWidths[c]) elCell.style.flex = `0 0 ${colWidths[c]}px`;
   };
   const header = el("div", "tbl-head");
+  /* Right-click a header: size one column, or every column, to its text.
+     Text is measured with the cell's own font, plus its padding, so the
+     value fits the longest label or row value without being cut off. */
+  const measureText = (node, text) => {
+    const cs = getComputedStyle(node);
+    const canvas = measureText.canvas || (measureText.canvas = document.createElement("canvas"));
+    const ctx = canvas.getContext("2d");
+    ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    return ctx.measureText(text || "").width
+      + (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  };
+  const measureCol = (cell) => {
+    const c = cell.dataset.col;
+    if (c === "art") return 34;
+    const label = cell.querySelector(".h-label");
+    let w = label ? measureText(cell, label.textContent) : 0;
+    const sample = document.querySelector(`#page .tbl-row > [data-col="${c}"]`);
+    if (sample) w = Math.max(w, measureText(sample, sample.textContent.trim()));
+    if (cell.querySelector(".arrow")) w += 20;
+    return Math.max(COL_MIN[c] || 44, Math.ceil(w) + 6);
+  };
+  const sizeCol = (c, w) => {
+    colWidths[c] = w;
+    const flex = c === "art" ? `0 0 ${Math.max(34, w)}px` : `0 0 ${w}px`;
+    document.querySelectorAll(`#page .tbl-head > [data-col="${c}"], #page .tbl-row > [data-col="${c}"]`)
+      .forEach((cell) => { cell.style.flex = flex; });
+  };
+  const sizeAllCols = () => {
+    [...header.children].forEach((cell) => sizeCol(cell.dataset.col, measureCol(cell)));
+    saveColWidths(colWidths);
+  };
+  const headerMenu = (d, x, y) => showMenu([
+    { label: "Size this column to text", fn: () => { sizeCol(d.dataset.col, measureCol(d)); saveColWidths(colWidths); } },
+    { label: "Size all columns to text", fn: sizeAllCols },
+    "sep",
+    { label: "Reset all column widths", fn: () => {
+      for (const k of Object.keys(colWidths)) delete colWidths[k];
+      saveColWidths(colWidths);
+      document.querySelectorAll('#page [data-col]').forEach((cell) => {
+        cell.style.flex = cell.dataset.col === "art" ? "0 0 34px" : "";
+      });
+    } },
+  ], x, y);
   const headMap = {};
   S.songsCols.forEach((c) => {
     const d = el("div");
@@ -1143,6 +1187,11 @@ async function screenSongs(root, token) {
       grip.addEventListener("pointercancel", onUp);
     });
     d.appendChild(grip);
+    d.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      headerMenu(d, e.clientX, e.clientY);
+    });
     header.appendChild(d);
   });
 
@@ -1152,6 +1201,8 @@ async function screenSongs(root, token) {
   scroll.append(spacer, layer);
   root.className = "page noscroll";
   root.append(tools, header, scroll);
+  // The header follows the rows sideways once the columns are wider than the page.
+  scroll.addEventListener("scroll", () => { header.scrollLeft = scroll.scrollLeft; });
 
   const first = await ensureSongs(0, 80, token);
   if (token !== S.renderToken) return;
@@ -2517,6 +2568,7 @@ async function screenSettings(root, token) {
   const sh = sec("sharing", "stream", "Sharing", "Last.fm, ListenBrainz and Discord. Nothing is sent until you turn it on.");
   const kb = sec("keyboard", "list", "Keyboard", "Control playback without reaching for the mouse. Shortcuts never fire while you type in a box.");
   const wi = sec("window", "winmax", "Window and tray", "What happens when you close, minimise or start the computer.");
+  const up = sec("updates", "download", "Updates", "Stable is the finished app. Nightly is the newest build, which can change every day.");
   const ab = sec("about", "info", "About", "Which version this is and how much memory it uses.");
   const ap0 = st.appearance || {};
   const b = st.behaviour || {};
@@ -2758,6 +2810,39 @@ async function screenSettings(root, token) {
   wi.appendChild(srow("Start hidden", "Open in the tray instead of on screen", mkToggle(() => !!st.start_hidden, (v) => setSetting("start_hidden", v))));
   wi.appendChild(srow("Close to the tray", "The close button hides the window and music keeps playing", mkToggle(() => !!st.close_to_tray, (v) => setSetting("close_to_tray", v))));
   wi.appendChild(srow("Minimise to the tray", "Minimising hides the window instead of leaving it on the taskbar", mkToggle(() => !!st.minimize_to_tray, (v) => setSetting("minimize_to_tray", v))));
+
+  /* updates */
+  const u = st.updates || (st.updates = {});
+  const upLine = el("span", "sctl update-line", "");
+  const paintUpdate = (r) => {
+    if (!r) { upLine.textContent = ""; return; }
+    const ch = r.channel === "nightly" ? "Nightly" : "Stable";
+    let text = ch + " " + (r.version || "");
+    if (r.latest && r.latest !== r.version) text += " → " + r.latest;
+    if (r.pending) text += " · ready on next open";
+    if (r.message) text += " · " + r.message;
+    upLine.textContent = text;
+  };
+  IPC.call("updates.status").then(paintUpdate).catch(() => {});
+  const checkBtn = el("button", "btn small", "Check for updates");
+  checkBtn.addEventListener("click", () => {
+    checkBtn.disabled = true;
+    checkBtn.textContent = "Checking…";
+    IPC.call("updates.check").then((r) => {
+      paintUpdate(r);
+      if (r && r.message) toast(r.pending ? "ok" : "info", "Updates", r.message);
+    }).catch(() => toast("error", "Updates", "The check did not finish. Try again in a moment.")).then(() => {
+      checkBtn.disabled = false;
+      checkBtn.textContent = "Check for updates";
+    });
+  });
+  up.appendChild(srow("Version", "The build you are running now", upLine));
+  up.appendChild(srow("Update channel", "Stable is finished releases. Nightly is the newest build, and can change every day", mkCombo(
+    [{ label: "Stable", value: "stable" }, { label: "Nightly", value: "nightly" }],
+    () => (u.channel === "nightly" ? "nightly" : "stable"),
+    (v) => { u.channel = v; setSetting("updates.channel", v); IPC.call("updates.status").then(paintUpdate); },
+    160)));
+  up.appendChild(srow("Check now", "Downloads the newest build on your channel and installs it the next time the app opens", checkBtn));
 
   /* listening and sharing */
   sh.appendChild(srow("Send listens to Last.fm", "Uses the saved Last.fm session", mkToggle(() => b.scrobbleLastfm ?? b.scrobble ?? false, (v) => setSetting("behaviour.scrobbleLastfm", v))));
@@ -3285,6 +3370,14 @@ function closeNp() {
   stopViz();
   closePop($("#npPage"), "centre");
 }
+/* The lyrics button on the playback bar: open the large view on the words. */
+function openLyrics() {
+  if (!S.player.track) { toast("info", "Nothing playing", "Play a song and its lyrics show here."); return; }
+  if (!S.np) openNp();
+  else { loadLyrics(); }
+  const box = $("#lyricsScroll");
+  if (box) box.scrollTop = 0;
+}
 function updateNpInfo() {
   const t = S.player.track;
   $("#npTitle2").textContent = t ? t.title : "Nothing playing";
@@ -3664,6 +3757,7 @@ function wireControls() {
   $("#sleepBtn").addEventListener("click", (e) => { const r = e.currentTarget.getBoundingClientRect(); sleepMenu(r.left, r.top - 8); });
   $("#speedBtn").addEventListener("click", (e) => { const r = e.currentTarget.getBoundingClientRect(); speedMenu(r.left, r.top - 8); });
   $("#queueBtn").addEventListener("click", () => toggleQueue());
+  $("#lyricsBtn").addEventListener("click", openLyrics);
   $("#miniBtn").addEventListener("click", () => toggleMini(true));
   $("#npArt").addEventListener("click", () => { if (S.player.track) openNp(); });
   $("#npTitle").addEventListener("click", () => { const t = S.player.track; if (t) nav("artist", { name: (t.artists || [])[0] }); });

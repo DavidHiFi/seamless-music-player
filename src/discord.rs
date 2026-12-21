@@ -120,7 +120,12 @@ impl Discord {
                         "args": { "pid": std::process::id(), "activity": presence },
                         "nonce": nonce,
                     });
-                    if connection.send(payload, 1).is_ok() && connection.recv().is_ok() {
+                    // A reply with an error code (opcode 2, or a code in data) is
+                    // not success: drop the pipe and try again rather than
+                    // keeping a dead status.
+                    let accepted = connection.send(payload, 1).is_ok()
+                        && matches!(connection.recv(), Ok((1, reply)) if reply["data"]["code"].is_null());
+                    if accepted {
                         sent = Some((signature, Instant::now(), start));
                     } else {
                         client = None;

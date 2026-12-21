@@ -910,6 +910,8 @@ body:has(#page:focus-visible)::after {
 }
 .srow:hover::after, .srow:has(:focus-visible)::after, .eq-bands:hover::after, .eq-bands:has(:focus-visible)::after { opacity: 1; }
 .srow[hidden] { display: none; }
+/* the update line can be long (channel, version, message): one tidy row */
+.update-line { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sub1); font-size: 11px; }
 .srow .slabel { min-width: 0; }
 .srow .slabel .name { font-size: 13px; }
 .srow .slabel .why { color: var(--ov1); font-size: 11px; margin-top: 2px; }
@@ -1032,8 +1034,10 @@ body:has(#page:focus-visible)::after {
   transition: transform 150ms ease-out;
 }
 .swatch:hover, .swatch:focus-visible { background: var(--sw) padding-box, var(--grad) border-box; }
-.swatch.on:focus-visible { box-shadow: inset 0 0 0 2px var(--base), inset 0 0 0 4px var(--s2); }
-.swatch.on { background: var(--sw) padding-box, var(--grad) border-box; box-shadow: inset 0 0 0 2px var(--base), inset 0 0 0 4px var(--s2); }
+/* The selected chip wears a real 2px base gap and a 2px s2 ring outside it,
+   never an inset shadow (owner's settings-control rule). */
+.swatch.on:focus-visible { box-shadow: 0 0 0 2px var(--base), 0 0 0 4px var(--s2); }
+.swatch.on { background: var(--sw) padding-box, var(--grad) border-box; box-shadow: 0 0 0 2px var(--base), 0 0 0 4px var(--s2); }
 .hexfield { gap: 8px; }
 .hexchip {
   width: 24px; height: 24px; border-radius: 8px; flex: none;
@@ -1519,37 +1523,45 @@ body:has(#page:focus-visible)::after {
   flex: 1; min-width: 0;
   display: flex; flex-direction: column;
   border-radius: 14px;
-  padding: 12px 16px;
+  padding: 12px 20px;
   overflow: hidden;
   /* an inner dock over the blurred cover: dark enough that the cover never reads through the words */
   background: rgba(17, 17, 27, 0.72);
 }
-.lyrics-head { display: flex; align-items: center; gap: 8px; font-size: 11px; padding-bottom: 6px; }
+.lyrics-head { display: flex; align-items: center; gap: 8px; font-size: 11px; padding-bottom: 6px; color: var(--ov2); }
+.lyrics-title { display: inline-flex; color: var(--mauve); }
+.lyrics-title .ic, .lyrics-title svg { width: 15px; height: 15px; }
 .lyrics-scroll {
   flex: 1; min-height: 0;
   overflow-y: auto;
-  padding: 30% 4px 30%;
+  padding: 34% 4px 34%;
   scroll-behavior: smooth;
   user-select: text;
   -webkit-user-select: text;
+  scrollbar-width: none;
+  /* the words fade into the glass at the top and bottom, like a streaming app */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12%, #000 88%, transparent 100%);
+          mask-image: linear-gradient(to bottom, transparent 0, #000 12%, #000 88%, transparent 100%);
 }
+.lyrics-scroll::-webkit-scrollbar { width: 0; }
 .lyric-line {
-  padding: 6px 10px;
-  border-radius: 8px;
-  font-size: 15px; line-height: 1.7;
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 16px; line-height: 1.65;
+  text-align: center;
   color: var(--ov1);
   white-space: pre-wrap;
-  transition: color 150ms ease-out;
+  cursor: pointer;
+  transition: color 180ms ease-out, opacity 180ms ease-out, font-size 180ms ease-out;
 }
-.lyric-line.past { color: var(--ov1); opacity: 0.6; }
-.lyric-line.now {
-  color: var(--text);
-  font-weight: 600;
-}
-.lyric-line { cursor: pointer; }
-.lyric-line:hover { color: var(--text); opacity: 1; }
+.lyric-line.past { color: var(--ov1); opacity: 0.45; }
 .lyric-line.upcoming { color: var(--sub1); }
-.lyrics-plain { white-space: pre-wrap; line-height: 2; color: var(--sub1); font-size: 14px; user-select: text; -webkit-user-select: text; }
+.lyric-line.now {
+  font-size: 20px; font-weight: 700;
+  background: var(--grad-90); -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.lyric-line:not(.now):hover { color: var(--text); opacity: 1; }
+.lyrics-plain { white-space: pre-wrap; line-height: 2; color: var(--sub1); font-size: 14px; text-align: center; user-select: text; -webkit-user-select: text; }
 
 .np-viz {
   position: absolute; z-index: 3;

@@ -394,7 +394,7 @@ impl Settings {
 }
 
 /// Groups the settings screen keeps its own switches under.
-const PAGE_GROUPS: &[&str] = &["appearance", "behaviour", "eq", "online", "advanced", "motion"];
+const PAGE_GROUPS: &[&str] = &["appearance", "behaviour", "eq", "online", "advanced", "motion", "updates"];
 
 /// Never sent to the page: tokens, sessions and the Last.fm app key pair.
 const SECRET_KEYS: &[&str] = &[
