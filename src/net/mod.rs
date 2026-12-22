@@ -143,6 +143,7 @@ fn request(method: &str, route: &str, body: Option<&Value>, token: &str) -> Resu
     let mut req = match method {
         "GET" => agent.get(&url),
         "POST" => agent.post(&url),
+        "PUT" => agent.put(&url),
         "DELETE" => agent.delete(&url),
         other => return Err(format!("unknown method {other}")),
     };
@@ -253,6 +254,23 @@ pub fn spawn_hidden(program: &str, args: &[String]) -> std::io::Result<std::proc
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
+}
+
+/// End a hidden child and everything it started. yt-dlp.exe is a small
+/// starter that runs the real one as its child, so ending only the first left
+/// the download going.
+pub fn end_tree(child: &mut std::process::Child) {
+    use std::os::windows::process::CommandExt;
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 // ---- name parsing, ported from music-search.service.ts ----

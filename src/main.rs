@@ -1165,6 +1165,7 @@ fn main() {
         )),
         watcher,
     });
+    online::sweep_leftovers();
     app.online.start_covers();
 
     // The one-time Dopamine import, when this library is still empty (step 3).

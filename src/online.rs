@@ -213,7 +213,11 @@ struct Job {
     youtube_err_reader: Option<std::thread::JoinHandle<()>>,
     youtube_path: Option<String>,
     youtube_error: Option<String>,
-    youtube_id: Option<String>,
+    /// This job's own folder in the play cache. yt-dlp works only in here, so
+    /// it can never write over a song that is open in the player.
+    folder: Option<PathBuf>,
+    /// A fresh play copy of the same video: a download copies it.
+    ready: Option<PathBuf>,
     target: Option<PathBuf>,
 }
 
@@ -706,6 +710,25 @@ fn album_rank(free_slot: bool, lossless: bool, files: usize) -> f64 {
     free_slot as i32 as f64 * 100.0 + lossless as i32 as f64 * 10.0 + (files.min(30) as f64) / 10.0
 }
 
+/// Drop a search from slskd. One that is still running is stopped first and
+/// given time to save itself: deleted too early, slskd logs a database error.
+fn end_search(slskd: &net::Slskd, id: &str) {
+    let route = format!("/searches/{id}");
+    let running = || {
+        slskd.api("GET", &route, None).is_ok_and(|s| !s["state"].as_str().unwrap_or("").contains("Completed"))
+    };
+    if running() {
+        let _ = slskd.api("PUT", &route, None);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !running() {
+                break;
+            }
+        }
+    }
+    let _ = slskd.api("DELETE", &route, None);
+}
+
 /// The slskd peer side of a search: post it, collect responses while they
 /// arrive, rank them, push them out.
 fn peers_loop(
@@ -770,7 +793,7 @@ fn peers_loop(
             break;
         }
     }
-    let _ = slskd.api("DELETE", &format!("/searches/{created}"), None);
+    end_search(&slskd, &created);
     if alive() {
         let mut g = inner.lock().unwrap();
         g.results.searching_peers = false;
@@ -825,8 +848,7 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
     }
     // A newer search ends this one's yt-dlp copy instead of letting it run on.
     if let Some(mut old) = search_child().lock().unwrap().replace(child) {
-        let _ = old.kill();
-        let _ = old.wait();
+        net::end_tree(&mut old);
     }
     let mut out = BufReader::new(stdout);
     let mut line = String::new();
@@ -899,13 +921,9 @@ fn play_now(paths: &[PathBuf], result_id: &str) {
 impl Online {
     /// Stream now: play the result as soon as a copy is in the cache folder.
     pub fn stream(&self, rid: &str) -> Value {
-        let cached = self.inner.lock().unwrap().cached.get(rid).cloned();
-        if let Some((path, at)) = cached {
-            let path = PathBuf::from(path);
-            if path.exists() && now_ms().saturating_sub(at) < CACHE_LIFE_MS {
-                play_now(&[path], rid);
-                return json!({ "ok": true, "started": true });
-            }
+        if let Some(path) = self.cached_copy(rid) {
+            play_now(&[path], rid);
+            return json!({ "ok": true, "started": true });
         }
         let res = match self.inner.lock().unwrap().by_key.get(rid).cloned() {
             Some(r) => r,
@@ -940,9 +958,20 @@ impl Online {
         }
     }
 
+    /// The play copy of a result, while it is still there and fresh.
+    fn cached_copy(&self, rid: &str) -> Option<PathBuf> {
+        let (path, at) = self.inner.lock().unwrap().cached.get(rid).cloned()?;
+        let path = PathBuf::from(path);
+        (path.is_file() && now_ms().saturating_sub(at) < CACHE_LIFE_MS).then_some(path)
+    }
+
     /// Fetch a result into the cache and add it to the queue (or play it next)
     /// instead of playing it now.
     pub fn queue(&self, rid: &str, next: bool) -> Value {
+        if let Some(path) = self.cached_copy(rid) {
+            play_or_queue(&[path], rid, if next { "next" } else { "queue" });
+            return json!({ "ok": true, "started": true });
+        }
         let res = match self.inner.lock().unwrap().by_key.get(rid).cloned() {
             Some(r) => r,
             None => return json!({ "ok": false, "error": "The result is gone. Search again." }),
@@ -994,8 +1023,7 @@ impl Online {
         self.run.fetch_add(1, Ordering::SeqCst);
         if let Some(c) = search_child().lock().unwrap().take() {
             let mut c = c;
-            let _ = c.kill();
-            let _ = c.wait();
+            net::end_tree(&mut c);
         }
     }
 
@@ -1035,6 +1063,9 @@ impl Online {
         if let Some(t) = &target {
             let _ = std::fs::create_dir_all(t);
         }
+        // Only for a YouTube pick: a YouTube stand-in for a Soulseek song is
+        // fine to play, but a download still tries the real copy first.
+        let ready = if mode == "keep" && youtube_url.is_some() { self.cached_copy(rid) } else { None };
         let files: Vec<AlbumFile> = res["files"]
             .as_array()
             .map(|a| a.iter().cloned().map(AlbumFile::new).collect())
@@ -1073,7 +1104,8 @@ impl Online {
             youtube_err_reader: None,
             youtube_path: None,
             youtube_error: None,
-            youtube_id: None,
+            folder: None,
+            ready,
             target,
         };
         self.inner.lock().unwrap().jobs.insert(rid.to_string(), job);
@@ -1149,7 +1181,11 @@ fn job_loop(
                 }
                 let mut j = g.jobs.remove(key).unwrap();
                 if j.active {
-                    if j.youtube_started {
+                    if let Some(ready) = j.ready.take() {
+                        // Already fetched to play: copy it, the player may have it open.
+                        // A copy that fails is fetched again on the next tick.
+                        copy_ready(&mut j, &ready);
+                    } else if j.youtube_started {
                         tick_youtube(&mut j, now);
                     } else if j.sources.is_empty() && j.files.is_empty() {
                         // No peer sources at all: YouTube it is.
@@ -1162,6 +1198,10 @@ fn job_loop(
                     progress.push(j.to_json());
                     g.jobs.insert(key.clone(), j);
                 } else {
+                    // Only a play copy lives on in the job's folder.
+                    if j.mode == "keep" || j.failed {
+                        remove_job_folder(&j);
+                    }
                     done_keys.push(key.clone());
                     if j.mode == "keep" && !j.failed {
                         kept.extend(j.paths.iter().map(PathBuf::from));
@@ -1186,7 +1226,11 @@ fn job_loop(
             g.cached.retain(|_, (path, at)| {
                 let fresh = now.saturating_sub(*at) < CACHE_LIFE_MS;
                 if !fresh && Path::new(path).is_file() && path_is_under(Path::new(path), &cache) {
-                    let _ = std::fs::remove_file(path);
+                    let _ = std::fs::remove_file(&*path);
+                    // Its own folder goes too; one that still holds files stays.
+                    if let Some(folder) = Path::new(path).parent().filter(|f| *f != youtube_cache()) {
+                        let _ = std::fs::remove_dir(folder);
+                    }
                 }
                 fresh
             });
@@ -1213,29 +1257,67 @@ fn job_loop(
     }
 }
 
-/// Delete what a stopped job left behind: its partial media file and
-/// thumbnail in the slskd incomplete folder, matched by the job title.
+/// Delete what a stopped job left behind.
 fn clean_partial(j: &Job) {
     clean_peer_partials(j);
-    let (_, incomplete) = net::Slskd::read_folders();
-    let wanted = j.title.to_lowercase();
-    let vid = j.youtube_id.clone().unwrap_or_default();
-    if wanted.is_empty() && vid.is_empty() {
+    remove_job_folder(j);
+}
+
+fn youtube_cache() -> PathBuf {
+    crate::settings::app_dir().join("cache").join("YouTube")
+}
+
+/// A new folder no other job uses. The name is short: song titles are long
+/// and the whole path has a limit.
+fn new_job_folder(cache: &Path) -> std::io::Result<PathBuf> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let folder = cache.join(format!("{:x}-{:x}", now_ms(), SEQ.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+/// A yt-dlp or ffmpeg copy that was just ended can hold its file a moment
+/// longer, so this tries again off the calling thread.
+fn remove_job_folder(j: &Job) {
+    let Some(folder) = j.folder.clone() else { return };
+    if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
         return;
     }
-    if let Ok(rd) = std::fs::read_dir(&incomplete) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            let ours = (!wanted.is_empty() && name.starts_with(&wanted))
-                || (!vid.is_empty() && name.contains(&vid));
-            let junk = [".part", ".ytdl", ".webp", ".jpg", ".m4a", ".opus", ".webm"]
-                .iter()
-                .any(|x| name.ends_with(x));
-            if ours && junk {
-                let _ = std::fs::remove_file(e.path());
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(500));
+            if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                return;
             }
         }
+    });
+}
+
+/// Half-made files from downloads that never ended. Finished songs stay: the
+/// saved queue may still name them.
+pub fn sweep_leftovers() {
+    sweep_folder(&youtube_cache(), true);
+}
+
+fn sweep_folder(folder: &Path, top: bool) {
+    let Ok(rd) = std::fs::read_dir(folder) else { return };
+    for e in rd.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            if top {
+                sweep_folder(&e.path(), false);
+                let _ = std::fs::remove_dir(e.path()); // only when empty
+            }
+        } else if is_leftover(&e.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
+}
+
+fn is_leftover(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let half = name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".temp"));
+    half || [".part", ".ytdl", ".webp", ".jpg", ".png"].iter().any(|x| name.ends_with(x))
 }
 
 /// Delete the half-fetched peer files of a job from the slskd incomplete folder.
@@ -1273,9 +1355,7 @@ fn stop_job(j: &mut Job, slskd: Option<&net::Slskd>) {
         f.problem = "Stopped.".into();
     }
     if let Some(c) = j.child.take() {
-        let mut c = c.lock().unwrap();
-        let _ = c.kill();
-        let _ = c.wait();
+        net::end_tree(&mut c.lock().unwrap());
     }
     if let Some(slskd) = slskd {
         for attempt in &j.tries {
@@ -1301,20 +1381,7 @@ fn search_child() -> &'static Mutex<Option<std::process::Child>> {
     C.get_or_init(|| Mutex::new(None))
 }
 
-/// Start the hidden yt-dlp child for a job's YouTube fallback.
-fn start_youtube(j: &mut Job) {
-    j.youtube_started = true;
-    j.last_progress_at = now_ms();
-    j.label = if j.youtube_url.is_some() || j.sources.is_empty() {
-        "Getting it from YouTube".to_string()
-    } else {
-        "Also trying YouTube".to_string()
-    };
-    let cache = crate::settings::app_dir().join("cache").join("YouTube");
-    let _ = std::fs::create_dir_all(&cache);
-    let folders = net::Slskd::read_folders();
-    let incomplete = folders.1;
-    let target = j.youtube_url.clone().unwrap_or_else(|| format!("ytsearch1:{}", j.query));
+fn youtube_args(folder: &Path, target: String) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--no-playlist".into(),
         "--no-simulate".into(),
@@ -1328,8 +1395,6 @@ fn start_youtube(j: &mut Job) {
         "download:enh %(progress._percent_str)s".into(),
         "--print".into(),
         "after_move:enhpath %(filepath)s".into(),
-        "--print".into(),
-        "before_dl:enhid %(id)s".into(),
         // m4a, because phones cannot play opus from the cache.
         "-f".into(),
         "bestaudio[ext=m4a]/bestaudio".into(),
@@ -1338,9 +1403,7 @@ fn start_youtube(j: &mut Job) {
         "m4a".into(),
         "--embed-metadata".into(),
         "-P".into(),
-        cache.to_string_lossy().to_string(),
-        "-P".into(),
-        format!("temp:{incomplete}"),
+        folder.to_string_lossy().to_string(),
         "-o".into(),
         "%(title)s.%(ext)s".into(),
         target,
@@ -1348,6 +1411,31 @@ fn start_youtube(j: &mut Job) {
     if let Some(loc) = net::ffmpeg_location() {
         args.splice(args.len() - 1..args.len() - 1, ["--ffmpeg-location".into(), loc]);
     }
+    args
+}
+
+/// Start the hidden yt-dlp child for a job's YouTube fallback.
+fn start_youtube(j: &mut Job) {
+    j.youtube_started = true;
+    j.last_progress_at = now_ms();
+    j.label = if j.youtube_url.is_some() || j.sources.is_empty() {
+        "Getting it from YouTube".to_string()
+    } else {
+        "Also trying YouTube".to_string()
+    };
+    let folder = match new_job_folder(&youtube_cache()) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("online: no folder for the download: {e}");
+            j.active = false;
+            j.failed = true;
+            j.label = "The download folder could not be made".into();
+            return;
+        }
+    };
+    j.folder = Some(folder.clone());
+    let target = j.youtube_url.clone().unwrap_or_else(|| format!("ytsearch1:{}", j.query));
+    let args = youtube_args(&folder, target);
     match net::spawn_hidden(&net::yt_dlp_path(), &args) {
         Ok(mut child) => {
             let lines = Arc::clone(&j.lines);
@@ -1386,6 +1474,28 @@ fn start_youtube(j: &mut Job) {
     }
 }
 
+/// yt-dlp's error in plain words. The raw line names files and codes, so it
+/// only goes to the error output.
+fn youtube_problem(raw: &str) -> &'static str {
+    let e = raw.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    if has(&["no space left", "winerror 112", "not enough space"]) {
+        "The disk is full, so the song could not be saved"
+    } else if has(&["winerror", "access is denied", "permission denied", "unable to rename"]) {
+        "Windows would not let the song be saved. Try again in a moment."
+    } else if has(&["not a bot", "http error 429", "http error 403"]) {
+        "YouTube is refusing downloads right now. Try again later."
+    } else if has(&["confirm your age", "age-restricted"]) {
+        "YouTube wants a signed-in adult for this video. Pick another result."
+    } else if has(&["private video", "video unavailable", "not available", "been removed", "members-only"]) {
+        "This video is not available. Pick another result."
+    } else if has(&["getaddrinfo", "timed out", "connection", "unable to download"]) {
+        "YouTube could not be reached. Check the internet connection."
+    } else {
+        "YouTube could not give this song. Try again or pick another result."
+    }
+}
+
 /// Read the YouTube child's progress lines; finish the job when it lands.
 fn tick_youtube(j: &mut Job, now: u128) {
     let Some(child) = &j.child else { return };
@@ -1412,8 +1522,6 @@ fn tick_youtube(j: &mut Job, now: u128) {
         } else if let Some(path) = l.strip_prefix("enhpath ") {
             j.youtube_path = Some(path.trim().to_string());
             j.last_progress_at = now;
-        } else if let Some(id) = l.strip_prefix("enhid ") {
-            j.youtube_id = Some(id.trim().to_string());
         } else if let Some(e) = l.strip_prefix("enherr ") {
             j.youtube_error = Some(e.trim().to_string());
         }
@@ -1424,7 +1532,7 @@ fn tick_youtube(j: &mut Job, now: u128) {
     if done || stalled {
         j.active = false;
         if let Some(c) = &j.child {
-            let _ = c.lock().unwrap().kill();
+            net::end_tree(&mut c.lock().unwrap());
         }
         if stalled {
             j.failed = true;
@@ -1435,9 +1543,8 @@ fn tick_youtube(j: &mut Job, now: u128) {
             j.failed = true;
             j.label = match &j.youtube_error {
                 Some(e) => {
-                    let e = e.strip_prefix("ERROR: ").unwrap_or(e);
-                    let e: String = e.chars().take(160).collect();
-                    format!("YouTube: {e}")
+                    eprintln!("online: yt-dlp: {e}");
+                    youtube_problem(e).into()
                 }
                 None if ok => "Nothing came back from YouTube".into(),
                 None => "YouTube download failed".into(),
@@ -1701,10 +1808,42 @@ fn hand_over(j: &mut Job, paths: &[PathBuf]) -> Vec<PathBuf> {
 /// Move one file into a folder and say where it landed. None when it could not be.
 fn move_into(src: &Path, target: &Path) -> Option<PathBuf> {
     let name = src.file_name()?;
-    let mut dest = target.join(name);
-    if src == dest {
-        return Some(dest);
+    if src == target.join(name) {
+        return Some(src.to_path_buf());
     }
+    let dest = free_name(name, target)?;
+    if std::fs::rename(src, &dest).is_err() {
+        copy_whole(src, &dest)?;
+        let _ = std::fs::remove_file(src);
+    }
+    Some(dest)
+}
+
+/// Save a play copy as a download. The play copy itself stays where it is.
+fn copy_ready(j: &mut Job, src: &Path) {
+    let Some(target) = j.target.clone() else { return };
+    let _ = std::fs::create_dir_all(&target);
+    let dest = src.file_name().and_then(|name| free_name(name, &target)).and_then(|d| copy_whole(src, &d).map(|_| d));
+    if let Some(dest) = dest {
+        j.percent = 100;
+        j.active = false;
+        j.paths = vec![dest.to_string_lossy().into_owned()];
+    }
+}
+
+/// Copy a file; a copy that breaks off leaves nothing behind.
+fn copy_whole(src: &Path, dest: &Path) -> Option<()> {
+    if let Err(e) = std::fs::copy(src, dest) {
+        eprintln!("online: could not copy to {}: {e}", dest.display());
+        let _ = std::fs::remove_file(dest);
+        return None;
+    }
+    Some(())
+}
+
+/// Where a file can go in a folder without replacing one.
+fn free_name(name: &std::ffi::OsStr, target: &Path) -> Option<PathBuf> {
+    let mut dest = target.join(name);
     // Never overwrite an existing library file: song (2).m4a instead.
     if dest.exists() {
         let stem = Path::new(name).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
@@ -1712,10 +1851,6 @@ fn move_into(src: &Path, target: &Path) -> Option<PathBuf> {
         dest = (2..100)
             .map(|n| target.join(if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") }))
             .find(|cand| !cand.exists())?;
-    }
-    if std::fs::rename(src, &dest).is_err() {
-        std::fs::copy(src, &dest).ok()?;
-        let _ = std::fs::remove_file(src);
     }
     Some(dest)
 }
@@ -1903,7 +2038,8 @@ mod tests {
             youtube_err_reader: None,
             youtube_path: None,
             youtube_error: None,
-            youtube_id: None,
+            folder: None,
+            ready: None,
             target: None,
         }
     }
@@ -2105,5 +2241,128 @@ mod tests {
         assert_eq!((tags.track, tags.year), (Some(3), Some(1994)));
         let bare = wanted_tags(&json!({ "title": "Song", "artist": "Artist", "album": "", "sources": res["sources"] }));
         assert_eq!((bare.track, bare.year), (None, None));
+    }
+
+    fn youtube_job(folder: &Path, target: &Path) -> Job {
+        let mut j = album_job(Vec::new());
+        j.folder = Some(folder.to_path_buf());
+        j.target = Some(target.to_path_buf());
+        j
+    }
+
+    #[test]
+    fn a_song_that_is_playing_can_be_downloaded() {
+        let dir = scratch("ready");
+        let (cache, target) = (dir.join("cache"), dir.join("Downloads"));
+        std::fs::create_dir_all(&cache).unwrap();
+        let song = cache.join("Song.m4a");
+        std::fs::write(&song, b"music").unwrap();
+        let playing = std::fs::File::open(&song).unwrap();
+        let mut j = youtube_job(&cache, &target);
+        copy_ready(&mut j, &song);
+        assert!(!j.active && !j.failed);
+        assert_eq!(std::fs::read(target.join("Song.m4a")).unwrap(), b"music");
+        assert!(song.is_file(), "the playing copy stays");
+        // A second one never replaces the first.
+        let mut j = youtube_job(&cache, &target);
+        copy_ready(&mut j, &song);
+        assert!(j.paths[0].ends_with("Song (2).m4a"));
+        drop(playing);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_play_copy_that_went_missing_is_fetched_again() {
+        let dir = scratch("gone");
+        let mut j = youtube_job(&dir, &dir.join("Downloads"));
+        copy_ready(&mut j, &dir.join("Gone.m4a"));
+        assert!(j.active && !j.failed && j.paths.is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("Downloads")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_job_gets_its_own_folder_and_takes_it_along() {
+        let dir = scratch("folders");
+        let (a, b) = (new_job_folder(&dir).unwrap(), new_job_folder(&dir).unwrap());
+        assert_ne!(a, b);
+        std::fs::write(a.join("Song.temp.m4a"), b"x").unwrap();
+        remove_job_folder(&youtube_job(&a, &dir));
+        assert!(!a.exists() && b.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_sweep_takes_leftovers_and_keeps_songs() {
+        let dir = scratch("sweep");
+        let (empty, full) = (dir.join("1-0"), dir.join("1-1"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        for f in ["Song.m4a", "Song.temp.m4a", "Song.webm.part", "My temp.m4a"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(empty.join("A.temp.m4a"), b"x").unwrap();
+        std::fs::write(full.join("B.m4a"), b"x").unwrap();
+        sweep_folder(&dir, true);
+        assert!(dir.join("Song.m4a").is_file() && dir.join("My temp.m4a").is_file() && full.join("B.m4a").is_file());
+        assert!(!dir.join("Song.temp.m4a").exists() && !dir.join("Song.webm.part").exists() && !empty.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_youtube_failure_reads_as_plain_words() {
+        for raw in [
+            "ERROR: [WinError 5] Access is denied: 'C:\\Users\\x\\Song.temp.m4a' -> 'C:\\Users\\x\\Song.m4a'",
+            "ERROR: [youtube] abc: Sign in to confirm you\u{2019}re not a bot",
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            "ERROR: [youtube] abc: Video unavailable",
+            "ERROR: something new",
+        ] {
+            let said = youtube_problem(raw);
+            assert!(!said.contains('\\') && !said.contains("Error") && !said.contains('['), "{said}");
+        }
+        assert!(youtube_problem("ERROR: HTTP Error 403: Forbidden").contains("refusing"));
+        assert!(youtube_problem("ERROR: [WinError 5] Access is denied").contains("Windows"));
+    }
+
+    #[test]
+    fn ending_a_child_ends_what_it_started() {
+        // cmd starts ping, which would run for a minute and hold the pipe open.
+        let args: Vec<String> = ["/c", "ping -n 60 127.0.0.1"].iter().map(|a| a.to_string()).collect();
+        let mut child = net::spawn_hidden("cmd", &args).unwrap();
+        let mut out = child.stdout.take().unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let at = std::time::Instant::now();
+        net::end_tree(&mut child);
+        let mut rest = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out, &mut rest);
+        assert!(at.elapsed() < Duration::from_secs(20), "the inner program kept running");
+    }
+
+    /// Runs the real yt-dlp twice against a song held open like the player
+    /// does: once into the shared folder (the old way, which must fail) and
+    /// once into a job folder. `cargo test --release -- --ignored open_song`
+    #[test]
+    #[ignore = "uses the internet and yt-dlp"]
+    fn live_download_over_an_open_song() {
+        let dir = scratch("live");
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string();
+        let run = |folder: &Path| {
+            let child = net::spawn_hidden(&net::yt_dlp_path(), &youtube_args(folder, url.clone())).unwrap();
+            let out = child.wait_with_output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+        };
+        let (ok, err) = run(&dir);
+        assert!(ok, "{err}");
+        let song = std::fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
+        let playing = std::fs::File::open(&song).unwrap();
+        let (ok, err) = run(&dir);
+        println!("shared folder: ok={ok} {err}");
+        assert!(!ok && err.contains("WinError 5"));
+        let (ok, err) = run(&new_job_folder(&dir).unwrap());
+        println!("own folder: ok={ok} {err}");
+        assert!(ok, "{err}");
+        drop(playing);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
