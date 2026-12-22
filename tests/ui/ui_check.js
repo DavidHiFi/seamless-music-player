@@ -148,6 +148,20 @@ async page => {
   await page.evaluate(() => nav("home"));
   await page.waitForTimeout(700);
   await page.screenshot({ path: REPORTS + "ui-home.png" });
+  check("icon buttons keep a name for screen readers", await page.evaluate(async () => {
+    const b = document.createElement("button");
+    b.innerHTML = "<svg></svg>";
+    b.title = "Download";
+    document.body.appendChild(b);
+    await new Promise((r) => setTimeout(r, 30));
+    const first = b.getAttribute("aria-label");
+    b.title = "Stop";
+    await new Promise((r) => setTimeout(r, 30));
+    const second = b.getAttribute("aria-label");
+    b.remove();
+    const bare = [...document.querySelectorAll("button[data-tip]")].filter((x) => !x.textContent.trim() && !x.getAttribute("aria-label"));
+    return first === "Download" && second === "Stop" && bare.length === 0;
+  }));
   check("Start radio has room under the cards", await page.evaluate(() => {
     const r = document.querySelector(".radio-line"); const s = document.querySelector(".stats");
     if (!r || !s || !r.querySelector(".btn")) return false;

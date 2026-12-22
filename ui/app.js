@@ -4275,6 +4275,11 @@ async function boot() {
   function adopt(el) {
     const t = el.getAttribute("title");
     if (t) el.dataset.tip = t; else delete el.dataset.tip;
+    // Icon-only buttons keep a name for screen readers once the title is gone.
+    if (t && (el.dataset.tipName || (!el.hasAttribute("aria-label") && !el.textContent.trim()))) {
+      el.dataset.tipName = "1";
+      el.setAttribute("aria-label", t);
+    }
     el.removeAttribute("title");
     if (el === target && shown) { if (t) fill(el); else hide(true); }
   }
