@@ -68,6 +68,9 @@ pub struct Settings {
     pub loop_mode: String,
     pub last_queue: Vec<i64>,
     pub last_index: usize,
+    /// The song at `last_index` had not played yet.
+    #[serde(default)]
+    pub last_ahead: Option<bool>,
     pub last_track: Option<i64>,
     pub last_position: f64,
     pub was_playing: bool,
@@ -130,6 +133,7 @@ impl Default for Settings {
             loop_mode: "off".into(),
             last_queue: Vec::new(),
             last_index: 0,
+            last_ahead: None,
             last_track: None,
             last_position: 0.0,
             was_playing: false,

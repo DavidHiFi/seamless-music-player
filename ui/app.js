@@ -2506,6 +2506,10 @@ function srow(name, why, ctl) {
   const l = el("div", "slabel");
   l.appendChild(el("div", "name", esc(name)));
   if (why) l.appendChild(el("div", "why", esc(why)));
+  // A switch or slider says which setting it is, not just "On" or a number.
+  [ctl, ...ctl.querySelectorAll("*")].forEach((c) => {
+    if (c.matches('[role="switch"], input[type="range"]') && !c.hasAttribute("aria-label")) c.setAttribute("aria-label", name);
+  });
   r.append(l, ctl);
   return r;
 }
@@ -3626,6 +3630,9 @@ function wireEvents() {
   });
   IPC.on("download.progress", (p) => {
     if (!p) return;
+    // Songs fetched to play or queue have no row to follow, so say it here.
+    // One the user has moved on from (queueKind null) fails quietly.
+    if (p.mode === "play" && p.state === "error" && p.queueKind !== null) toast("error", p.queueKind === "queue" || p.queueKind === "next" ? "Could not add it to the queue" : "Could not play it", [p.title, p.label || "The source stopped answering."].filter(Boolean).join(": "));
     for (const [rid, d] of S.downloads) {
       if (d.jobId === p.jobId || (!d.jobId && rid === p.jobId)) {
         if (d.state === "done") break;

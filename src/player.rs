@@ -17,9 +17,23 @@ use crate::Events;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// What the engine holds of the song shown, so Play knows what to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Held {
+    /// Loaded, playing or paused: Play carries on.
+    #[default]
+    Loaded,
+    /// Remembered from the last session and not loaded: Play starts it at
+    /// the position shown.
+    Remembered,
+    /// Played to its end with nothing after it: Play goes on with what has
+    /// been added since, or starts it again.
+    Finished,
+}
 
 #[derive(Clone, Debug)]
 pub struct PlayerState {
@@ -45,6 +59,10 @@ pub struct PlayerState {
     /// Changes with every change to the queue's songs or their order, so
     /// the page re-reads it exactly then and can tell a stale edit.
     pub queue_revision: u64,
+    /// The song at `index` is still to come: a song from outside the library
+    /// plays before it, or nothing has played yet.
+    pub ahead: bool,
+    pub held: Held,
 }
 
 /// Queue entry tags, unique for the life of the process.
@@ -76,6 +94,8 @@ impl Default for PlayerState {
             index: 0,
             slots: Vec::new(),
             queue_revision: 0,
+            ahead: false,
+            held: Held::Loaded,
         }
     }
 }
@@ -117,6 +137,34 @@ impl PlayerState {
         }
     }
 
+    /// A song from outside the library plays.
+    fn outside(&self) -> bool {
+        self.track_id.is_none() && self.track.is_some()
+    }
+
+    /// While a song from outside plays, `index` is the song after it, or the
+    /// last one when the whole queue has been.
+    fn settle(&mut self) {
+        if self.outside() && !self.ahead && self.index + 1 < self.queue.len() {
+            self.index += 1;
+            self.ahead = true;
+        }
+    }
+
+    /// The queue place that plays after what plays now.
+    fn following(&self) -> Option<usize> {
+        if self.ahead && self.index < self.queue.len() {
+            return Some(self.index);
+        }
+        next_index_after(self.index, &self.loop_mode, self.queue.len())
+    }
+
+    /// The queue place that plays now: none while a song from outside the
+    /// library plays in between, or before anything has played.
+    fn playing_slot(&self) -> Option<usize> {
+        (self.track_id.is_some() && !self.ahead && self.index < self.queue.len()).then_some(self.index)
+    }
+
     /// A new queue: new entries.
     fn set_queue(&mut self, ids: Vec<i64>) {
         self.slots = fresh_slots(ids.len());
@@ -149,6 +197,28 @@ enum OpenItem {
     Path(PathBuf),
 }
 
+/// Where a waiting file came from. A new stream or opened file replaces the
+/// rest of the one before it, never the songs added to the queue.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Explorer,
+    Stream,
+    Queue,
+}
+
+#[derive(Clone)]
+struct Waiting {
+    item: OpenItem,
+    from: Origin,
+}
+
+/// Put a new list in front of the songs added to the queue, in place of
+/// what was left of the list before it.
+fn replace_list(waiting: &mut Vec<Waiting>, items: impl IntoIterator<Item = OpenItem>, from: Origin) {
+    waiting.retain(|w| w.from == Origin::Queue);
+    waiting.splice(0..0, items.into_iter().map(|item| Waiting { item, from }));
+}
+
 pub struct Player {
     pub events: Arc<Events>,
     pub lib: Arc<Library>,
@@ -162,9 +232,9 @@ pub struct Player {
     next_id: Mutex<Option<i64>>,
     /// The queue entry it is, so the switch lands on that copy.
     next_slot: Mutex<Option<u64>>,
-    /// Files opened from outside (Explorer, the command line) still waiting
-    /// after the one playing now, in the order they were opened.
-    opened: Mutex<Vec<OpenItem>>,
+    /// Files from outside the library (Explorer, the command line, online
+    /// songs) still waiting after the one playing now, in playing order.
+    opened: Mutex<Vec<Waiting>>,
     pub viz_visible: AtomicBool,
     /// The page shows the visualiser.
     viz_wanted: AtomicBool,
@@ -172,6 +242,11 @@ pub struct Player {
     window_seen: AtomicBool,
     pub viz_shown: AtomicBool,
     generation: AtomicU64,
+    /// Songs and files the user started. A stream asked for before the newest
+    /// one came too late to play.
+    picks: AtomicU64,
+    /// Songs in a row that could not be opened.
+    failed: AtomicUsize,
 }
 
 impl Player {
@@ -216,7 +291,11 @@ impl Player {
                 // Restarts come back paused where the last session stopped.
                 state.position = s.last_position;
                 state.playing = false;
+                state.held = Held::Remembered;
             }
+            // A song from outside played last: the one at the index is still
+            // to come, unless the whole queue had been.
+            state.ahead = !state.queue.is_empty() && s.last_ahead.unwrap_or(s.last_track.is_none());
         }
         engine.set_volume(state.volume as f32);
         let sleep = Sleep { deadline: None, end_of_song: false };
@@ -236,6 +315,8 @@ impl Player {
             window_seen: AtomicBool::new(true),
             viz_shown: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            picks: AtomicU64::new(0),
+            failed: AtomicUsize::new(0),
         }
     }
 
@@ -273,15 +354,18 @@ impl Player {
 
     /// Keep the engine's preloaded next track in step with the queue.
     fn refresh_next(&self) {
-        let (id, slot, path) = {
-            let mut st = self.state.lock().unwrap();
-            st.ensure_slots();
-            let at = next_index_after(st.index, &st.loop_mode, st.queue.len());
-            let next = at.and_then(|i| st.queue.get(i).copied());
-            let slot = at.and_then(|i| st.slots.get(i).copied());
-            let path = next.and_then(|id| self.track_path(id));
-            (next, slot, path)
-        };
+        // The state stays locked until the engine has it: a play that empties
+        // the queue can then never be followed by a song from the old one.
+        let mut st = self.state.lock().unwrap();
+        st.ensure_slots();
+        st.settle();
+        // A song waiting from outside the library goes first, so this one ends
+        // and `step` starts it. Repeat one keeps to the song that plays.
+        let hold = if st.loop_mode == "one" { st.outside() } else { !self.opened.lock().unwrap().is_empty() };
+        let at = if hold { None } else { st.following() };
+        let id = at.and_then(|i| st.queue.get(i).copied());
+        let slot = at.and_then(|i| st.slots.get(i).copied());
+        let path = id.and_then(|id| self.track_path(id));
         *self.next_id.lock().unwrap() = id;
         *self.next_slot.lock().unwrap() = slot;
         // The engine hands this back with the switch into it, so the switch
@@ -302,7 +386,7 @@ impl Player {
             // itself when it is still queued. When it was taken out
             // meanwhile, the place stays, so the song after it is still
             // next: another copy of the same song is never taken for it.
-            let planned = next_index_after(st.index, &st.loop_mode, st.queue.len());
+            let planned = st.following();
             let own = plan.slot.map(|s| st.slots.iter().position(|&x| x == s));
             st.index = match own {
                 Some(Some(i)) if st.queue.get(i) == Some(&next) => i,
@@ -312,11 +396,14 @@ impl Player {
                     _ => st.queue.iter().position(|&q| q == next).unwrap_or(st.index),
                 },
             };
+            // Taken out meanwhile: the song now in its place is still to come.
+            st.ahead = st.ahead && own == Some(None);
             st.track_id = Some(next);
             st.track = self.lib.track_by_id(next);
         }
         st.duration = duration;
         st.position = 0.0;
+        st.held = Held::Loaded;
         if let Some(t) = &st.track {
             crate::scrobble::now_playing(t);
         }
@@ -334,13 +421,16 @@ impl Player {
 
     /// Start a track by id: engine play at `seek`, state and preload follow.
     fn start_track(&self, st: &mut PlayerState, id: i64, seek: f64) {
+        st.ahead = false;
+        st.held = Held::Loaded;
         st.track_id = Some(id);
         st.track = self.lib.track_by_id(id);
         st.duration = st.track.as_ref().and_then(|t| t["duration"].as_f64()).unwrap_or(0.0);
         st.position = seek;
-        if let Some(path) = self.track_path(id) {
-            self.engine.play(Path::new(&path), seek);
-        }
+        // A song gone from the library has no path. The engine reports it like
+        // a file that does not open, and the next one starts.
+        let path = self.track_path(id).unwrap_or_default();
+        self.engine.play(Path::new(&path), seek);
         if st.playing {
             if let Some(t) = &st.track {
                 crate::scrobble::now_playing(t);
@@ -370,11 +460,21 @@ impl Player {
     // ------------------------------------------------------------------
 
     pub fn play(&self, track_ids: &[i64], start: usize) -> Result<Value, String> {
+        self.play_list(track_ids, start, false)
+    }
+
+    pub fn picks(&self) -> u64 {
+        self.picks.load(Ordering::SeqCst)
+    }
+
+    fn play_list(&self, track_ids: &[i64], start: usize, keep_queued: bool) -> Result<Value, String> {
         // Refused before anything changes: the queue, the position and the
         // pause state stay as they were.
         play_guard(track_ids, start)?;
         self.bump();
-        self.opened.lock().unwrap().clear();
+        self.failed.store(0, Ordering::Relaxed);
+        self.picks.fetch_add(1, Ordering::SeqCst);
+        self.opened.lock().unwrap().retain(|w| keep_queued && w.from == Origin::Queue);
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
         st.set_queue(track_ids.to_vec());
@@ -419,12 +519,14 @@ impl Player {
         if paths.is_empty() {
             return Err("No file to play".into());
         }
-        // The rest follow in order instead of being thrown away.
-        *self.opened.lock().unwrap() = paths.iter().skip(1).cloned().map(OpenItem::Path).collect();
+        // The rest follow in order, then the songs added to the queue.
+        let rest = paths.iter().skip(1).cloned().map(OpenItem::Path);
+        replace_list(&mut self.opened.lock().unwrap(), rest, Origin::Stream);
         let mut st = self.state.lock().unwrap();
         self.count_leaving(st.track_id, st.position);
         st.set_queue(Vec::new());
         st.index = 0;
+        st.held = Held::Loaded;
         st.playing = true;
         st.position = 0.0;
         let first = paths.first().cloned().unwrap_or_default();
@@ -488,15 +590,17 @@ impl Player {
         // they join the opened list already playing instead of replacing it.
         {
             let mut opened = self.opened.lock().unwrap();
-            if !opened.is_empty() {
+            if let Some(last) = opened.iter().rposition(|w| w.from == Origin::Explorer) {
+                let mut at = last + 1;
                 for it in items {
-                    let dup = opened.iter().any(|o| match (o, &it) {
+                    let dup = opened.iter().filter(|w| w.from == Origin::Explorer).any(|w| match (&w.item, &it) {
                         (OpenItem::Id(x), OpenItem::Id(y)) => x == y,
                         (OpenItem::Path(x), OpenItem::Path(y)) => x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy()),
                         _ => false,
                     });
                     if !dup {
-                        opened.push(it);
+                        opened.insert(at, Waiting { item: it, from: Origin::Explorer });
+                        at += 1;
                     }
                 }
                 return Ok(json!({ "ok": true }));
@@ -510,22 +614,33 @@ impl Player {
                     OpenItem::Path(_) => None,
                 })
                 .collect();
-            return self.play(&ids, 0);
+            return self.play_list(&ids, 0, true);
         }
+        self.picks.fetch_add(1, Ordering::SeqCst);
         let first = items.remove(0);
-        *self.opened.lock().unwrap() = items;
-        self.play_item(&first);
+        replace_list(&mut self.opened.lock().unwrap(), items, Origin::Explorer);
+        self.play_item(&first, false);
         Ok(json!({ "ok": true }))
     }
 
     /// Play one opened file: a library song by id, or a file with its tags.
-    fn play_item(&self, item: &OpenItem) {
+    /// With `keep` the queue stays and carries on after it.
+    fn play_item(&self, item: &OpenItem, keep: bool) {
         match item {
             OpenItem::Id(id) => {
                 let mut st = self.state.lock().unwrap();
                 self.count_leaving(st.track_id, st.position);
-                st.set_queue(vec![*id]);
-                st.index = 0;
+                if keep {
+                    st.ensure_slots();
+                    let at = (if st.ahead { st.index } else { st.index + 1 }).min(st.queue.len());
+                    let mut entries = st.entries();
+                    entries.insert(at, (*id, fresh_slots(1)[0]));
+                    st.set_entries(entries);
+                    st.index = at;
+                } else {
+                    st.set_queue(vec![*id]);
+                    st.index = 0;
+                }
                 st.playing = true;
                 st.position = 0.0;
                 self.start_track(&mut st, *id, 0.0);
@@ -537,17 +652,23 @@ impl Player {
                 let track = crate::library::external_track(path);
                 let mut st = self.state.lock().unwrap();
                 self.count_leaving(st.track_id, st.position);
-                st.set_queue(Vec::new());
-                st.index = 0;
+                if !keep {
+                    st.set_queue(Vec::new());
+                    st.index = 0;
+                }
+                st.held = Held::Loaded;
                 st.playing = true;
                 st.position = 0.0;
                 st.track_id = None;
                 st.duration = track["duration"].as_f64().unwrap_or(0.0);
                 st.track = Some(track);
-                drop(st);
+                st.settle();
+                // Under the lock, so what is heard is always what is shown.
                 // A preloaded library song must not follow a file from outside.
                 self.engine.set_next(None, crate::audio::engine::NextPlan::default());
                 self.engine.play(path, 0.0);
+                drop(st);
+                self.refresh_next();
                 self.push_state();
             }
         }
@@ -556,14 +677,14 @@ impl Player {
     /// Put files from outside in the opened list: at the front for next,
     /// at the end for the queue. Nothing plays now.
     pub fn enqueue_paths(&self, paths: &[PathBuf], next: bool) -> bool {
-        let mut o = self.opened.lock().unwrap();
-        if next {
-            for p in paths.iter().rev() {
-                o.insert(0, OpenItem::Path(p.clone()));
-            }
-        } else {
-            o.extend(paths.iter().cloned().map(OpenItem::Path));
+        {
+            let mut o = self.opened.lock().unwrap();
+            let at = if next { 0 } else { o.len() };
+            let added = paths.iter().cloned().map(|p| Waiting { item: OpenItem::Path(p), from: Origin::Queue });
+            o.splice(at..at, added);
         }
+        // The library song made ready before must not play in front of it.
+        self.refresh_next();
         true
     }
 
@@ -578,8 +699,8 @@ impl Player {
             }
         };
         match next {
-            Some(item) => {
-                self.play_item(&item);
+            Some(w) => {
+                self.play_item(&w.item, true);
                 true
             }
             None => false,
@@ -588,36 +709,56 @@ impl Player {
 
     pub fn toggle(&self) -> Result<Value, String> {
         self.bump();
-        let playing = {
+        {
             let mut st = self.state.lock().unwrap();
             // A streamed song has no library id but is still loaded: pause it.
             if st.track.is_none() {
                 drop(st);
-                // Nothing loaded: start the remembered queue if there is one.
+                // Nothing loaded: a waiting online song goes first, then the
+                // remembered queue.
+                if self.advance_opened() {
+                    return Ok(json!({ "ok": true }));
+                }
                 let (q, i) = {
                     let s = self.state.lock().unwrap();
-                    (s.queue.clone(), s.index)
+                    (s.queue.clone(), s.following().unwrap_or(s.index))
                 };
                 if q.is_empty() {
                     return Ok(json!({ "ok": true }));
                 }
                 return self.play(&q, i);
             }
+            if !st.playing && st.held != Held::Loaded {
+                let more = !self.opened.lock().unwrap().is_empty() || st.following().is_some();
+                let on = st.held == Held::Finished && st.position <= 0.0 && st.loop_mode != "one" && more;
+                let from = st.position;
+                drop(st);
+                if on {
+                    return self.step();
+                }
+                self.replay_current(from);
+                return Ok(json!({ "ok": true }));
+            }
             st.playing = !st.playing;
-            st.playing
-        };
-        if playing {
-            self.engine.resume();
-        } else {
-            self.engine.pause();
+            if st.playing {
+                self.engine.resume();
+            } else {
+                self.engine.pause();
+            }
         }
         self.push_state();
         Ok(json!({ "ok": true }))
     }
 
-    /// Step to the next track. `natural` ends come through engine events;
-    /// this is the UI and media-key path.
+    /// Step to the next track: the UI and media-key path. It counts as a pick,
+    /// so an online song still being fetched does not cut in later.
     pub fn next(&self) -> Result<Value, String> {
+        self.picks.fetch_add(1, Ordering::SeqCst);
+        self.step()
+    }
+
+    /// Step to the next track, also when a song ends by itself.
+    fn step(&self) -> Result<Value, String> {
         self.bump();
         // Files opened from outside first, in the order they were opened.
         if self.advance_opened() {
@@ -627,20 +768,27 @@ impl Player {
         self.count_leaving(st.track_id, st.position);
         if st.queue.is_empty() {
             st.playing = false;
-            drop(st);
-            self.push_state();
-            return Ok(json!({ "ok": true }));
-        }
-        let last = st.index + 1 >= st.queue.len();
-        if last && st.loop_mode == "off" {
-            st.playing = false;
             st.position = 0.0;
+            st.held = Held::Finished;
             self.engine.pause();
             drop(st);
             self.push_state();
             return Ok(json!({ "ok": true }));
         }
-        st.index = if last { 0 } else { st.index + 1 };
+        let ahead = st.ahead && st.index < st.queue.len();
+        let last = !ahead && st.index + 1 >= st.queue.len();
+        if last && st.loop_mode == "off" {
+            st.playing = false;
+            st.position = 0.0;
+            st.held = Held::Finished;
+            self.engine.pause();
+            drop(st);
+            self.push_state();
+            return Ok(json!({ "ok": true }));
+        }
+        if !ahead {
+            st.index = if last { 0 } else { st.index + 1 };
+        }
         let id = st.queue[st.index];
         st.playing = true;
         self.start_track(&mut st, id, 0.0);
@@ -650,27 +798,97 @@ impl Player {
         Ok(json!({ "ok": true }))
     }
 
+    /// The song playing ended by itself (`natural`) or could not be opened.
+    fn ended(&self, natural: bool) {
+        let (id, again, paused, outside) = {
+            let mut st = self.state.lock().unwrap();
+            // Counted here, so the step to the next song counts nothing more.
+            st.position = 0.0;
+            (st.track_id, natural && st.loop_mode == "one", !st.playing, st.outside())
+        };
+        if natural {
+            self.failed.store(0, Ordering::Relaxed);
+            self.count_leaving(id, f64::MAX);
+        } else if !outside {
+            // Nothing in the whole queue opens (a drive that is unplugged, on
+            // repeat): stop instead of going round for good.
+            let failed = self.failed.fetch_add(1, Ordering::Relaxed) + 1;
+            let waiting = !self.opened.lock().unwrap().is_empty();
+            if !waiting && failed > self.state.lock().unwrap().queue.len() {
+                self.failed.store(0, Ordering::Relaxed);
+                self.finish();
+                return;
+            }
+        }
+        if natural && self.take_end_of_song() {
+            self.finish();
+        } else if again {
+            self.replay_current(0.0);
+        } else {
+            let _ = self.step();
+            if !self.state.lock().unwrap().playing {
+                self.failed.store(0, Ordering::Relaxed);
+            }
+            if !natural && paused {
+                self.hold();
+            }
+        }
+    }
+
+    /// Stop on the song shown. The engine holds nothing any more.
+    fn finish(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.playing = false;
+            st.position = 0.0;
+            st.held = Held::Finished;
+        }
+        self.push_state();
+    }
+
+    /// Keep a song that was just loaded paused.
+    fn hold(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.playing = false;
+            self.engine.pause();
+        }
+        self.push_state();
+    }
+
     pub fn prev(&self) -> Result<Value, String> {
         self.bump();
+        self.picks.fetch_add(1, Ordering::SeqCst);
         let mut st = self.state.lock().unwrap();
-        if st.position > 3.0 {
+        // From a song in between, or with none loaded, back to the queue song
+        // that played before it.
+        let outside = st.outside();
+        let back = if (outside || st.track.is_none()) && st.track_id.is_none() && !st.ahead && st.index < st.queue.len() {
+            Some(st.index)
+        } else if st.index > 0 {
+            Some(st.index - 1)
+        } else if st.loop_mode == "all" && st.queue.len() > 1 {
+            Some(st.queue.len() - 1)
+        } else {
+            (!outside && !st.queue.is_empty()).then_some(0)
+        };
+        if st.position > 3.0 || back.is_none() {
             st.position = 0.0;
-            let path = match st.track_id {
-                Some(id) => self.track_path(id),
-                None => st.track.as_ref().and_then(|t| t["path"].as_str().map(|p| p.to_string())),
-            };
-            drop(st);
+            st.held = Held::Loaded;
+            st.playing = st.track.is_some();
+            let path = st
+                .track_id
+                .and_then(|id| self.track_path(id))
+                .or_else(|| st.track.as_ref().and_then(|t| t["path"].as_str().map(String::from)));
             if let Some(p) = path {
                 self.engine.play(Path::new(&p), 0.0);
             }
+            drop(st);
+            self.refresh_next();
             self.push_state();
             return Ok(json!({ "ok": true }));
         }
-        if st.index > 0 {
-            st.index -= 1;
-        } else if st.loop_mode == "all" && st.queue.len() > 1 {
-            st.index = st.queue.len() - 1;
-        }
+        st.index = back.unwrap_or(0);
         let id = st.queue.get(st.index).copied();
         st.playing = true;
         if let Some(id) = id {
@@ -686,11 +904,10 @@ impl Player {
         let mut st = self.state.lock().unwrap();
         let s = seconds.clamp(0.0, if st.duration > 0.0 { st.duration } else { seconds.max(0.0) });
         st.position = s;
-        let loaded = st.track.is_some();
-        drop(st);
-        if loaded {
+        if st.track.is_some() {
             self.engine.seek(s);
         }
+        drop(st);
         Ok(json!({ "ok": true }))
     }
 
@@ -775,14 +992,18 @@ impl Player {
         t | 1
     }
 
-    /// Loop one with no seamless hand-over ready: start the same song again.
-    fn replay_current(&self) {
+    /// Load the song shown again and play it from `from`: loop one with no
+    /// seamless hand-over ready, or Play when the engine holds nothing.
+    fn replay_current(&self, from: f64) {
         self.bump();
         let mut st = self.state.lock().unwrap();
         match st.track_id {
             Some(id) => {
                 st.playing = true;
-                self.start_track(&mut st, id, 0.0);
+                // The place in the queue stays as it is.
+                let ahead = st.ahead;
+                self.start_track(&mut st, id, from);
+                st.ahead = ahead;
                 drop(st);
                 self.refresh_next();
                 self.push_state();
@@ -791,10 +1012,12 @@ impl Player {
                 // A file from outside the library repeats by its path.
                 let path = st.track.as_ref().and_then(|t| t["path"].as_str()).map(String::from);
                 let Some(path) = path else { return };
+                st.held = Held::Loaded;
                 st.playing = true;
-                st.position = 0.0;
+                st.position = from;
+                self.engine.play(Path::new(&path), from);
                 drop(st);
-                self.engine.play(Path::new(&path), 0.0);
+                self.refresh_next();
                 self.push_state();
             }
         }
@@ -829,7 +1052,8 @@ impl Player {
 
     pub fn queue_json(&self) -> Value {
         let st = self.state.lock().unwrap();
-        let mut view = queue_view(&st.queue, st.index, |id| self.lib.tracks_by_ids(&[id]).into_iter().next());
+        let playing = st.playing_slot().unwrap_or(usize::MAX);
+        let mut view = queue_view(&st.queue, playing, |id| self.lib.tracks_by_ids(&[id]).into_iter().next());
         // The queue these slots belong to: an edit made from this view names
         // it, and one made from an older view is refused.
         view["queueRevision"] = json!(st.queue_revision);
@@ -852,10 +1076,15 @@ impl Player {
         {
             let mut st = self.state.lock().unwrap();
             st.ensure_slots();
+            // The first songs in an empty queue are all still to come.
+            if st.queue.is_empty() {
+                st.index = 0;
+                st.ahead = true;
+            }
             let mut entries = st.entries();
             let added: Vec<(i64, u64)> = track_ids.iter().copied().zip(fresh_slots(track_ids.len())).collect();
             if next {
-                let at = (st.index + 1).min(entries.len());
+                let at = (if st.ahead { st.index } else { st.index + 1 }).min(entries.len());
                 entries.splice(at..at, added);
             } else {
                 entries.extend(added);
@@ -890,7 +1119,10 @@ impl Player {
                 return Err("That song is no longer in the queue".into());
             }
             let cur = st.index;
-            let removed_current = st.track_id.is_some() && idx.contains(&cur);
+            let removed_current = st.playing_slot().is_some() && idx.contains(&cur);
+            // The place itself went, not the song that plays: what follows it
+            // is still to come.
+            let gap = st.ahead || (!removed_current && idx.contains(&cur));
             // Songs taken out above the playing one shift it up; the old
             // clamp left the index pointing one song too far down.
             let above = idx.iter().filter(|&&i| i < cur).count();
@@ -899,30 +1131,42 @@ impl Player {
                 entries.remove(i);
             }
             st.set_entries(entries);
-            st.index = cur.saturating_sub(above).min(st.queue.len().saturating_sub(1));
+            let at = cur.saturating_sub(above);
+            st.ahead = (gap || removed_current) && at < st.queue.len();
+            st.index = at.min(st.queue.len().saturating_sub(1));
             if removed_current {
-                if st.queue.is_empty() {
-                    st.playing = false;
-                    st.position = 0.0;
-                    st.track_id = None;
-                    st.track = None;
-                    st.duration = 0.0;
-                    self.engine.pause();
-                    self.engine.set_next(None, crate::audio::engine::NextPlan::default());
-                } else {
-                    // The playing song left the queue: the one after it starts.
-                    restart = true;
-                }
+                // The playing song left the queue: what follows it starts.
+                st.position = 0.0;
+                restart = true;
             }
         }
         if restart {
             self.bump();
-            let mut st = self.state.lock().unwrap();
-            if let Some(id) = st.queue.get(st.index).copied() {
-                let was_playing = st.playing;
-                st.position = 0.0;
-                self.start_track(&mut st, id, 0.0);
+            let was_playing = self.state.lock().unwrap().playing;
+            if self.advance_opened() {
                 if !was_playing {
+                    self.hold();
+                }
+            } else {
+                let mut st = self.state.lock().unwrap();
+                // Past the end only a repeat goes on, from the top.
+                let at = if st.ahead {
+                    Some(st.index)
+                } else {
+                    (st.loop_mode != "off" && !st.queue.is_empty()).then_some(0)
+                };
+                if let Some(at) = at {
+                    st.index = at;
+                    let id = st.queue[at];
+                    self.start_track(&mut st, id, 0.0);
+                    if !was_playing {
+                        self.engine.pause();
+                    }
+                } else {
+                    st.playing = false;
+                    st.track_id = None;
+                    st.track = None;
+                    st.duration = 0.0;
                     self.engine.pause();
                 }
             }
@@ -947,6 +1191,7 @@ impl Player {
                 return Err("That song is no longer in the queue".into());
             }
             if from != to {
+                st.settle();
                 let mut entries = st.entries();
                 let entry = entries.remove(from);
                 entries.insert(to, entry);
@@ -954,7 +1199,18 @@ impl Player {
                 // Follow the playing slot by position, so a song that sits in
                 // the queue twice does not send the index to its other copy.
                 let cur = st.index;
-                st.index = if from == cur {
+                st.index = if st.ahead {
+                    // Nothing plays from the queue: keep the place between
+                    // the songs that have been and the ones to come.
+                    match (from < cur, to < cur) {
+                        (true, false) => cur - 1,
+                        (false, true) => cur + 1,
+                        _ => cur,
+                    }
+                } else if st.outside() {
+                    // The whole queue has been: still so in another order.
+                    cur
+                } else if from == cur {
                     to
                 } else if from < cur && to >= cur {
                     cur - 1
@@ -963,7 +1219,11 @@ impl Player {
                 } else {
                     cur
                 };
-                st.index = st.index.min(st.queue.len().saturating_sub(1));
+                if st.index >= st.queue.len() {
+                    // The last song to come went up among those that have been.
+                    st.index = st.queue.len() - 1;
+                    st.ahead = st.track.is_none();
+                }
             }
         }
         self.refresh_next();
@@ -1119,6 +1379,7 @@ impl Player {
         self.settings.update(|s| {
             s.last_queue = st.queue.clone();
             s.last_index = st.index;
+            s.last_ahead = Some(st.ahead);
             s.last_track = st.track_id;
             s.last_position = st.position;
             s.was_playing = st.playing;
@@ -1186,26 +1447,7 @@ fn ticker_loop(p: Arc<Player>) {
                 | crate::audio::engine::EngineEv::Ended { play_no, .. }
                     if play_no != p.engine.plays() => {}
                 crate::audio::engine::EngineEv::Switched { duration, plan, .. } => p.switched(duration, plan),
-                crate::audio::engine::EngineEv::Ended { natural, .. } => {
-                    let id = p.state.lock().unwrap().track_id;
-                    if natural {
-                        p.count_leaving(id, f64::MAX);
-                    } else {
-                        p.count_leaving(id, 0.0);
-                    }
-                    let again = natural && p.state.lock().unwrap().loop_mode == "one";
-                    if natural && p.take_end_of_song() {
-                        let mut st = p.state.lock().unwrap();
-                        st.playing = false;
-                        st.position = 0.0;
-                        drop(st);
-                        p.push_state();
-                    } else if again {
-                        p.replay_current();
-                    } else {
-                        let _ = p.next();
-                    }
-                }
+                crate::audio::engine::EngineEv::Ended { natural, .. } => p.ended(natural),
                 crate::audio::engine::EngineEv::Device(st) => {
                     // Every switch, fall-back and recovery reaches the page,
                     // so the device list always shows what really plays.
@@ -1217,6 +1459,7 @@ fn ticker_loop(p: Arc<Player>) {
                     p.events.emit("player.device", v);
                 }
                 crate::audio::engine::EngineEv::Started { duration, .. } => {
+                    p.failed.store(0, Ordering::Relaxed);
                     let mut st = p.state.lock().unwrap();
                     st.duration = if duration > 0.0 { duration } else { st.duration };
                     drop(st);
@@ -1511,13 +1754,14 @@ mod queue_cases;
 
 #[cfg(test)]
 mod queue_revision_tests {
-    use super::case_rig::rig;
+    use super::{case_rig::rig, Held, OpenItem, Player};
     use super::queue_cases::QueueRig;
 
     /// A remove or a move made from an older view of the queue (a shuffle
     /// or another edit landed first) is refused and changes nothing; one
     /// made from the current view goes through.
     use crate::audio::engine::NextPlan;
+    use std::sync::Arc;
 
     /// Review r1/r2: a seamless switch lands on the entry it was preloaded
     /// with, even when a queue edit moved it before the switch was read.
@@ -1549,6 +1793,324 @@ mod queue_revision_tests {
         };
         assert_eq!((track, index), (Some(22), 0), "the last copy of 22 was taken for it");
         assert_eq!(*r.p().next_id.lock().unwrap(), Some(33), "33 is still next");
+    }
+
+    /// Playing something new keeps the songs added to the queue and drops the
+    /// rest of the album before it. A file opened from Explorer plays at once,
+    /// and more files from the same open wait before the queued songs.
+    #[test]
+    fn a_new_online_song_or_file_keeps_only_the_queued_ones() {
+        let r = rig(&[11]);
+        let folder = std::env::temp_dir().join(format!("smp-waiting-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |n: &str| {
+            let f = folder.join(n);
+            std::fs::write(&f, b"x").unwrap();
+            f
+        };
+        let waiting = || -> Vec<String> {
+            let o = r.p().opened.lock().unwrap();
+            o.iter()
+                .map(|w| match &w.item {
+                    OpenItem::Path(p) => p.file_stem().unwrap().to_string_lossy().into_owned(),
+                    OpenItem::Id(id) => id.to_string(),
+                })
+                .collect()
+        };
+        let playing = || r.state_json()["track"]["path"].as_str().unwrap_or("").to_string();
+        r.p().play_paths(&[file("a1.mp3"), file("a2.mp3")], None).unwrap();
+        r.p().enqueue_paths(&[file("q.mp3")], false);
+        assert_eq!(waiting(), ["a2", "q"]);
+        r.p().play_paths(&[file("b1.mp3"), file("b2.mp3")], None).unwrap();
+        assert_eq!(waiting(), ["b2", "q"], "the first album does not come back");
+        r.p().play_files(&[file("e1.mp3"), file("e2.mp3")]).unwrap();
+        assert!(playing().ends_with("e1.mp3"), "{}", playing());
+        assert_eq!(waiting(), ["e2", "q"]);
+        r.p().play_files(&[file("e3.mp3")]).unwrap();
+        assert!(playing().ends_with("e1.mp3"));
+        assert_eq!(waiting(), ["e2", "e3", "q"]);
+        r.p().play_list(&[11], 0, true).unwrap();
+        assert_eq!(waiting(), ["q"], "a library song opened from Explorer keeps it too");
+        r.p().play(&[11], 0).unwrap();
+        assert!(waiting().is_empty(), "a list played in the app is the new queue");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// An online song added to the queue plays after the current library song
+    /// and the album goes on after it, also when it was opened from Explorer.
+    #[test]
+    fn a_queued_online_song_plays_between_two_library_songs() {
+        let r = rig(&[11, 22, 33, 44]);
+        let p = r.p();
+        let folder = std::env::temp_dir().join(format!("smp-between-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |n: &str| {
+            let f = folder.join(n);
+            std::fs::write(&f, b"x").unwrap();
+            f
+        };
+        let ready = || *p.next_id.lock().unwrap();
+        let marked = || p.queue_json()["index"].as_i64();
+        let now = || (r.snap().track_id, r.snap().queue, marked());
+
+        p.play_list(&[11, 22, 33], 0, true).unwrap();
+        assert_eq!(ready(), Some(22));
+        p.enqueue_paths(&[file("q.mp3")], true);
+        assert_eq!(ready(), None, "22 must not play in front of it");
+        p.step().unwrap(); // 11 ended by itself
+        assert_eq!(now(), (None, vec![11, 22, 33], Some(-1)));
+        assert_eq!(ready(), Some(22), "the album goes on after it");
+        p.set_loop("one").unwrap();
+        assert_eq!(ready(), None, "repeat one repeats the online song");
+        p.set_loop("off").unwrap();
+        p.prev().unwrap();
+        assert_eq!(now(), (Some(11), vec![11, 22, 33], Some(0)), "back to the song before it");
+
+        // The song before it is taken out meanwhile: none is skipped.
+        p.enqueue_paths(&[file("q2.mp3")], true);
+        p.next().unwrap();
+        p.queue_remove(&[0]).unwrap();
+        assert_eq!(ready(), Some(22));
+        p.queue_add(&[44], true).unwrap();
+        assert_eq!(ready(), Some(44), "play next goes right after it");
+        p.queue_move(2, 0).unwrap();
+        assert_eq!(ready(), Some(33));
+        p.next().unwrap();
+        assert_eq!(now(), (Some(33), vec![33, 44, 22], Some(0)));
+
+        // Songs added while an online song plays with an empty queue all play.
+        p.play_paths(&[file("s.mp3"), file("s2.mp3")], None).unwrap();
+        p.queue_add(&[11, 22], false).unwrap();
+        p.next().unwrap();
+        assert!(r.state_json()["track"]["path"].as_str().unwrap().ends_with("s2.mp3"));
+        assert_eq!(ready(), Some(11));
+        p.next().unwrap();
+        assert_eq!(now(), (Some(11), vec![11, 22], Some(0)));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Reordering the queue while a song from outside plays never skips a
+    /// song to come and never brings back one that has been.
+    #[test]
+    fn a_move_while_an_online_song_plays_keeps_what_is_next() {
+        let r = rig(&[11, 22, 33, 44]);
+        let p = r.p();
+        let ready = || *p.next_id.lock().unwrap();
+        let folder = std::env::temp_dir().join(format!("smp-move-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let online = folder.join("q.mp3");
+        std::fs::write(&online, b"x").unwrap();
+        let start = |ids: &[i64], at: usize| {
+            p.play(ids, at).unwrap();
+            p.enqueue_paths(&[online.clone()], true);
+            p.step().unwrap();
+        };
+        // The song that has been goes to the bottom: it is to come again.
+        start(&[11, 22, 33], 0);
+        assert_eq!(ready(), Some(22));
+        p.queue_move(0, 2).unwrap();
+        assert_eq!(ready(), Some(22), "22 and 33 are not skipped");
+        // The only song to come goes to the top: nothing is left.
+        start(&[11, 22, 33], 1);
+        assert_eq!(ready(), Some(33));
+        p.queue_move(2, 0).unwrap();
+        assert_eq!(ready(), None, "22 does not play again");
+        p.queue_move(0, 2).unwrap();
+        assert_eq!(ready(), None);
+        p.queue_add(&[44], false).unwrap();
+        assert_eq!(ready(), Some(44));
+        p.step().unwrap();
+        assert_eq!(r.snap().track_id, Some(44));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Play always makes a sound: after the queue ended, with only an online
+    /// song waiting, and after a restart.
+    #[test]
+    fn play_starts_a_song_when_the_engine_holds_none() {
+        let r = rig(&[11, 22, 33]);
+        let p = r.p();
+        let folder = std::env::temp_dir().join(format!("smp-held-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let online = folder.join("q.mp3");
+        std::fs::write(&online, b"x").unwrap();
+        let shown = || r.state_json()["track"]["path"].as_str().unwrap_or("").to_string();
+        let held = || p.state.lock().unwrap().held;
+
+        // Nothing loaded, one online song waiting.
+        p.enqueue_paths(&[online.clone()], false);
+        p.toggle().unwrap();
+        assert!(shown().ends_with("q.mp3") && r.snap().playing);
+        // It ends with an empty queue: Play starts it again.
+        p.step().unwrap();
+        assert_eq!((held(), r.snap().playing), (Held::Finished, false));
+        let plays = p.engine.plays();
+        p.toggle().unwrap();
+        assert_eq!((held(), r.snap().playing, p.engine.plays()), (Held::Loaded, true, plays + 1));
+
+        // The queue ends: Play starts the last song again, from where the
+        // seek bar was put.
+        p.play(&[11, 22], 1).unwrap();
+        p.step().unwrap();
+        assert_eq!(held(), Held::Finished);
+        p.seek(30.0).unwrap();
+        let plays = p.engine.plays();
+        p.toggle().unwrap();
+        assert_eq!((r.snap().track_id, r.snap().position, p.engine.plays()), (Some(22), 30.0, plays + 1));
+        // A pause in between only resumes.
+        p.toggle().unwrap();
+        p.toggle().unwrap();
+        assert_eq!((r.snap().playing, p.engine.plays()), (true, plays + 1));
+        // Songs added after the end are what plays next.
+        p.step().unwrap();
+        p.queue_add(&[33], false).unwrap();
+        p.toggle().unwrap();
+        assert_eq!((r.snap().track_id, r.snap().index), (Some(33), 2));
+
+        // After a restart the song shown is loaded at its place.
+        let again = || Player::detached(Arc::clone(&p.events), Arc::clone(&p.lib), Arc::clone(&p.settings));
+        p.play(&[11, 22, 33], 1).unwrap();
+        p.state.lock().unwrap().position = 42.0;
+        p.save_state();
+        let q = again();
+        q.toggle().unwrap();
+        let st = q.state.lock().unwrap().clone();
+        assert_eq!((st.track_id, st.index, st.position, st.playing, q.engine.plays()), (Some(22), 1, 42.0, true, 1));
+
+        // Closed while an online song played: Play and Next both go on with
+        // the song after it.
+        p.enqueue_paths(&[online.clone()], true);
+        p.step().unwrap();
+        p.save_state();
+        for press in [Player::toggle, Player::next] {
+            let q = again();
+            press(&q).unwrap();
+            let st = q.state.lock().unwrap().clone();
+            assert_eq!((st.track_id, st.index), (Some(33), 2));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A song that ends by itself counts as one play, and one that does not
+    /// open counts as none.
+    #[test]
+    fn a_song_that_ends_counts_once() {
+        let r = rig(&[11, 22]);
+        let p = r.p();
+        let plays = |id| p.lib.track_by_id(id).unwrap()["playCount"].as_i64().unwrap();
+        p.play(&[11, 22], 0).unwrap();
+        p.state.lock().unwrap().position = 204.0;
+        p.ended(true);
+        assert_eq!((plays(11), r.snap().track_id), (1, Some(22)));
+        p.state.lock().unwrap().position = 204.0;
+        p.ended(false);
+        assert_eq!((plays(22), r.skip_count(22)), (0, 0));
+    }
+
+    /// A song gone from the library is passed over, and a queue where nothing
+    /// opens stops, also on repeat.
+    #[test]
+    fn songs_that_do_not_open_are_passed_over() {
+        let r = rig(&[11, 33]);
+        let p = r.p();
+        p.play(&[11, 22, 33], 0).unwrap();
+        let before = p.engine.plays();
+        p.step().unwrap();
+        assert_eq!((r.snap().track_id, p.engine.plays()), (Some(22), before + 1), "the engine is told");
+        p.ended(false);
+        assert_eq!((r.snap().track_id, r.snap().playing), (Some(33), true));
+        p.set_loop("all").unwrap();
+        let mut tries = 0;
+        while r.snap().playing {
+            p.ended(false);
+            tries += 1;
+            assert!(tries < 10, "it goes round for good");
+        }
+        assert_eq!(p.state.lock().unwrap().held, Held::Finished);
+        // Songs that failed before do not count against a new list.
+        p.set_loop("off").unwrap();
+        p.play(&[22, 22, 22, 22], 0).unwrap();
+        while r.snap().playing {
+            p.ended(false);
+        }
+        p.play(&[22, 11], 0).unwrap();
+        p.ended(false);
+        assert_eq!((r.snap().track_id, r.snap().playing), (Some(11), true));
+        // Paused stays paused.
+        p.play(&[11, 22, 33], 0).unwrap();
+        p.toggle().unwrap();
+        p.queue_remove(&[0]).unwrap();
+        p.ended(false);
+        assert_eq!((r.snap().track_id, r.snap().playing), (Some(33), false));
+    }
+
+    /// Taking out the playing song never goes back to one that has been.
+    #[test]
+    fn removing_the_last_song_while_it_plays_does_not_go_back() {
+        let r = rig(&[11, 22, 33]);
+        let p = r.p();
+        p.play(&[11, 22], 1).unwrap();
+        p.queue_remove(&[1]).unwrap();
+        assert_eq!((r.snap().track_id, r.snap().playing), (None, false));
+        // Previous goes to the song before it.
+        p.play(&[11, 22, 33], 2).unwrap();
+        p.queue_remove(&[2]).unwrap();
+        p.prev().unwrap();
+        assert_eq!(r.snap().track_id, Some(22));
+        p.play(&[11, 22], 1).unwrap();
+        p.queue_remove(&[1]).unwrap();
+        // A song added then is the one Play starts.
+        p.queue_add(&[33], false).unwrap();
+        p.toggle().unwrap();
+        assert_eq!((r.snap().track_id, r.snap().index), (Some(33), 1));
+        // On repeat it goes on from the top.
+        p.set_loop("all").unwrap();
+        p.queue_remove(&[1]).unwrap();
+        assert_eq!((r.snap().track_id, r.snap().playing), (Some(11), true));
+        p.set_loop("off").unwrap();
+        // A waiting online song is next, and the queue goes on after it.
+        let online = std::env::temp_dir().join(format!("smp-gone-{}.mp3", std::process::id()));
+        std::fs::write(&online, b"x").unwrap();
+        p.play(&[11, 22, 33], 0).unwrap();
+        p.enqueue_paths(&[online.clone()], true);
+        p.queue_remove(&[0]).unwrap();
+        assert!(r.state_json()["track"]["path"].as_str().unwrap().ends_with(".mp3"));
+        assert_eq!(*p.next_id.lock().unwrap(), Some(22));
+        let _ = std::fs::remove_file(&online);
+    }
+
+    /// Closed while an online song played after the whole queue: the last
+    /// library song is not taken for one still to come.
+    #[test]
+    fn a_used_up_queue_stays_used_up_after_a_restart() {
+        let r = rig(&[11, 22, 33]);
+        let p = r.p();
+        let online = std::env::temp_dir().join(format!("smp-used-{}.mp3", std::process::id()));
+        std::fs::write(&online, b"x").unwrap();
+        p.play(&[11, 22], 1).unwrap();
+        p.enqueue_paths(&[online.clone()], true);
+        p.step().unwrap();
+        p.save_state();
+        let q = Player::detached(Arc::clone(&p.events), Arc::clone(&p.lib), Arc::clone(&p.settings));
+        q.next().unwrap();
+        assert_eq!((q.state.lock().unwrap().track_id, q.engine.plays()), (None, 0));
+        q.queue_add(&[33], false).unwrap();
+        q.toggle().unwrap();
+        assert_eq!(q.state.lock().unwrap().track_id, Some(33));
+        let _ = std::fs::remove_file(&online);
+    }
+
+    /// Next and Previous count as a pick; a song that ends by itself does not.
+    #[test]
+    fn only_the_user_makes_a_pick() {
+        let r = rig(&[11, 22, 33]);
+        r.p().play(&[11, 22, 33], 0).unwrap();
+        let before = r.p().picks();
+        r.p().step().unwrap();
+        assert_eq!(r.p().picks(), before);
+        r.p().next().unwrap();
+        r.p().prev().unwrap();
+        assert_eq!(r.p().picks(), before + 2);
     }
 
     /// Review r2: plays are counted as they are asked for, so a switch or an

@@ -184,8 +184,7 @@ impl Worker {
                 self.shared = Arc::clone(&o.shared);
                 *self.state.cur.lock().unwrap() = Arc::clone(&o.shared);
                 self.written = 0;
-                self.xfading = false;
-                self.mix_buf.clear();
+                self.stop_fade();
                 if let (Some(at), Some(d)) = (heard, self.dec.as_mut()) {
                     // The old ring's unplayed audio is gone with the old
                     // stream: pick the song up again at the heard spot.
@@ -289,8 +288,7 @@ impl Worker {
         self.shared.swap_ring(Arc::new(crate::audio::ring::Ring::new(self.out_rate as usize * ch / 4, ch)));
         self.written = 0;
         self.state.ledger.lock().unwrap().mark(0, at);
-        self.xfading = false;
-        self.mix_buf.clear();
+        self.stop_fade();
         self.res = Some(
             Resampler::new(eff_rate(sr, self.speed), self.out_rate, 2)
                 .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap()),
@@ -341,7 +339,27 @@ impl Worker {
         }
     }
 
+    /// Leave a crossfade that is under way: the song playing carries on and
+    /// the next one, already partly mixed in, starts from its top later.
+    fn stop_fade(&mut self) {
+        if !std::mem::take(&mut self.xfading) {
+            return;
+        }
+        self.mix_buf.clear();
+        if let Some((_, nd, nres, _)) = self.next.as_mut() {
+            let _ = nd.seek(0.0);
+            nres.reset();
+        }
+    }
+
     fn preload(&mut self, path: Option<PathBuf>, plan: NextPlan) {
+        // Asked again for the song already fading in: let it carry on.
+        if self.xfading && self.next.is_some() && path.is_some() && path == self.next_path {
+            self.next_plan = plan;
+            return;
+        }
+        // A fade into a song no longer next would wait for it for good.
+        self.stop_fade();
         self.next_path = path.clone();
         self.next_plan = plan;
         match path {
@@ -745,7 +763,7 @@ fn handle(w: &mut Worker, cmd: Cmd, out: &mut Option<output::Output>) -> bool {
                 )));
                 w.written = 0;
                 w.state.ledger.lock().unwrap().mark(0, seconds);
-                w.xfading = false;
+                w.stop_fade();
                 if let Some(r) = w.res.as_mut() {
                     r.reset();
                 }
@@ -965,5 +983,107 @@ impl Engine {
     /// True when the output stream has signalled an error (device gone).
     pub fn output_dead(&self) -> bool {
         !self.cur().alive.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::*;
+
+    fn wav(path: &Path, seconds: u32) {
+        let data = vec![0u8; (48_000 * seconds * 4) as usize];
+        let mut b = b"RIFF".to_vec();
+        b.extend((36 + data.len() as u32).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend(48_000u32.to_le_bytes());
+        b.extend((48_000u32 * 4).to_le_bytes());
+        b.extend(4u16.to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend(data);
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn feed_until(w: &mut Worker, what: &str, mut done: impl FnMut(&Worker) -> bool) {
+        let start = Instant::now();
+        while !done(w) {
+            assert!(start.elapsed() < Duration::from_secs(20), "never came: {what}");
+            if !w.feed() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// A song queued during a crossfade takes the next one away. The song
+    /// that plays must still report its end, or the player stays silent.
+    #[test]
+    fn a_fade_whose_next_song_is_taken_away_still_ends() {
+        let dir = std::env::temp_dir().join(format!("smp-fade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.wav"), dir.join("b.wav"), dir.join("c.wav"));
+        for f in [&a, &b, &c] {
+            wav(f, 4);
+        }
+        let settings = Arc::new(SettingsFile::load(dir.join("settings.json")));
+        settings.settings.lock().unwrap().crossfade_seconds = 2.0;
+        let (engine, mut w) = Engine::parts(settings);
+        // Plays the ring the way a device would, only faster.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let device = {
+            let (shared, stop) = (Arc::clone(&w.shared), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut buf = vec![0f32; 4096];
+                while !stop.load(Ordering::Relaxed) {
+                    let ring = Arc::clone(&*shared.ring.read().unwrap());
+                    ring.read(&mut buf);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let mut out = None;
+        let plan = |id| NextPlan { id: Some(id), slot: None };
+        let events = |e: &Engine| -> Vec<EngineEv> { e.events.lock().unwrap().try_iter().collect() };
+
+        // Taken away mid-fade.
+        handle(&mut w, Cmd::Play { path: a.clone(), seek: 0.0 }, &mut out);
+        w.preload(Some(b.clone()), plan(2));
+        feed_until(&mut w, "the fade", |w| w.xfading);
+        w.preload(None, NextPlan::default());
+        assert!(!w.xfading && w.mix_buf.is_empty());
+        feed_until(&mut w, "the end", |w| w.dec.is_none());
+        let got = events(&engine);
+        assert!(got.iter().any(|e| matches!(e, EngineEv::Ended { natural: true, .. })));
+        assert!(!got.iter().any(|e| matches!(e, EngineEv::Switched { .. })));
+
+        // Asked for again mid-fade: the fade goes on, with the newest plan.
+        handle(&mut w, Cmd::Play { path: a.clone(), seek: 0.0 }, &mut out);
+        w.preload(Some(b.clone()), plan(2));
+        feed_until(&mut w, "the fade", |w| w.xfading);
+        w.preload(Some(b.clone()), plan(5));
+        assert!(w.xfading);
+
+        // Another song instead: that one fades in, from its top.
+        w.preload(Some(c.clone()), plan(3));
+        assert!(!w.xfading);
+        assert_eq!(w.next.as_ref().unwrap().1.frames_out, 0);
+        feed_until(&mut w, "the switch", |w| w.next.is_none());
+        let got = events(&engine);
+        assert!(got.iter().any(|e| matches!(e, EngineEv::Switched { plan, .. } if plan.id == Some(3))));
+
+        // A jump back out of the fade: the next song starts from its top.
+        handle(&mut w, Cmd::Play { path: a.clone(), seek: 0.0 }, &mut out);
+        w.preload(Some(b.clone()), plan(2));
+        feed_until(&mut w, "some of the next song", |w| w.xfading && w.next.as_ref().is_some_and(|n| n.1.frames_out > 0));
+        handle(&mut w, Cmd::Seek { seconds: 0.5 }, &mut out);
+        assert!(!w.xfading && w.mix_buf.is_empty());
+        assert_eq!(w.next.as_ref().unwrap().1.frames_out, 0);
+
+        stop.store(true, Ordering::Relaxed);
+        device.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -200,6 +200,11 @@ struct Job {
     gen: u64,
     last_progress_at: u128,
     queue_kind: String, // now | queue | next
+    /// What it was fetched for before the user asked to play it now. Playing
+    /// something else puts it back, so a queued song is never lost.
+    queued_as: Option<String>,
+    /// The player's `picks` when it was asked for.
+    picks: u64,
     #[allow(dead_code)]
     started_at: u128,
     tags: Option<SongTags>, // from the Soulseek result, for a YouTube copy
@@ -234,6 +239,7 @@ impl Job {
             "active": self.active,
             "failed": self.failed,
             "mode": self.mode,
+            "queueKind": use_for(self, player_picks()), // null: nothing plays when it is here
             "paths": self.paths,
         });
         // Albums only: how many songs made it and which did not.
@@ -248,6 +254,7 @@ impl Job {
 
 struct Results {
     query: String,
+    sources: (bool, bool), // Soulseek and YouTube, as they were for this search
     songs: Vec<Value>,
     albums: Vec<Value>,
     videos: Vec<Value>,
@@ -290,6 +297,7 @@ impl Online {
             inner: Arc::new(Mutex::new(Inner {
                 results: Results {
                     query: String::new(),
+                    sources: (false, false),
                     songs: Vec::new(),
                     albums: Vec::new(),
                     videos: Vec::new(),
@@ -325,9 +333,23 @@ impl Online {
     /// way the original does, results pushed as they arrive.
     pub fn search(&self, q: &str, force: bool) {
         let query = q.trim().to_string();
-        {
+        let (use_peers, use_youtube) = {
+            let s = self.settings.settings.lock().unwrap();
+            (s.page_flag("online", "slskd", true), s.page_flag("online", "youtube", true))
+        };
+        let problem = if query.chars().count() < MIN_QUERY_LEN {
+            "Type at least 3 letters to search online."
+        } else if !use_peers && !use_youtube {
+            "Both online sources are off in Settings."
+        } else {
+            ""
+        };
+        // The run number moves with the results, under one lock: an older
+        // search that checks it there can never write into the newer one.
+        let epoch = {
             let mut g = self.inner.lock().unwrap();
-            if !force && query == g.results.query && !query.is_empty() {
+            let same = query == g.results.query && g.results.sources == (use_peers, use_youtube);
+            if !force && same && !query.is_empty() {
                 drop(g);
                 self.emit_results();
                 return;
@@ -335,30 +357,17 @@ impl Online {
             g.by_key.clear();
             g.results = Results {
                 query: query.clone(),
+                sources: (use_peers, use_youtube),
                 songs: Vec::new(),
                 albums: Vec::new(),
                 videos: Vec::new(),
                 searching_peers: false,
                 searching_youtube: false,
-                peers_problem: String::new(),
+                peers_problem: problem.into(),
             };
-        }
-        let epoch = self.run.fetch_add(1, Ordering::SeqCst) + 1;
-        if query.chars().count() < MIN_QUERY_LEN {
-            let mut g = self.inner.lock().unwrap();
-            g.results.peers_problem = "Type at least 3 letters to search online.".into();
-            drop(g);
-            self.emit_results();
-            return;
-        }
-        let (use_peers, use_youtube) = {
-            let s = self.settings.settings.lock().unwrap();
-            (s.page_flag("online", "slskd", true), s.page_flag("online", "youtube", true))
+            self.run.fetch_add(1, Ordering::SeqCst) + 1
         };
-        if !use_peers && !use_youtube {
-            let mut g = self.inner.lock().unwrap();
-            g.results.peers_problem = "Both online sources are off in Settings.".into();
-            drop(g);
+        if !problem.is_empty() {
             self.emit_results();
             return;
         }
@@ -740,21 +749,16 @@ fn peers_loop(
     epoch: u64,
 ) {
     let alive = || run.load(Ordering::SeqCst) == epoch;
-    {
-        let mut g = inner.lock().unwrap();
-        g.results.searching_peers = true;
+    if !update_results(&inner, &events, alive, |g| g.results.searching_peers = true) {
+        return;
     }
-    emit(&inner, &events);
     let created = match slskd.api("POST", "/searches", Some(&json!({ "searchText": query }))) {
         Ok(v) => v["id"].as_str().unwrap_or("").to_string(),
         Err(e) => {
-            if alive() {
-                let mut g = inner.lock().unwrap();
+            update_results(&inner, &events, alive, |g| {
                 g.results.peers_problem = error_text(&e);
                 g.results.searching_peers = false;
-                drop(g);
-                emit(&inner, &events);
-            }
+            });
             return;
         }
     };
@@ -769,47 +773,53 @@ fn peers_loop(
             Err(_) => false,
         };
         if let Ok(resp) = responses {
-            let (mut songs, mut albums) =
+            let (songs, albums) =
                 build_results(resp.as_array().map(|a| a.as_slice()).unwrap_or(&[]), query);
-            if !alive() {
+            let shown = update_results(&inner, &events, alive, |g| {
+                for r in songs.iter().chain(albums.iter()) {
+                    let rid = r["resultId"].as_str().unwrap_or("").to_string();
+                    g.by_key.insert(rid, r.clone());
+                }
+                g.results.songs = songs;
+                g.results.albums = albums;
+                g.results.searching_peers = !finished;
+            });
+            if !shown {
                 break;
             }
-            let mut g = inner.lock().unwrap();
-            for s in songs.iter_mut() {
-                let rid = s["resultId"].as_str().unwrap_or("").to_string();
-                g.by_key.insert(rid, s.clone());
-            }
-            for a in albums.iter_mut() {
-                let rid = a["resultId"].as_str().unwrap_or("").to_string();
-                g.by_key.insert(rid, a.clone());
-            }
-            g.results.songs = songs;
-            g.results.albums = albums;
-            g.results.searching_peers = !finished;
-            drop(g);
-            emit(&inner, &events);
         }
         if finished {
             break;
         }
     }
     end_search(&slskd, &created);
-    if alive() {
+    update_results(&inner, &events, alive, |g| g.results.searching_peers = false);
+}
+
+/// Change the results and show them, but only while this search is the newest.
+fn update_results(
+    inner: &Arc<Mutex<Inner>>,
+    events: &Arc<Events>,
+    alive: impl Fn() -> bool,
+    change: impl FnOnce(&mut Inner),
+) -> bool {
+    {
         let mut g = inner.lock().unwrap();
-        g.results.searching_peers = false;
-        drop(g);
-        emit(&inner, &events);
+        if !alive() {
+            return false;
+        }
+        change(&mut g);
     }
+    emit(inner, events);
+    true
 }
 
 /// The YouTube side: hidden yt-dlp lists the top videos while typing.
 fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run: Arc<AtomicU64>, epoch: u64) {
     let alive = || run.load(Ordering::SeqCst) == epoch;
-    {
-        let mut g = inner.lock().unwrap();
-        g.results.searching_youtube = true;
+    if !update_results(&inner, &events, alive, |g| g.results.searching_youtube = true) {
+        return;
     }
-    emit(&inner, &events);
     let args: Vec<String> = vec![
         "--flat-playlist".into(),
         "--dump-json".into(),
@@ -817,18 +827,14 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
         format!("ytsearch6:{query}"),
     ];
     let Ok(mut child) = net::spawn_hidden(&net::yt_dlp_path(), &args) else {
-        let mut g = inner.lock().unwrap();
-        g.results.searching_youtube = false;
-        g.results.peers_problem = "The video search could not start: yt-dlp is missing.".into();
-        drop(g);
-        emit(&inner, &events);
+        update_results(&inner, &events, alive, |g| {
+            g.results.searching_youtube = false;
+            g.results.peers_problem = "The video search could not start: yt-dlp is missing.".into();
+        });
         return;
     };
     let Some(stdout) = child.stdout.take() else {
-        let mut g = inner.lock().unwrap();
-        g.results.searching_youtube = false;
-        drop(g);
-        emit(&inner, &events);
+        update_results(&inner, &events, alive, |g| g.results.searching_youtube = false);
         return;
     };
     // Its error text is kept for the search box and drained so it never blocks.
@@ -847,8 +853,17 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
         }).ok();
     }
     // A newer search ends this one's yt-dlp copy instead of letting it run on.
-    if let Some(mut old) = search_child().lock().unwrap().replace(child) {
+    // The lock is let go before the slow part, and a search that was itself
+    // replaced while starting ends its own copy, never the newer one.
+    let (old, replaced) = {
+        let mut slot = search_child().lock().unwrap();
+        if alive() { (slot.replace(child), false) } else { (Some(child), true) }
+    };
+    if let Some(mut old) = old {
         net::end_tree(&mut old);
+    }
+    if replaced {
+        return;
     }
     let mut out = BufReader::new(stdout);
     let mut line = String::new();
@@ -857,33 +872,35 @@ fn youtube_loop(inner: Arc<Mutex<Inner>>, events: Arc<Events>, query: &str, run:
         if !alive() {
             break;
         }
-        if let Some(mut v) = youtube_song(&line) {
-            let rid = v["resultId"].as_str().unwrap_or("").to_string();
-            {
-                let mut g = inner.lock().unwrap();
-                g.by_key.insert(rid, v.clone());
+        if let Some(v) = youtube_song(&line) {
+            found.push(v.clone());
+            let shown = update_results(&inner, &events, alive, |g| {
+                g.by_key.insert(v["resultId"].as_str().unwrap_or("").to_string(), v);
+                g.results.videos = found.clone();
+            });
+            if !shown {
+                break;
             }
-            found.push(std::mem::take(&mut v));
-            let mut g = inner.lock().unwrap();
-            g.results.videos = found.clone();
-            drop(g);
-            emit(&inner, &events);
         }
         line.clear();
     }
     if alive() {
-        let status = search_child().lock().unwrap().take().and_then(|mut c| c.wait().ok());
+        let mine = {
+            let mut slot = search_child().lock().unwrap();
+            if alive() { slot.take() } else { None }
+        };
+        let status = mine.and_then(|mut c| c.wait().ok());
         let failed = status.is_some_and(|st| !st.success());
-        let mut g = inner.lock().unwrap();
-        g.results.searching_youtube = false;
-        if failed && g.results.videos.is_empty() {
+        update_results(&inner, &events, alive, |g| {
+            g.results.searching_youtube = false;
+            if !failed || !g.results.videos.is_empty() {
+                return;
+            }
             let err = err_lines.lock().unwrap().last().cloned().unwrap_or_default();
             let err = err.strip_prefix("ERROR: ").unwrap_or(&err);
             let err: String = err.chars().take(140).collect();
             g.results.peers_problem = format!("The video search failed{}{}", if err.is_empty() { "" } else { ": " }, err);
-        }
-        drop(g);
-        emit(&inner, &events);
+        });
     }
 }
 
@@ -908,6 +925,17 @@ fn play_or_queue(paths: &[PathBuf], result_id: &str, kind: &str) {
     play_now(paths, result_id);
 }
 
+fn player_picks() -> u64 {
+    PLAYER.get().and_then(|w| w.upgrade()).map_or(0, |p| p.picks())
+}
+
+/// What a fetched song is for. A stream that comes in after the user started
+/// something else does not cut it off: a queued song goes back to the queue,
+/// any other one only stays in the cache.
+fn use_for(j: &Job, picks: u64) -> Option<&str> {
+    if is_stream(j) && j.picks != picks { j.queued_as.as_deref() } else { Some(&j.queue_kind) }
+}
+
 fn play_now(paths: &[PathBuf], result_id: &str) {
     let cover = result_id
         .strip_prefix("youtube|")
@@ -921,69 +949,94 @@ fn play_now(paths: &[PathBuf], result_id: &str) {
 impl Online {
     /// Stream now: play the result as soon as a copy is in the cache folder.
     pub fn stream(&self, rid: &str) -> Value {
-        if let Some(path) = self.cached_copy(rid) {
+        // The kept copy and the fetch are looked for under one lock, so a
+        // fetch that ends right now is not started a second time.
+        let mut g = self.inner.lock().unwrap();
+        if let Some(path) = fresh_copy(&g, rid) {
+            let old = take_streams(&mut g, "");
+            drop(g);
             play_now(&[path], rid);
+            self.stop_jobs(old); // can wait on slskd, so the song starts first
             return json!({ "ok": true, "started": true });
         }
+        // Already on its way for the queue: play it as soon as it is here.
+        let coming = g.jobs.get_mut(rid).filter(|j| j.mode == "play").map(|j| {
+            if j.queue_kind != "now" {
+                j.queued_as = Some(std::mem::replace(&mut j.queue_kind, "now".into()));
+            }
+            j.picks = player_picks();
+            j.to_json()
+        });
+        if let Some(j) = coming {
+            let old = take_streams(&mut g, rid);
+            drop(g);
+            self.events.emit("download.progress", j);
+            self.stop_jobs(old);
+            return json!({ "ok": true, "jobId": rid });
+        }
+        drop(g);
         let res = match self.inner.lock().unwrap().by_key.get(rid).cloned() {
             Some(r) => r,
             None => return json!({ "ok": false, "error": "The result is gone. Search again." }),
         };
-        match self.start_job(rid, &res, "play") {
+        match self.start_job(rid, &res, "play", "now") {
             Ok(job) => {
-                // One stream at a time: a newer pick replaces the old one, so
-                // a slow earlier stream can never finish over the new song.
-                let old: Vec<Job> = {
-                    let mut g = self.inner.lock().unwrap();
-                    let keys: Vec<String> = g
-                        .jobs
-                        .iter()
-                        .filter(|(k, j)| j.mode == "play" && *k != &job)
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    keys.iter().filter_map(|k| g.jobs.remove(k)).collect()
-                };
-                for mut j in old {
-                    stop_job(&mut j, Some(&self.slskd));
-                    clean_partial(&j);
-                }
                 // The page follows a stream like a download (progress, error, done).
-                let j = self.inner.lock().unwrap().jobs.get(&job).map(|j| j.to_json());
+                let (old, j) = {
+                    let mut g = self.inner.lock().unwrap();
+                    (take_streams(&mut g, &job), g.jobs.get(&job).map(|j| j.to_json()))
+                };
                 if let Some(j) = j {
                     self.events.emit("download.progress", j);
                 }
+                self.stop_jobs(old);
                 json!({ "ok": true, "jobId": job })
             }
             Err(e) => json!({ "ok": false, "error": e }),
         }
     }
 
+    fn stop_jobs(&self, jobs: Vec<Job>) {
+        for mut j in jobs {
+            stop_job(&mut j, Some(&self.slskd));
+            clean_partial(&j);
+        }
+    }
+
     /// The play copy of a result, while it is still there and fresh.
     fn cached_copy(&self, rid: &str) -> Option<PathBuf> {
-        let (path, at) = self.inner.lock().unwrap().cached.get(rid).cloned()?;
-        let path = PathBuf::from(path);
-        (path.is_file() && now_ms().saturating_sub(at) < CACHE_LIFE_MS).then_some(path)
+        fresh_copy(&self.inner.lock().unwrap(), rid)
     }
 
     /// Fetch a result into the cache and add it to the queue (or play it next)
     /// instead of playing it now.
     pub fn queue(&self, rid: &str, next: bool) -> Value {
-        if let Some(path) = self.cached_copy(rid) {
-            play_or_queue(&[path], rid, if next { "next" } else { "queue" });
+        let kind = if next { "next" } else { "queue" };
+        // Looked for under one lock, like `stream`.
+        let mut g = self.inner.lock().unwrap();
+        if let Some(path) = fresh_copy(&g, rid) {
+            drop(g);
+            play_or_queue(&[path], rid, kind);
             return json!({ "ok": true, "started": true });
         }
+        // Already on its way: the same fetch serves the queue. One about to
+        // play still does, and goes to the queue if something else is picked.
+        if let Some(j) = g.jobs.get_mut(rid).filter(|j| j.mode == "play") {
+            if is_stream(j) && j.picks == player_picks() {
+                j.queued_as = Some(kind.into());
+            } else {
+                j.queue_kind = kind.into();
+                j.queued_as = None;
+            }
+            return json!({ "ok": true, "jobId": rid });
+        }
+        drop(g);
         let res = match self.inner.lock().unwrap().by_key.get(rid).cloned() {
             Some(r) => r,
             None => return json!({ "ok": false, "error": "The result is gone. Search again." }),
         };
-        match self.start_job(rid, &res, "play") {
-            Ok(job) => {
-                let mut g = self.inner.lock().unwrap();
-                if let Some(j) = g.jobs.get_mut(&job) {
-                    j.queue_kind = if next { "next".to_string() } else { "queue".to_string() };
-                }
-                json!({ "ok": true, "jobId": job })
-            }
+        match self.start_job(rid, &res, "play", kind) {
+            Ok(job) => json!({ "ok": true, "jobId": job }),
             Err(e) => json!({ "ok": false, "error": e }),
         }
     }
@@ -994,7 +1047,7 @@ impl Online {
             Some(r) => r,
             None => return json!({ "ok": false, "error": "The result is gone. Search again." }),
         };
-        match self.start_job(rid, &res, "keep") {
+        match self.start_job(rid, &res, "keep", "now") {
             Ok(job) => json!({ "ok": true, "jobId": job }),
             Err(e) => json!({ "ok": false, "error": e }),
         }
@@ -1021,13 +1074,13 @@ impl Online {
             clean_partial(&j);
         }
         self.run.fetch_add(1, Ordering::SeqCst);
-        if let Some(c) = search_child().lock().unwrap().take() {
-            let mut c = c;
+        let search = search_child().lock().unwrap().take();
+        if let Some(mut c) = search {
             net::end_tree(&mut c);
         }
     }
 
-    fn start_job(&self, rid: &str, res: &Value, mode: &str) -> Result<String, String> {
+    fn start_job(&self, rid: &str, res: &Value, mode: &str, queue_kind: &str) -> Result<String, String> {
         let title = res["title"].as_str().unwrap_or("Online song").to_string();
         let song_key = format!(
             "{}|{}",
@@ -1051,7 +1104,13 @@ impl Online {
             if g.jobs.contains_key(rid) {
                 return Err("This result is already being fetched".into());
             }
-            if g.jobs.values().any(|j| j.song_key == song_key) {
+            // A stream of another copy does not count when this one replaces it
+            // or when it came too late to play.
+            let picks = player_picks();
+            let replaces = |j: &Job| {
+                mode == "play" && is_stream(j) && j.queued_as.is_none() && (queue_kind == "now" || j.picks != picks)
+            };
+            if g.jobs.values().any(|j| j.song_key == song_key && !replaces(j)) {
                 return Err("That song is already being fetched".into());
             }
         }
@@ -1092,7 +1151,9 @@ impl Online {
             youtube_percent: 0,
             gen: 0,
             last_progress_at: 0,
-            queue_kind: "now".into(),
+            queue_kind: queue_kind.into(),
+            queued_as: None,
+            picks: player_picks(),
             started_at: now_ms(),
             tags,
             files,
@@ -1152,6 +1213,39 @@ impl Online {
     }
 }
 
+fn fresh_copy(inner: &Inner, rid: &str) -> Option<PathBuf> {
+    let (path, at) = inner.cached.get(rid)?;
+    let path = PathBuf::from(path);
+    (path.is_file() && now_ms().saturating_sub(*at) < CACHE_LIFE_MS).then_some(path)
+}
+
+/// One stream at a time: a newer pick replaces the old one, so a slow earlier
+/// stream can never finish over the new song. Takes the replaced ones out for
+/// `stop_jobs`. Songs fetched for the queue carry on, also one the user had
+/// asked to play in the meantime.
+fn take_streams(inner: &mut Inner, except: &str) -> Vec<Job> {
+    let mut gone: Vec<String> = Vec::new();
+    for (key, j) in inner.jobs.iter_mut().filter(|(k, j)| *k != except && is_stream(j)) {
+        match j.queued_as.take() {
+            Some(kind) => j.queue_kind = kind,
+            None => gone.push(key.clone()),
+        }
+    }
+    gone.iter().filter_map(|k| inner.jobs.remove(k)).collect()
+}
+
+/// A song fetched to play right away, not one meant for the queue.
+fn is_stream(j: &Job) -> bool {
+    j.mode == "play" && j.queue_kind == "now"
+}
+
+/// The song a failed download did fetch: only the last move went wrong. It is
+/// kept as a play copy, so trying again does not fetch it a second time.
+fn unmoved_copy(j: &Job) -> Option<String> {
+    let fetched = j.failed && j.mode == "keep" && j.youtube_url.is_some();
+    j.youtube_path.clone().filter(|p| fetched && Path::new(p).is_file())
+}
+
 /// Poll downloads on a worker until the queue empties.
 fn job_loop(
     inner: Arc<Mutex<Inner>>,
@@ -1183,7 +1277,7 @@ fn job_loop(
                 if j.active {
                     if let Some(ready) = j.ready.take() {
                         // Already fetched to play: copy it, the player may have it open.
-                        // A copy that fails is fetched again on the next tick.
+                        // One that has gone is fetched again on the next tick.
                         copy_ready(&mut j, &ready);
                     } else if j.youtube_started {
                         tick_youtube(&mut j, now);
@@ -1199,7 +1293,9 @@ fn job_loop(
                     g.jobs.insert(key.clone(), j);
                 } else {
                     // Only a play copy lives on in the job's folder.
-                    if j.mode == "keep" || j.failed {
+                    if let Some(path) = unmoved_copy(&j) {
+                        g.cached.insert(j.key.clone(), (path, now));
+                    } else if j.mode == "keep" || j.failed {
                         remove_job_folder(&j);
                     }
                     done_keys.push(key.clone());
@@ -1293,22 +1389,30 @@ fn remove_job_folder(j: &Job) {
     });
 }
 
-/// Half-made files from downloads that never ended. Finished songs stay: the
-/// saved queue may still name them.
+/// Clears the play cache when the app opens: half-made files from downloads
+/// that never ended, and songs older than the cache keeps them. The saved
+/// queue only holds library songs, so it never needs one of these.
 pub fn sweep_leftovers() {
-    sweep_folder(&youtube_cache(), true);
+    let oldest = SystemTime::now().checked_sub(Duration::from_millis(CACHE_LIFE_MS as u64));
+    sweep_folder(&youtube_cache(), true, oldest);
 }
 
-fn sweep_folder(folder: &Path, top: bool) {
+fn sweep_folder(folder: &Path, top: bool, oldest: Option<SystemTime>) {
     let Ok(rd) = std::fs::read_dir(folder) else { return };
     for e in rd.flatten() {
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() {
             if top {
-                sweep_folder(&e.path(), false);
+                sweep_folder(&e.path(), false, oldest);
                 let _ = std::fs::remove_dir(e.path()); // only when empty
             }
-        } else if is_leftover(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        // A job folder's finished song is always .m4a; the rest is on its way there.
+        let half = is_leftover(&name) || (!top && !name.ends_with(".m4a"));
+        let old = || oldest.is_some_and(|t| e.metadata().and_then(|m| m.modified()).is_ok_and(|m| m < t));
+        if half || old() {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -1426,7 +1530,7 @@ fn start_youtube(j: &mut Job) {
     let folder = match new_job_folder(&youtube_cache()) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("online: no folder for the download: {e}");
+            log_problem(&format!("no folder for the download: {e}"));
             j.active = false;
             j.failed = true;
             j.label = "The download folder could not be made".into();
@@ -1466,7 +1570,8 @@ fn start_youtube(j: &mut Job) {
             j.child = Some(Arc::new(Mutex::new(child)));
             j.requested_at = now_ms();
         }
-        Err(_) => {
+        Err(e) => {
+            log_problem(&format!("yt-dlp did not start: {e}"));
             j.active = false;
             j.failed = true;
             j.label = "yt-dlp is missing, so nothing could be fetched".into();
@@ -1474,22 +1579,42 @@ fn start_youtube(j: &mut Job) {
     }
 }
 
+/// The real reason a download went wrong, in `download.log` in the app folder.
+/// The app has no console, so an error printed there is lost.
+fn log_problem(text: &str) {
+    if cfg!(test) {
+        eprintln!("online: {text}");
+        return;
+    }
+    let path = crate::settings::app_dir().join("download.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = std::io::Write::write_all(&mut f, format!("{} {text}\n", now_ms() / 1000).as_bytes());
+    }
+}
+
 /// yt-dlp's error in plain words. The raw line names files and codes, so it
-/// only goes to the error output.
+/// only goes to the log.
 fn youtube_problem(raw: &str) -> &'static str {
     let e = raw.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    // Windows numbers its network errors like its file errors.
+    let network = has(&["getaddrinfo", "timed out", "winerror 100", "winerror 110", "winerror 1231]"]);
     if has(&["no space left", "winerror 112", "not enough space"]) {
         "The disk is full, so the song could not be saved"
-    } else if has(&["winerror", "access is denied", "permission denied", "unable to rename"]) {
+    } else if !network && has(&["winerror", "access is denied", "permission denied", "unable to rename"]) {
         "Windows would not let the song be saved. Try again in a moment."
+    } else if has(&["ffmpeg not found", "ffprobe not found", "ffprobe and ffmpeg not found"]) {
+        "ffmpeg is missing, so the song could not be saved"
     } else if has(&["not a bot", "http error 429", "http error 403"]) {
         "YouTube is refusing downloads right now. Try again later."
     } else if has(&["confirm your age", "age-restricted"]) {
         "YouTube wants a signed-in adult for this video. Pick another result."
     } else if has(&["private video", "video unavailable", "not available", "been removed", "members-only"]) {
         "This video is not available. Pick another result."
-    } else if has(&["getaddrinfo", "timed out", "connection", "unable to download"]) {
+    } else if network || has(&["connection", "unable to download"]) {
         "YouTube could not be reached. Check the internet connection."
     } else {
         "YouTube could not give this song. Try again or pick another result."
@@ -1543,7 +1668,7 @@ fn tick_youtube(j: &mut Job, now: u128) {
             j.failed = true;
             j.label = match &j.youtube_error {
                 Some(e) => {
-                    eprintln!("online: yt-dlp: {e}");
+                    log_problem(&format!("yt-dlp: {e}"));
                     youtube_problem(e).into()
                 }
                 None if ok => "Nothing came back from YouTube".into(),
@@ -1555,7 +1680,7 @@ fn tick_youtube(j: &mut Job, now: u128) {
         // A copy standing in for a Soulseek song takes that song's tags.
         if let Some(tags) = &j.tags {
             if let Err(e) = write_tags(&path, tags) {
-                eprintln!("online: could not write the tags into {}: {e}", path.display());
+                log_problem(&format!("could not write the tags into {}: {e}", path.display()));
             }
         }
         finish(j, path);
@@ -1788,7 +1913,9 @@ fn finish(j: &mut Job, path: PathBuf) {
 fn hand_over(j: &mut Job, paths: &[PathBuf]) -> Vec<PathBuf> {
     j.percent = 100;
     if j.mode == "play" {
-        play_or_queue(paths, &j.key, &j.queue_kind);
+        if let Some(kind) = use_for(j, player_picks()) {
+            play_or_queue(paths, &j.key, kind);
+        }
         return Vec::new();
     }
     let Some(target) = j.target.clone() else { return paths.to_vec() };
@@ -1828,13 +1955,19 @@ fn copy_ready(j: &mut Job, src: &Path) {
         j.percent = 100;
         j.active = false;
         j.paths = vec![dest.to_string_lossy().into_owned()];
+    } else if std::fs::File::open(src).is_ok() {
+        // The song is fine, the Downloads folder is not: fetching it again
+        // would end the same way.
+        j.active = false;
+        j.failed = true;
+        j.label = MOVE_PROBLEM.into();
     }
 }
 
 /// Copy a file; a copy that breaks off leaves nothing behind.
 fn copy_whole(src: &Path, dest: &Path) -> Option<()> {
     if let Err(e) = std::fs::copy(src, dest) {
-        eprintln!("online: could not copy to {}: {e}", dest.display());
+        log_problem(&format!("could not copy to {}: {e}", dest.display()));
         let _ = std::fs::remove_file(dest);
         return None;
     }
@@ -2027,6 +2160,8 @@ mod tests {
             gen: 0,
             last_progress_at: 0,
             queue_kind: "now".into(),
+            queued_as: None,
+            picks: 0,
             started_at: 0,
             tags: None,
             files,
@@ -2303,9 +2438,61 @@ mod tests {
         }
         std::fs::write(empty.join("A.temp.m4a"), b"x").unwrap();
         std::fs::write(full.join("B.m4a"), b"x").unwrap();
-        sweep_folder(&dir, true);
+        std::fs::write(full.join("B.webm"), b"x").unwrap();
+        sweep_folder(&dir, true, None);
         assert!(dir.join("Song.m4a").is_file() && dir.join("My temp.m4a").is_file() && full.join("B.m4a").is_file());
         assert!(!dir.join("Song.temp.m4a").exists() && !dir.join("Song.webm.part").exists() && !empty.exists());
+        assert!(!full.join("B.webm").exists(), "not yet a finished song");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_sweep_takes_songs_older_than_the_cache_keeps() {
+        let dir = scratch("sweep-old");
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for (folder, age) in [("old", day * 15), ("new", day * 13)] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            let f = std::fs::File::create(dir.join(folder).join("Song.m4a")).unwrap();
+            f.set_modified(now - age).unwrap();
+        }
+        sweep_folder(&dir, true, Some(now - day * 14));
+        assert!(!dir.join("old").exists(), "its folder goes too");
+        assert!(dir.join("new").join("Song.m4a").is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playing_a_song_leaves_the_ones_for_the_queue_alone() {
+        let mut j = album_job(Vec::new());
+        assert!(!is_stream(&j), "a download is not a stream");
+        j.mode = "play".into();
+        assert!(is_stream(&j));
+        for kind in ["queue", "next"] {
+            j.queue_kind = kind.into();
+            assert!(!is_stream(&j));
+        }
+    }
+
+    #[test]
+    fn a_song_that_could_not_be_moved_is_kept_for_the_next_try() {
+        let dir = scratch("unmoved");
+        let song = dir.join("Song.m4a");
+        std::fs::write(&song, b"music").unwrap();
+        // A file where the Downloads folder should be: nothing can go in it.
+        let blocked = dir.join("Downloads");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut j = youtube_job(&dir, &blocked);
+        j.youtube_url = Some("https://example.invalid/x".into());
+        j.youtube_path = Some(song.to_string_lossy().into_owned());
+        finish(&mut j, song.clone());
+        assert!(j.failed && j.label == MOVE_PROBLEM);
+        assert_eq!(unmoved_copy(&j), j.youtube_path);
+        // The next try copies it, and stops with the same reason.
+        let mut again = youtube_job(&dir, &blocked);
+        copy_ready(&mut again, &song);
+        assert!(again.failed && !again.active && again.label == MOVE_PROBLEM);
+        assert!(song.is_file());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2323,6 +2510,143 @@ mod tests {
         }
         assert!(youtube_problem("ERROR: HTTP Error 403: Forbidden").contains("refusing"));
         assert!(youtube_problem("ERROR: [WinError 5] Access is denied").contains("Windows"));
+        for raw in ["[WinError 10054] An existing connection was forcibly closed", "[WinError 10061] No connection could be made", "[WinError 11001] getaddrinfo failed"] {
+            assert!(youtube_problem(raw).contains("internet"), "{raw}");
+        }
+        for raw in ["[WinError 206] The filename or extension is too long", "[WinError 33] another process has locked a portion of the file"] {
+            assert!(youtube_problem(raw).contains("Windows"), "{raw}");
+        }
+        assert!(youtube_problem("ERROR: Postprocessing: ffprobe and ffmpeg not found.").contains("ffmpeg"));
+    }
+
+    struct Bench {
+        online: Option<Online>,
+        events: Arc<Events>,
+        _data: crate::library::case_rig::DataDir,
+    }
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            drop(self.online.take()); // the database closes before its folder goes
+        }
+    }
+    fn bench(name: &str) -> Bench {
+        let data = crate::library::case_rig::DataDir::new(name);
+        let events = Events::new();
+        let lib = Arc::new(Library::open(&data.root.join("t.db"), Arc::clone(&events)).unwrap());
+        let settings = Arc::new(SettingsFile::load(data.root.join("settings.json")));
+        let online = Online::new(Arc::clone(&events), settings, lib, std::sync::mpsc::channel().0);
+        Bench { online: Some(online), events, _data: data }
+    }
+    fn play_job(kind: &str) -> Job {
+        let mut j = album_job(Vec::new());
+        j.mode = "play".into();
+        j.queue_kind = kind.into();
+        j
+    }
+
+    #[test]
+    fn an_older_search_never_writes_into_a_newer_one() {
+        let b = bench("online-search");
+        let o = b.online.as_ref().unwrap();
+        let first = o.run.fetch_add(1, Ordering::SeqCst) + 1;
+        let alive = || o.run.load(Ordering::SeqCst) == first;
+        assert!(update_results(&o.inner, &b.events, alive, |g| g.results.searching_youtube = true));
+        o.run.fetch_add(1, Ordering::SeqCst);
+        assert!(!update_results(&o.inner, &b.events, alive, |g| g.results.searching_youtube = false));
+        assert!(o.inner.lock().unwrap().results.searching_youtube, "the newer search still runs");
+    }
+
+    #[test]
+    fn a_late_stream_does_not_cut_off_a_newer_pick() {
+        let mut j = play_job("now");
+        assert_eq!(use_for(&j, 0), Some("now"));
+        assert_eq!(use_for(&j, 1), None);
+        j.queued_as = Some("queue".into());
+        assert_eq!(use_for(&j, 1), Some("queue"));
+        assert_eq!(use_for(&play_job("next"), 1), Some("next"));
+    }
+
+    #[test]
+    fn another_copy_replaces_a_stuck_stream_of_the_same_song() {
+        let b = bench("online-copy");
+        let o = b.online.as_ref().unwrap();
+        // The fetching thread counts as running already, so nothing is fetched.
+        o.poller.store(true, Ordering::SeqCst);
+        let copy = json!({ "title": "Night Bus", "artist": "Someone", "files": [] });
+        let key = format!("{}|{}", net::normalize("Someone", true), net::normalize("Night Bus", true));
+        let mut stuck = play_job("now");
+        stuck.song_key = key;
+        o.inner.lock().unwrap().jobs.insert("stuck".into(), stuck);
+        assert!(o.start_job("new", &copy, "play", "queue").is_err(), "the queue would get it twice");
+        o.inner.lock().unwrap().jobs.get_mut("stuck").unwrap().picks = 99;
+        assert!(o.start_job("late", &copy, "play", "queue").is_ok(), "that stream will not play any more");
+        o.inner.lock().unwrap().jobs.remove("late");
+        assert!(o.start_job("new", &copy, "play", "now").is_ok());
+    }
+
+    #[test]
+    fn queueing_a_song_that_is_on_its_way_never_loses_it() {
+        let b = bench("online-queue-coming");
+        let o = b.online.as_ref().unwrap();
+        o.inner.lock().unwrap().jobs.insert("a".into(), play_job("now"));
+        assert_eq!(o.queue("a", false)["ok"], json!(true));
+        {
+            let mut g = o.inner.lock().unwrap();
+            let j = g.jobs.get_mut("a").unwrap();
+            assert_eq!((use_for(j, 0), use_for(j, 1)), (Some("now"), Some("queue")));
+            j.queued_as = None;
+            j.picks = 99; // something else was picked since
+            assert_eq!(j.to_json()["queueKind"], json!(null));
+        }
+        assert_eq!(o.queue("a", true)["ok"], json!(true));
+        assert_eq!(o.inner.lock().unwrap().jobs["a"].to_json()["queueKind"], json!("next"));
+    }
+
+    #[test]
+    fn a_search_that_cannot_run_says_why_with_its_results() {
+        let b = bench("online-short");
+        let o = b.online.as_ref().unwrap();
+        o.search("ab", false);
+        let g = o.inner.lock().unwrap();
+        assert_eq!(g.results.query, "ab");
+        assert!(g.results.peers_problem.contains("3 letters"));
+    }
+
+    #[test]
+    fn playing_a_song_on_its_way_to_the_queue_plays_that_one() {
+        let b = bench("online-promote");
+        let o = b.online.as_ref().unwrap();
+        for (key, kind) in [("a", "queue"), ("b", "now"), ("c", "next")] {
+            o.inner.lock().unwrap().jobs.insert(key.into(), play_job(kind));
+        }
+        assert_eq!(o.stream("a")["ok"], json!(true));
+        {
+            let g = o.inner.lock().unwrap();
+            assert_eq!(g.jobs["a"].queue_kind, "now");
+            assert!(!g.jobs.contains_key("b"), "the older stream ends");
+            assert_eq!(g.jobs["c"].queue_kind, "next", "a queued song carries on");
+        }
+        // Another pick puts the first one back in the queue, not away.
+        assert_eq!(o.stream("c")["ok"], json!(true));
+        let g = o.inner.lock().unwrap();
+        assert_eq!((g.jobs["a"].queue_kind.as_str(), g.jobs["c"].queue_kind.as_str()), ("queue", "now"));
+    }
+
+    #[test]
+    fn playing_a_kept_copy_ends_the_older_stream() {
+        let b = bench("online-kept");
+        let o = b.online.as_ref().unwrap();
+        let song = b._data.root.join("Song.m4a");
+        std::fs::write(&song, b"x").unwrap();
+        {
+            let mut g = o.inner.lock().unwrap();
+            g.cached.insert("kept".into(), (song.to_string_lossy().into_owned(), now_ms()));
+            g.jobs.insert("slow".into(), play_job("now"));
+            g.jobs.insert("later".into(), play_job("queue"));
+        }
+        assert_eq!(o.stream("kept")["started"], json!(true));
+        let g = o.inner.lock().unwrap();
+        assert!(!g.jobs.contains_key("slow") && g.jobs.contains_key("later"));
     }
 
     #[test]

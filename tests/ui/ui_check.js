@@ -620,6 +620,12 @@ async page => {
     check("several songs read as a count", !!many && many.title === "3 songs");
     const q = await toastAfter("() => addToQueue(['t7'])");
     check("adding to the queue names the song", !!q && q.title === "Song number 7" && q.text === "Added to the queue");
+    const failed = await toastAfter("() => window.__smp.event('download.progress', { jobId: 'x', title: 'Night Bus', mode: 'play', state: 'error', label: 'YouTube could not be reached.' })");
+    check("an online song that cannot play says why", !!failed && failed.title === "Could not play it" && failed.text === "Night Bus: YouTube could not be reached.", JSON.stringify(failed));
+    const unqueued = await toastAfter("() => window.__smp.event('download.progress', { jobId: 'x', title: 'Night Bus', mode: 'play', queueKind: 'next', state: 'error', label: 'YouTube could not be reached.' })");
+    const moved = await toastAfter("() => window.__smp.event('download.progress', { jobId: 'y', title: 'Old Pick', mode: 'play', queueKind: null, state: 'error', label: 'x' })");
+    check("a song the user moved on from fails quietly", !moved || !/Old Pick/.test(JSON.stringify(moved)), JSON.stringify(moved));
+    check("a song that cannot join the queue says so", !!unqueued && unqueued.title === "Could not add it to the queue", JSON.stringify(unqueued));
   }
 
   // column headers: flat in the band, no box per column; hover turns the label
@@ -726,6 +732,11 @@ async page => {
   });
   results["settings look"] = JSON.stringify({ ctl: setLook.ctl, bad: setLook.bad, boxed: setLook.boxed, marked: setLook.marked });
   check("every settings control has a real 2px edge", setLook.ctl > 30 && setLook.bad.length === 0, JSON.stringify(setLook.bad));
+  const unnamed = await page.evaluate(() => [...document.querySelectorAll('.settings-section .srow')].flatMap((r) =>
+    [...r.querySelectorAll('[role="switch"], input[type="range"]')]
+      .filter((c) => c.getAttribute("aria-label") !== r.querySelector(".name").textContent)
+      .map((c) => r.querySelector(".name").textContent + ": " + c.getAttribute("aria-label"))));
+  check("every switch and slider is named after its setting", unnamed.length === 0, JSON.stringify(unnamed));
   check("settings sections are unboxed", setLook.boxed.length === 0, JSON.stringify(setLook.boxed));
   check("only the selected colour swatch has the marker", setLook.marked.length === 1 && /\bswatch\b/.test(setLook.marked[0]) && /\bon\b/.test(setLook.marked[0]), JSON.stringify(setLook.marked));
 

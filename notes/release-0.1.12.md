@@ -4,7 +4,7 @@
 - Download now works on a YouTube song that is already playing. It used to stop with "Download failed ... Access is denied", because the fetch tried to write over the file the player had open.
 - A song you just played is copied straight into your downloads instead of being fetched a second time. The same goes for Add to queue and Play next.
 - Two videos with the same title no longer clash.
-- Half-made files from stopped or failed downloads are cleaned up, including old ones when the app opens. Finished songs are left alone.
+- Half-made YouTube files from stopped or failed downloads are cleaned up, including old ones when the app opens. Finished songs and Soulseek's unfinished files are left alone.
 - Stopping a YouTube download now stops all of it. Part of it could keep running before.
 - A failed YouTube download says what happened in plain words instead of showing file names and error codes.
 

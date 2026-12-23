@@ -25,6 +25,7 @@ struct Full {
     queue: Vec<i64>,
     slots: Vec<u64>,
     index: usize,
+    ahead: bool,
     track_id: Option<i64>,
     rev: u64,
     shuffle: bool,
@@ -38,6 +39,7 @@ fn full(p: &Player) -> Full {
         queue: st.queue.clone(),
         slots: st.slots.clone(),
         index: st.index,
+        ahead: st.ahead,
         track_id: st.track_id,
         rev: st.queue_revision,
         shuffle: st.shuffle,
@@ -175,7 +177,7 @@ fn rc_model_duplicate_entries_through_random_commands() {
             // The engine's preload follows the queue: the entry after the
             // playing one for this repeat mode (what a switch will land on).
             let mode = p.state.lock().unwrap().loop_mode.clone();
-            let planned = next_index_after(a.index, &mode, a.queue.len());
+            let planned = if a.ahead { Some(a.index) } else { next_index_after(a.index, &mode, a.queue.len()) };
             let want = (planned.map(|i| a.queue[i]), planned.map(|i| a.slots[i]));
             assert_eq!((*p.next_id.lock().unwrap(), *p.next_slot.lock().unwrap()), want, "{ctx}: stale preload");
             // Per-command contracts.
@@ -204,7 +206,8 @@ fn rc_model_duplicate_entries_through_random_commands() {
                     }
                 }
                 2 | 3 => {
-                    let at = if op == 3 { (b.index + 1).min(len) } else { len };
+                    let after = if b.ahead { b.index } else { b.index + 1 };
+                    let at = if op == 3 { after.min(len) } else { len };
                     let mut want_ids = b.queue.clone();
                     want_ids.splice(at..at, ids_played.iter().copied());
                     assert_eq!(a.queue, want_ids, "{ctx}");
@@ -299,7 +302,7 @@ fn rc_refused_play_touches_nothing() {
     let r = rig(IDS);
     let p = r.p();
     r.seed(&[11, 22, 11], 1, 42.0, false);
-    p.opened.lock().unwrap().push(OpenItem::Id(44));
+    p.opened.lock().unwrap().push(Waiting { item: OpenItem::Id(44), from: Origin::Explorer });
     let before = full(p);
     let generation = p.generation.load(Ordering::Relaxed);
     for (name, got) in [("empty play", p.play(&[], 0)), ("start past end", p.play(&[11, 22], 2)), ("empty add", p.queue_add(&[], true))] {

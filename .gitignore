@@ -1,6 +1,7 @@
 target/
 *.bak-*
 reports/*.png
+reports/results.json
 !reports/ui-*.png
 dist/
 .playwright-cli/
