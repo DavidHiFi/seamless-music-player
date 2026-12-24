@@ -1,5 +1,5 @@
 "use strict";
-/* Seamless Music Player UI. No framework, no bundler.
+/* Vinyl UI. No framework, no bundler.
    Talks to the Rust backend only through the IPC contract in SPEC.md:
    window.ipc.postMessage(JSON.stringify({id, cmd, args})), replies on
    window.__smp.reply(id, ok, data), pushes on window.__smp.event(name, payload). */
@@ -2899,7 +2899,7 @@ async function screenSettings(root, token) {
   lib.appendChild(srow("Rescan library", "Look for new, changed or removed songs now", rescan));
 
   /* about */
-  ab.appendChild(srow("Seamless Music Player", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "Version details are not available right now", el("span", "sctl")));
+  ab.appendChild(srow("Vinyl", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "Version details are not available right now", el("span", "sctl")));
 
   const empty = el("div", "set-empty", "No setting matches that");
   empty.hidden = true;

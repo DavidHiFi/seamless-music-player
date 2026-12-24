@@ -47,7 +47,7 @@ jobs:
           $zip = "dist/SeamlessMusicPlayer-${{ steps.v.outputs.ver }}-win64.zip"
           $notes = "notes/release-${{ steps.v.outputs.ver }}.md"
           if (Test-Path $notes) {
-            gh release create $tag $zip dist/SHA256SUMS --title "Seamless Music Player ${{ steps.v.outputs.ver }}" --notes-file $notes
+            gh release create $tag $zip dist/SHA256SUMS --title "Vinyl ${{ steps.v.outputs.ver }}" --notes-file $notes
           } else {
-            gh release create $tag $zip dist/SHA256SUMS --title "Seamless Music Player ${{ steps.v.outputs.ver }}" --generate-notes
+            gh release create $tag $zip dist/SHA256SUMS --title "Vinyl ${{ steps.v.outputs.ver }}" --generate-notes
           }

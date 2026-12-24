@@ -14,7 +14,7 @@ use crate::settings::SettingsFile;
 
 const LASTFM_URL: &str = "https://ws.audioscrobbler.com/2.0/";
 const LISTENBRAINZ_URL: &str = "https://api.listenbrainz.org/1/submit-listens";
-const CLIENT: &str = "Seamless Music Player";
+const CLIENT: &str = "Vinyl";
 
 enum Job {
     NowPlaying(Meta),

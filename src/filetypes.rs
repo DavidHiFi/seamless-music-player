@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
 
 /// The application name Windows shows in Settings and Open with.
-pub const APP_NAME: &str = "Seamless Music Player";
+pub const APP_NAME: &str = "Vinyl";
 
 /// Every extension the player owns. .mid/.midi is not here: it is not a song
 /// to play, it is an instrument score. ac3, wv, tta, ape and mpc are not here
@@ -526,7 +526,8 @@ pub fn assoc_executable(ext: &str) -> Option<String> {
 
 /// True when the resolved executable is this player.
 fn is_ours(exe: &str) -> bool {
-    exe.to_lowercase().contains("seamless music player")
+    let lower = exe.to_lowercase();
+    lower.contains("seamless music player") || lower.contains("vinyl")
 }
 
 /// Every CLI line also goes to `file-types.log` in the app folder: a
