@@ -40,11 +40,10 @@
 
 ## Install
 
-1. Install it from [Seamless Workshop](https://github.com/DavidHiFi/seamless-workshop) (Settings, Extras), which also keeps it up to date.
-2. Or download `SeamlessMusicPlayer-<version>-win64.zip` from the latest release, unzip it anywhere and run `Seamless Music Player.exe`.
-3. Add your music folders on the Folders page, or drag songs and folders from Explorer onto the window. New songs show up as soon as they land in a watched folder.
+1. Download `SeamlessMusicPlayer-<version>-win64.zip` from the latest release, unzip it anywhere and run `Seamless Music Player.exe`.
+2. Add your music folders on the Folders page, or drag songs and folders from Explorer onto the window. New songs show up as soon as they land in a watched folder.
 
-Two channels ship: **Stable**, the finished release, and **Nightly**, the newest build from main, published as a GitHub prerelease. Settings, Updates switches between them, and the app keeps itself up to date from the one you picked. The Workshop follows the same saved choice.
+Two channels ship: **Stable**, the finished release, and **Nightly**, the newest build from main, published as a GitHub prerelease. Settings, Updates switches between them, and the app keeps itself up to date from the one you picked.
 
 If you used Dopamine before, the first start brings over your library, plays, ratings, loved songs, playlists, queue and settings. Dopamine's own files are only read, never changed.
 

@@ -1,4 +1,4 @@
-//! Seamless Music Player: the window shell. One tao window with the page in
+//! Vinyl: the window shell. One tao window with the page in
 //! a wry webview, a tray icon with a native menu, the smp:// protocol that
 //! serves the embedded UI and artwork, the IPC dispatch that carries commands
 //! to the backend modules, and the one-time Dopamine import.

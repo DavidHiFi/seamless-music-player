@@ -529,7 +529,8 @@ pub fn assoc_executable(ext: &str) -> Option<String> {
 
 /// True when the resolved executable is this player.
 fn is_ours(exe: &str) -> bool {
-    exe.to_lowercase().contains("seamless music player")
+    let lower = exe.to_lowercase();
+    lower.contains("seamless music player") || lower.contains("vinyl")
 }
 
 /// Every CLI line also goes to `file-types.log` in the app folder: a

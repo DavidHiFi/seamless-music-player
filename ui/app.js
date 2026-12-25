@@ -1,5 +1,5 @@
 "use strict";
-/* Seamless Music Player UI. No framework, no bundler.
+/* Vinyl UI. No framework, no bundler.
    Talks to the Rust backend only through the IPC contract in SPEC.md:
    window.ipc.postMessage(JSON.stringify({id, cmd, args})), replies on
    window.__smp.reply(id, ok, data), pushes on window.__smp.event(name, payload). */
