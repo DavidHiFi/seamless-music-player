@@ -1,6 +1,6 @@
 <div align="center">
 
-# Seamless Music Player
+# Vinyl
 
 **A light, good-looking music player for Windows, with Soulseek and YouTube search built in.**
 
@@ -34,7 +34,7 @@
 
 <br><br>
 
-<img src="docs/images/preview.png" alt="Seamless Music Player on the Songs page, with the playback bar and its blue to mauve waveform" width="100%">
+<img src="docs/images/preview.png" alt="Vinyl on the Songs page, with the playback bar and its blue to mauve waveform" width="100%">
 
 </div>
 

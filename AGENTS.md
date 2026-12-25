@@ -1,4 +1,4 @@
-# Seamless Music Player
+# Vinyl
 
 The owner's own music player, a Rust rewrite of Dopamine Enhanced. Read `SPEC.md` first:
 it holds the decisions, the folder ownership, the IPC contract and the speed gate.

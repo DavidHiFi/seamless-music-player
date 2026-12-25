@@ -516,13 +516,10 @@ fn youtube_song(line: &str) -> Option<Value> {
         Some(u) if u.starts_with("http") => u.to_string(),
         _ => format!("https://www.youtube.com/watch?v={id}"),
     };
-    let channel = v["channel"]
-        .as_str()
-        .or_else(|| v["uploader"].as_str())
-        .unwrap_or("")
-        .trim_end_matches("- Topic")
-        .trim()
-        .to_string();
+    // strip_suffix, not trim_end_matches: that one treats the text as a set of
+    // characters, so "Artist - Topic" used to come back as "Artis".
+    let raw = v["channel"].as_str().or_else(|| v["uploader"].as_str()).unwrap_or("").trim();
+    let channel = raw.strip_suffix("- Topic").unwrap_or(raw).trim().to_string();
     let title = v["title"].as_str().unwrap_or(&id).to_string();
     let dur = v["duration"].as_f64();
     Some(json!({
@@ -2118,6 +2115,15 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_topic_channel_keeps_the_artists_last_letters() {
+        let line = r#"{"id":"abcdefghijk","title":"Song","channel":"Artist - Topic","duration":200}"#;
+        let song = youtube_song(line).unwrap();
+        assert_eq!(song["artist"], "Artist");
+        let plain = r#"{"id":"abcdefghijk","title":"Song","uploader":"boburnham","duration":200}"#;
+        assert_eq!(youtube_song(plain).unwrap()["artist"], "boburnham");
+    }
 
     fn source(n: usize) -> Value {
         json!({ "username": "peer", "filename": format!("Music\\Artist - Album\\{n:02} - Song {n}.flac"), "size": 1000 })

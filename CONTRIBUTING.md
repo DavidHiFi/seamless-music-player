@@ -1,4 +1,4 @@
-# Contributing to Seamless Music Player
+# Contributing to Vinyl
 
 Thanks for helping. Bug reports, ideas and pull requests are all welcome.
 

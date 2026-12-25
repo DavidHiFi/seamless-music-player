@@ -146,7 +146,7 @@ pub struct App {
 static UI_DIR: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/ui");
 
 const UI_PLACEHOLDER: &str =
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Seamless Music Player</title></head><body style=\"background:#1E1E2E;color:#cdd6f4;font-family:monospace;padding:2em\">Seamless Music Player: the interface is not built yet.</body></html>";
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Vinyl</title></head><body style=\"background:#1E1E2E;color:#cdd6f4;font-family:monospace;padding:2em\">Vinyl: the interface is not built yet.</body></html>";
 
 fn mime_for(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -699,7 +699,7 @@ fn fatal_box(text: &str) {
     use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     unsafe {
-        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Seamless Music Player"), MB_OK | MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Vinyl"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -1100,6 +1100,7 @@ fn main() {
             s.was_playing = false;
         });
     }
+    startup::migrate();
     let events = Events::new();
     let lib = match Library::open_or_recover(&settings::db_path(), Arc::clone(&events)) {
         Ok((l, note)) => {
@@ -1197,7 +1198,7 @@ fn main() {
     set_menu_mode(dark);
 
     let mut wb = WindowBuilder::new()
-        .with_title("Seamless Music Player")
+        .with_title("Vinyl")
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
         .with_min_inner_size(LogicalSize::new(760.0, 560.0))
         .with_transparent(true)
@@ -1251,7 +1252,7 @@ fn main() {
     // The warm pop-up window: hidden, owned by the main window, no taskbar
     // entry, real acrylic. It shares the main webview's browser process.
     let popup_window = WindowBuilder::new()
-        .with_title("Seamless Music Player Popup")
+        .with_title("Vinyl Popup")
         .with_decorations(false)
         .with_transparent(true)
         .with_visible(false)
@@ -1297,7 +1298,7 @@ fn main() {
     let mut toasts: Vec<ToastSlot> = Vec::new();
     for slot in 0..TOAST_SLOTS {
         let win = WindowBuilder::new()
-            .with_title("Seamless Music Player Toast")
+            .with_title("Vinyl Toast")
             .with_decorations(false)
             .with_transparent(true)
             .with_visible(false)
@@ -1430,7 +1431,7 @@ fn main() {
                 tray = TrayIconBuilder::new()
                     .with_menu(Box::new(menu))
                     .with_menu_on_left_click(false)
-                    .with_tooltip("Seamless Music Player")
+                    .with_tooltip("Vinyl")
                     .with_icon(tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).expect("icon"))
                     .build()
                     .ok();
@@ -1895,7 +1896,7 @@ fn main() {
                 let playing = player.state_json()["playing"].as_bool().unwrap_or(false);
                 let label = if playing { "Pause" } else { "Play" };
                 item_toggle.set_text(label);
-                let _ = tr.set_tooltip(Some("Seamless Music Player"));
+                let _ = tr.set_tooltip(Some("Vinyl"));
             }
         }
     });

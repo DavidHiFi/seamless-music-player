@@ -2899,7 +2899,7 @@ async function screenSettings(root, token) {
   lib.appendChild(srow("Rescan library", "Look for new, changed or removed songs now", rescan));
 
   /* about */
-  ab.appendChild(srow("Seamless Music Player", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "Version details are not available right now", el("span", "sctl")));
+  ab.appendChild(srow("Vinyl", info ? `Version ${info.version}, using about ${info.memoryMb} MB of memory right now` : "Version details are not available right now", el("span", "sctl")));
 
   const empty = el("div", "set-empty", "No setting matches that");
   empty.hidden = true;
@@ -3398,16 +3398,36 @@ function updateNpInfo() {
   $("#npArtBig").style.display = t && t.artworkId ? "" : "none";
   if (t) $("#npAlbum2").innerHTML = `<span class="lnk">${esc(t.album || "")}</span>`;
 }
+let lyricsGen = 0;
 async function loadLyrics() {
   const t = S.player.track;
+  const id = t ? t.id : null;
+  const gen = ++lyricsGen;
   const box = $("#lyricsScroll");
-  if (!t) { box.innerHTML = ""; $("#lyricsSource").textContent = ""; return; }
+  if (!t) { box.innerHTML = ""; box.className = "lyrics-scroll"; $("#lyricsSource").textContent = ""; return; }
+  box.className = "lyrics-scroll is-empty";
   box.innerHTML = `<div class="online-note">Looking for lyrics…</div>`;
-  const res = await IPC.call("lyrics.get", { trackId: t.id });
-  if (S.player.track !== t) return;
-  S.lyrics = { trackId: t.id, data: res };
+  // The previous song's source stayed in the header while this one was still
+  // looking, which read as the words being stuck.
+  $("#lyricsSource").textContent = "";
+  const res = await IPC.call("lyrics.get", { trackId: id });
+  // A newer lookup has started, or this one never answered. The song object is
+  // replaced on every player update, so it cannot be compared by identity:
+  // that threw the finished words away and left "Looking for lyrics" up.
+  if (gen !== lyricsGen) return;
+  if (!S.player.track || S.player.track.id !== id) return;
+  if (!res) {
+    box.className = "lyrics-scroll is-empty";
+    box.innerHTML = "";
+    box.appendChild(stateBox("info", "songs", "Lyrics could not be loaded",
+      "The lookup did not answer. Opening the lyrics again tries once more.",
+      "Look again", () => loadLyrics()));
+    return;
+  }
+  S.lyrics = { trackId: id, data: res };
   box.innerHTML = "";
   if (!res || (!res.synced && !res.plain)) {
+    box.className = "lyrics-scroll is-empty";
     const online = !(S.settings && S.settings.behaviour && S.settings.behaviour.onlineLyrics === false);
     box.appendChild(stateBox("info", "songs", "No lyrics for this song",
       online ? "Nothing in the song's tags, no lyrics file beside it, and the online lookup found nothing."
@@ -3418,6 +3438,7 @@ async function loadLyrics() {
   }
   $("#lyricsSource").textContent = res.source ? "Lyrics: " + res.source : "";
   if (res.synced && res.synced.length) {
+    box.className = "lyrics-scroll";
     S.lyrics.lines = res.synced.map((l) => ({ t: l.t, text: l.text, node: null }));
     res.synced.forEach((l, i) => {
       const d = el("div", "lyric-line upcoming");
@@ -3429,6 +3450,7 @@ async function loadLyrics() {
       S.lyrics.lines[i].node = d;
     });
   } else {
+    box.className = "lyrics-scroll is-plain";
     const d = el("div", "lyrics-plain", esc(res.plain));
     box.appendChild(d);
   }

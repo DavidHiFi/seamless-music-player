@@ -332,7 +332,9 @@ pub fn youtube_song(line: &str) -> Option<Value> {
             return None;
         }
     }
-    let channel = v["channel"].as_str().or_else(|| v["uploader"].as_str()).unwrap_or("").trim_end_matches("- Topic").trim().to_string();
+    // strip_suffix, not trim_end_matches: that one eats the last letters of "Artist".
+    let raw = v["channel"].as_str().or_else(|| v["uploader"].as_str()).unwrap_or("").trim();
+    let channel = raw.strip_suffix("- Topic").unwrap_or(raw).trim().to_string();
     Some(json!({
         "resultId": format!("video|{id}"),
         "title": v["title"].as_str().unwrap_or(&id),
@@ -340,4 +342,16 @@ pub fn youtube_song(line: &str) -> Option<Value> {
         "duration": duration_text(dur),
         "youtubeUrl": format!("https://www.youtube.com/watch?v={id}"),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_topic_channel_keeps_the_artists_last_letters() {
+        let line = r#"{"id":"abcdefghijk","title":"Song","channel":"Artist - Topic","duration":200}"#;
+        let song = youtube_song(line).unwrap();
+        assert_eq!(song["artist"], "Artist");
+    }
 }

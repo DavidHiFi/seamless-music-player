@@ -106,9 +106,9 @@ impl Discord {
                         "state": clip(&artists),
                         "assets": {
                             "large_image": cover,
-                            "large_text": clip(if album.is_empty() { "Seamless Music Player" } else { album }),
+                            "large_text": clip(if album.is_empty() { "Vinyl" } else { album }),
                             "small_image": "logo",
-                            "small_text": "Seamless Music Player",
+                            "small_text": "Vinyl",
                         },
                     });
                     if duration > elapsed {

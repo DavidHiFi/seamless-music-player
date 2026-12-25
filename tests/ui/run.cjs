@@ -24,7 +24,7 @@ const { pathToFileURL } = require("node:url");
 
 // The explicit number of checks in ui_check.js: a run that stops early, or a
 // check that silently went missing, is a failure too. Update it with them.
-const EXPECTED_CHECKS = 127;
+const EXPECTED_CHECKS = 129;
 
 const project = path.resolve(__dirname, "..", "..");
 const outArg = process.argv.indexOf("--out");

@@ -75,7 +75,8 @@ async page => {
     window.ipc = {
       postMessage(msg) {
         let v; try { v = JSON.parse(msg); } catch (e) { return; }
-        window.__POSTED.push({ cmd: v.cmd, args: v.args || {} });
+        window.__TRACK0 = TRACKS[0];
+    window.__POSTED.push({ cmd: v.cmd, args: v.args || {} });
         const reply = (data) => setTimeout(() => {
           try { window.__smp.reply(v.id, true, data); } catch (e) {}
         }, 5);
@@ -115,7 +116,12 @@ async page => {
           case "devices.list": reply([{ id: "d1", name: "Desktop Output (VAIO 1) (VB-Audio Matrix VAIO)", default: true }, { id: "d2", name: "Headphones", default: false }]); break;
           case "app.startup": reply({ ok: true, on: !!(v.args || {}).on }); break;
           case "app.info": reply({ version: "0.1.0", memoryMb: 42 }); break;
-          case "lyrics.get": reply({ synced: [{ t: 0, text: "First line" }, { t: 4, text: "Second line" }, { t: 9, text: "Third line" }], plain: null, source: "Test" }); break;
+          case "lyrics.get": {
+            const words = { synced: [{ t: 0, text: "First line" }, { t: 4, text: "Second line" }, { t: 9, text: "Third line" }], plain: null, source: "Test" };
+            if (window.__HOLD_LYRICS) window.__HELD_LYRICS = () => reply(words);
+            else reply(words);
+            break;
+          }
           case "updates.status": reply({ channel: "stable", version: "0.1.0", latest: "", pending: false }); break;
           case "updates.check": reply({ channel: "stable", version: "0.1.0", latest: "0.1.0", pending: false, message: "You are on the newest version." }); break;
           // __HOLD_PL keeps a playlist edit's answer until __HELD_PL() lets it go
@@ -352,6 +358,13 @@ async page => {
     const a = document.querySelector("#npArtBig");
     return a && a.getAttribute("src") && a.complete && a.naturalWidth > 0;
   }));
+  check("the lyrics sit on a solid card", await page.evaluate(() => {
+    const box = document.querySelector("#lyricsBox");
+    if (!box) return false;
+    const s = getComputedStyle(box);
+    const bg = s.backgroundColor || "";
+    return s.borderTopWidth === "2px" && bg.startsWith("rgb") && !/,\s*0(\.0+)?\)/.test(bg);
+  }));
   check("the lyrics button opens the words", await page.evaluate(async () => {
     closeNp();
     const btn = document.querySelector("#lyricsBtn");
@@ -360,6 +373,26 @@ async page => {
     await new Promise((r) => setTimeout(r, 800));
     return !document.querySelector("#npPage").classList.contains("hidden")
       && !!document.querySelector("#lyricsScroll .lyric-line.now");
+  }));
+  check("a refresh while looking still shows the words", await page.evaluate(async () => {
+    closeNp();
+    window.__HOLD_LYRICS = true;
+    window.__HELD_LYRICS = null;
+    const btn = document.querySelector("#lyricsBtn");
+    if (!btn) return false;
+    btn.click();
+    await new Promise((r) => setTimeout(r, 40));
+    const looking = document.querySelector("#lyricsScroll").textContent.includes("Looking for lyrics");
+    const headerCleared = document.querySelector("#lyricsSource").textContent === "";
+    // The player replaces the song object on every update. The same song must
+    // still accept the words that were already on the way.
+    window.__smp.event("track.updated", { id: window.__TRACK0.id, love: true });
+    window.__smp.event("player.state", { track: Object.assign({}, window.__TRACK0), playing: true, position: 63, duration: window.__TRACK0.duration, volume: 0.64, shuffle: false, loop: "all", speed: 1 });
+    if (window.__HELD_LYRICS) window.__HELD_LYRICS();
+    window.__HOLD_LYRICS = false;
+    await new Promise((r) => setTimeout(r, 80));
+    const box = document.querySelector("#lyricsScroll");
+    return looking && headerCleared && !!box.querySelector(".lyric-line") && !box.textContent.includes("Looking for lyrics");
   }));
   check("clicking a lyric asks to jump there", await page.evaluate(async () => {
     const from = window.__POSTED.length;

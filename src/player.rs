@@ -1458,11 +1458,15 @@ fn ticker_loop(p: Arc<Player>) {
                     }
                     p.events.emit("player.device", v);
                 }
-                crate::audio::engine::EngineEv::Started { duration, .. } => {
+                crate::audio::engine::EngineEv::Started { duration, position, .. } => {
                     p.failed.store(0, Ordering::Relaxed);
                     let mut st = p.state.lock().unwrap();
                     st.duration = if duration > 0.0 { duration } else { st.duration };
+                    // The engine may have had to start earlier than asked
+                    // (the remembered place was past the end, or the seek failed).
+                    st.position = position;
                     drop(st);
+                    p.push_state();
                 }
             }
         }
@@ -1478,18 +1482,22 @@ fn ticker_loop(p: Arc<Player>) {
             }
         }
         if playing {
-            let pos = p.engine.position();
-            {
-                let mut st = p.state.lock().unwrap();
-                st.position = pos;
-            }
-            if last_pos_push.elapsed() >= Duration::from_millis(250) {
-                last_pos_push = Instant::now();
-                let st = p.state.lock().unwrap();
-                p.events.emit(
-                    "player.position",
-                    json!({ "position": st.position, "duration": st.duration }),
-                );
+            // No mark yet: the device is still opening, or nothing is loaded.
+            // Writing 0 here is what made a restarted song look stuck at the
+            // start until a different one was played.
+            if let Some(pos) = p.engine.placed() {
+                {
+                    let mut st = p.state.lock().unwrap();
+                    st.position = pos;
+                }
+                if last_pos_push.elapsed() >= Duration::from_millis(250) {
+                    last_pos_push = Instant::now();
+                    let st = p.state.lock().unwrap();
+                    p.events.emit(
+                        "player.position",
+                        json!({ "position": st.position, "duration": st.duration }),
+                    );
+                }
             }
             if viz_on && last_viz_push.elapsed() >= Duration::from_millis(33) {
                 last_viz_push = Instant::now();

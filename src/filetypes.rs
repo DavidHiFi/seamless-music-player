@@ -15,14 +15,14 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegQueryInfoKeyW, RegSetValueExW, HKEY,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegQueryInfoKeyW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_NONE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
 
 /// The application name Windows shows in Settings and Open with.
-pub const APP_NAME: &str = "Seamless Music Player";
+pub const APP_NAME: &str = "Vinyl";
 
 /// Every extension the player owns. .mid/.midi is not here: it is not a song
 /// to play, it is an instrument score. ac3, wv, tta, ape and mpc are not here
@@ -203,6 +203,9 @@ pub fn register_all() -> Result<Value, String> {
     close(key);
     let key = create_key(r"Software\RegisteredApplications")?;
     let _ = set_sz(key, Some(APP_NAME), caps);
+    // The old display name would otherwise stay as a second entry.
+    let old = wide("Seamless Music Player");
+    let _ = unsafe { RegDeleteValueW(key, PCWSTR(old.as_ptr())) };
     close(key);
 
     // The real default: UserChoice for each extension.

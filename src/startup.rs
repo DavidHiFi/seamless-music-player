@@ -1,5 +1,7 @@
 //! "Start with Windows": one value under the user's Run key that starts the
-//! player hidden in the tray.
+//! player hidden in the tray. The value used to be named "Seamless Music
+//! Player". It is now "Vinyl", and an existing entry is moved across so the
+//! switch stays on.
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::System::Registry::{
@@ -8,19 +10,83 @@ use windows::Win32::System::Registry::{
 };
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const NAME: PCWSTR = w!("Seamless Music Player");
+const NAME: PCWSTR = w!("Vinyl");
+const OLD_NAME: PCWSTR = w!("Seamless Music Player");
+
+fn exists(name: PCWSTR) -> bool {
+    let mut n = 0u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, name, RRF_RT_REG_SZ, None, None, Some(&mut n)).is_ok() }
+}
+
+fn read_value(name: PCWSTR) -> Option<Vec<u8>> {
+    let mut n = 0u32;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, RUN, name, RRF_RT_REG_SZ, None, None, Some(&mut n)).is_err() || n == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut n),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        buf.truncate(n as usize);
+        Some(buf)
+    }
+}
+
+fn open_run() -> Option<HKEY> {
+    let mut key = HKEY::default();
+    let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN, 0, KEY_SET_VALUE, &mut key).is_ok() };
+    if ok { Some(key) } else { None }
+}
+
+fn delete_named(name: PCWSTR) {
+    let Some(key) = open_run() else { return };
+    unsafe {
+        let _ = RegDeleteValueW(key, name);
+        let _ = RegCloseKey(key);
+    }
+}
+
+/// Move an existing "start with Windows" entry onto the new name. Safe to call
+/// on every start: it does nothing once the old name is gone.
+pub fn migrate() {
+    if !exists(OLD_NAME) {
+        return;
+    }
+    if !exists(NAME) {
+        if let Some(bytes) = read_value(OLD_NAME) {
+            if let Some(key) = open_run() {
+                unsafe {
+                    let _ = RegSetValueExW(key, NAME, 0, REG_SZ, Some(&bytes));
+                    let _ = RegCloseKey(key);
+                }
+            }
+        }
+    }
+    if exists(NAME) {
+        delete_named(OLD_NAME);
+    }
+}
 
 pub fn is_on() -> bool {
-    let mut n = 0u32;
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, Some(&mut n)).is_ok() }
+    exists(NAME) || exists(OLD_NAME)
 }
 
 pub fn set(on: bool) -> Result<(), String> {
-    let mut key = HKEY::default();
+    let Some(key) = open_run() else {
+        return Err("the Run key could not be opened".into());
+    };
     unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, RUN, 0, KEY_SET_VALUE, &mut key)
-            .ok()
-            .map_err(|e| e.to_string())?;
         let r = if on {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let cmd = HSTRING::from(format!("\"{}\" --hidden", exe.display()));
@@ -30,6 +96,9 @@ pub fn set(on: bool) -> Result<(), String> {
             let e = RegDeleteValueW(key, NAME);
             if e.is_ok() || e.0 == 2 { Ok(()) } else { Err(format!("registry error {}", e.0)) }
         };
+        if r.is_ok() {
+            let _ = RegDeleteValueW(key, OLD_NAME);
+        }
         let _ = RegCloseKey(key);
         r
     }

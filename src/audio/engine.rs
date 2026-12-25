@@ -62,7 +62,7 @@ pub struct NextPlan {
 /// the plays the engine had been asked for when it happened: an event from
 /// before the newest play is about a track that is no longer playing.
 pub enum EngineEv {
-    Started { duration: f64, rate: u32 },
+    Started { duration: f64, rate: u32, position: f64 },
     /// Seamless or crossfaded step into the preloaded next track, the one
     /// `set_next` described with `plan`.
     Switched { duration: f64, elapsed: f64, crossfaded: bool, plan: NextPlan, play_no: u64 },
@@ -85,6 +85,11 @@ impl Ledger {
         Ledger { marks: VecDeque::new(), speed: 1.0 }
     }
     fn mark(&mut self, written: u64, pos: f64) {
+        // A new song or a seek starts the count again. Leaving the old marks
+        // made the clock report the previous song's place.
+        if written == 0 {
+            self.marks.clear();
+        }
         self.marks.push_back((written, pos, self.speed));
         while self.marks.len() > 8 {
             self.marks.pop_front();
@@ -308,13 +313,27 @@ impl Worker {
         self.next = None;
         match Decoder::open(path) {
             Ok(mut d) => {
-                if seek > 0.0 {
-                    let _ = d.seek(seek);
-                }
+                let dur = d.info.duration;
+                // A remembered place past the audio used to seek off the end:
+                // the song ended at once, and a failed seek was ignored while
+                // the clock still claimed to be there, so the bar and the sound
+                // disagreed until a different song was played.
+                let want = if seek.is_finite() && seek > 0.05 && dur > 0.5 {
+                    seek.min((dur - 0.25).max(0.0))
+                } else {
+                    0.0
+                };
+                let at = if want > 0.05 {
+                    match d.seek(want) {
+                        Ok(()) => want,
+                        Err(_) => 0.0,
+                    }
+                } else {
+                    0.0
+                };
                 let (rg_t, rg_a) = (d.info.rg_track, d.info.rg_album);
                 self.dsp.set_rg_gains(rg_t, rg_a);
                 self.mix_buf.clear();
-                let dur = d.info.duration;
                 self.res = Some(
                     Resampler::new(eff_rate(d.info.sample_rate, self.speed), self.out_rate, 2)
                         .unwrap_or_else(|_| Resampler::new(44100, self.out_rate, 2).unwrap()),
@@ -328,8 +347,8 @@ impl Worker {
                     ch,
                 )));
                 self.written = 0;
-                self.state.ledger.lock().unwrap().mark(0, seek);
-                let _ = self.ev.send(EngineEv::Started { duration: dur, rate: self.out_rate });
+                self.state.ledger.lock().unwrap().mark(0, at);
+                let _ = self.ev.send(EngineEv::Started { duration: dur, rate: self.out_rate, position: at });
             }
             Err(e) => {
                 eprintln!("decode: {e}");
@@ -957,6 +976,16 @@ impl Engine {
         Arc::clone(&self.state.cur.lock().unwrap())
     }
 
+    /// Seconds into the loaded song. None until a song is actually loaded:
+    /// an empty clock is not the start, and reporting 0 threw away the place
+    /// remembered from the last session while the device was still opening.
+    pub fn placed(&self) -> Option<f64> {
+        if self.state.ledger.lock().unwrap().marks.is_empty() {
+            return None;
+        }
+        Some(self.position())
+    }
+
     /// Seconds inside the current track, from the device's own frame count.
     pub fn position(&self) -> f64 {
         let cur = self.cur();
@@ -1084,6 +1113,30 @@ mod fade_tests {
 
         stop.store(true, Ordering::Relaxed);
         device.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A remembered place past the end of the file used to seek off the audio,
+    /// so the song ended on the first read. It now lands inside the song, and
+    /// an engine with nothing loaded does not pretend to be at the start.
+    #[test]
+    fn a_remembered_place_past_the_end_starts_in_the_song() {
+        let dir = std::env::temp_dir().join(format!("smp-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Arc::new(SettingsFile::load(dir.join("settings.json")));
+        let (engine, mut w) = Engine::parts(settings);
+        assert!(engine.placed().is_none());
+        let a = dir.join("a.wav");
+        wav(&a, 2);
+        let mut out = None;
+        handle(&mut w, Cmd::Play { path: a.clone(), seek: 30.0 }, &mut out);
+        let at = engine.placed().expect("the song was loaded");
+        assert!(at < 1.9, "landed at {at}, past the audio");
+        assert!(w.feed() || w.dec.is_some(), "the song ended on the first read");
+        assert!(w.dec.is_some());
+        handle(&mut w, Cmd::Play { path: a, seek: 1.0 }, &mut out);
+        let mid = engine.placed().expect("reloaded");
+        assert!((mid - 1.0).abs() < 0.05, "a place inside the song landed at {mid}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
