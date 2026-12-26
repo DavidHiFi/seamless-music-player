@@ -11,6 +11,11 @@ fn main() {
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed={rc}");
     if std::path::Path::new(rc).exists() {
-        embed_resource::compile(rc, embed_resource::NONE);
+        println!("cargo:rerun-if-changed=smp.manifest");
+        let version = env!("CARGO_PKG_VERSION");
+        embed_resource::compile(rc, [
+            format!("VINYL_VERSION={},0", version.replace('.', ",")),
+            format!("VINYL_TEXT={version}"),
+        ]);
     }
 }

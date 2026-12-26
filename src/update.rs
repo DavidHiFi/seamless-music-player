@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const REPO: &str = "DavidHiFi/seamless-music-player";
-const AGENT: &str = concat!("SeamlessMusicPlayer/", env!("CARGO_PKG_VERSION"));
+const AGENT: &str = concat!("Vinyl/", env!("CARGO_PKG_VERSION"));
 
 /// The build's own tag: v0.1.11 on a stable build, or the nightly tag the
 /// release workflow compiled in (SMP_BUILD_TAG).
@@ -144,7 +144,7 @@ fn get_json(url: &str) -> Result<Value, String> {
 
 fn release_from(v: &Value, tag: &str) -> Result<Release, String> {
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let wanted = format!("SeamlessMusicPlayer-{}-win64.zip", tag.trim_start_matches('v'));
+    let wanted = format!("Vinyl-{}-win64.zip", tag.trim_start_matches('v'));
     let pick = |test: &dyn Fn(&str) -> bool| -> Option<String> {
         assets
             .iter()
@@ -153,7 +153,7 @@ fn release_from(v: &Value, tag: &str) -> Result<Release, String> {
             .map(String::from)
     };
     let asset = pick(&|n| n == wanted)
-        .or_else(|| pick(&|n| n.starts_with("SeamlessMusicPlayer-") && n.ends_with("-win64.zip")))
+        .or_else(|| pick(&|n| n == wanted.replacen("Vinyl-", "SeamlessMusicPlayer-", 1)))
         .ok_or_else(|| format!("{tag} has no Windows zip yet."))?;
     let url_of = |name: &str| {
         assets
@@ -351,15 +351,7 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn find_exe(dir: &Path) -> Option<PathBuf> {
-    find_file(dir, "Seamless Music Player.exe").or_else(|| {
-        for entry in fs::read_dir(dir).ok()? {
-            let p = entry.ok()?.path();
-            if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false) {
-                return Some(p);
-            }
-        }
-        None
-    })
+    find_file(dir, "Vinyl.exe").or_else(|| find_file(dir, "Seamless Music Player.exe"))
 }
 
 #[cfg(windows)]
@@ -490,6 +482,20 @@ mod tests {
         assert!(is_newer("v0.1.12-nightly.20261221", "v0.1.11"));
         assert!(is_newer("v0.1.12", "v0.1.12-nightly.20261221"), "a channel switch counts");
         assert!(!is_newer("v0.1.11-nightly.20261221", "v0.1.12"));
+    }
+
+    #[test]
+    fn vinyl_download_wins_and_old_releases_still_work() {
+        let mut release = json!({"assets":[
+            {"name":"SHA256SUMS","browser_download_url":"sums"},
+            {"name":"SeamlessMusicPlayer-1.2.3-win64.zip","browser_download_url":"old"}
+        ]});
+        assert_eq!(release_from(&release, "v1.2.3").unwrap().zip_url, "old");
+        release["assets"].as_array_mut().unwrap().push(json!({
+            "name":"Vinyl-1.2.3-win64.zip","browser_download_url":"new"
+        }));
+        assert_eq!(release_from(&release, "v1.2.3").unwrap().zip_url, "new");
+        assert!(release_from(&release, "v1.2.4").is_err());
     }
 
     #[test]

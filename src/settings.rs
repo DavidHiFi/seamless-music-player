@@ -16,9 +16,18 @@ pub fn app_dir() -> PathBuf {
     if let Ok(d) = std::env::var("SMP_DATA_DIR") {
         return PathBuf::from(d);
     }
-    dirs::data_dir()
-        .unwrap_or_else(|| std::env::var("APPDATA").map(PathBuf::from).unwrap_or_default())
-        .join("Seamless Music Player")
+    let root = dirs::data_dir()
+        .unwrap_or_else(|| std::env::var("APPDATA").map(PathBuf::from).unwrap_or_default());
+    let current = root.join("Vinyl");
+    let old = root.join("Seamless Music Player");
+    // Keep existing absolute library and playlist paths usable. New installs
+    // use Vinyl. A migrated profile takes precedence over a legacy copy.
+    if !current.join("library.db").is_file()
+        && (old.join("library.db").is_file() || old.join("settings.json").is_file())
+    {
+        return old;
+    }
+    current
 }
 
 pub fn db_path() -> PathBuf {

@@ -142,7 +142,7 @@ pub fn register_all() -> Result<Value, String> {
     let exe_name = exe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Seamless Music Player.exe".into());
+        .unwrap_or_else(|| "Vinyl.exe".into());
     let icon = format!("\"{exe_s}\",0");
     let command = format!("\"{exe_s}\" \"%1\"");
 
@@ -190,7 +190,7 @@ pub fn register_all() -> Result<Value, String> {
     }
     close(key);
 
-    let caps = r"Software\Seamless Music Player\Capabilities";
+    let caps = r"Software\Vinyl\Capabilities";
     let key = create_key(caps)?;
     let _ = set_sz(key, Some("ApplicationName"), APP_NAME);
     let _ = set_sz(key, Some("ApplicationDescription"), "Plays your music and manages your library.");
@@ -530,7 +530,7 @@ pub fn assoc_executable(ext: &str) -> Option<String> {
 /// True when the resolved executable is this player.
 fn is_ours(exe: &str) -> bool {
     let lower = exe.to_lowercase();
-    lower.contains("seamless music player") || lower.contains("vinyl")
+    matches!(lower.rsplit(['\\', '/']).next(), Some("vinyl.exe" | "seamless music player.exe"))
 }
 
 /// Every CLI line also goes to `file-types.log` in the app folder: a
@@ -674,6 +674,8 @@ mod tests {
 
     #[test]
     fn exe_check_is_case_blind() {
+        assert!(is_ours(r"C:\Music\VINYL.exe"));
+        assert!(!is_ours(r"C:\Vinyl\another.exe"));
         assert!(is_ours(r"c:\users\x\appdata\local\programs\seamless music player\seamless music player.exe"));
         assert!(!is_ours(r"c:\windows\system32\wmplayer.exe"));
     }
@@ -694,7 +696,7 @@ mod tests {
 
     #[test]
     fn path_helpers_are_stable() {
-        let exe = Path::new(r"C:\x\Seamless Music Player.exe");
-        assert_eq!(exe.file_name().unwrap().to_string_lossy(), "Seamless Music Player.exe");
+        let exe = Path::new(r"C:\x\Vinyl.exe");
+        assert_eq!(exe.file_name().unwrap().to_string_lossy(), "Vinyl.exe");
     }
 }

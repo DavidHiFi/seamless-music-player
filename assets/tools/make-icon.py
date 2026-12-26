@@ -1,4 +1,4 @@
-"""Generate the Seamless Music Player icon set.
+"""Generate the Vinyl icon set.
 
 Same family as Etcher's icon: an inset rounded tile with a vertical blue
 #89B4FA to mauve #CBA6F7 gradient and one bold Mocha base #1E1E2E mark.
@@ -101,7 +101,7 @@ def write_svg():
         return "M" + " L".join(f"{x:.1f} {y:.1f}" for x, y in poly) + "Z"
     paths = "\n    ".join(f'<path d="{path(p)}"/>' for p in mark_shapes())
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <!-- Seamless Music Player: beamed notes on a blue to mauve tile (Etcher family). -->
+  <!-- Vinyl: beamed notes on a blue to mauve tile (Etcher family). -->
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#89B4FA"/>

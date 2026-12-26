@@ -40,8 +40,9 @@
 
 ## Install
 
-1. Download `SeamlessMusicPlayer-<version>-win64.zip` from the latest release, unzip it anywhere and run `Seamless Music Player.exe`.
-2. Add your music folders on the Folders page, or drag songs and folders from Explorer onto the window. New songs show up as soon as they land in a watched folder.
+1. Download `Vinyl-<version>-win64.zip` from the latest release, unzip it into a new folder and run `Vinyl.exe`.
+2. When upgrading from a version before 0.1.15, close the old player first. Use the new executable and replace any shortcuts to the old copy. Your library and settings carry over.
+3. Add your music folders on the Folders page, or drag songs and folders from Explorer onto the window. New songs show up as soon as they land in a watched folder.
 
 Two channels ship: **Stable**, the finished release, and **Nightly**, the newest build from main, published as a GitHub prerelease. Settings, Updates switches between them, and the app keeps itself up to date from the one you picked.
 
@@ -75,7 +76,7 @@ Needs Rust (stable, MSVC) and the WebView2 runtime.
 cargo build --release
 cargo test --release
 target\release\smp.exe --selftest
-powershell -File scripts\package.ps1   # makes dist\SeamlessMusicPlayer-<version>-win64.zip
+powershell -File scripts\package.ps1   # makes dist\Vinyl-<version>-win64.zip
 ```
 
 </details>
@@ -94,7 +95,7 @@ Thanks to everyone who starred it.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=DavidHiFi/seamless-music-player&amp;type=date&amp;theme=dark&amp;legend=top-left" />
     <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=DavidHiFi/seamless-music-player&amp;type=date" />
-    <img alt="DavidHiFi/seamless-music-player GitHub star history" src="https://api.star-history.com/chart?repos=DavidHiFi/seamless-music-player&amp;type=date" />
+    <img alt="Vinyl GitHub star history" src="https://api.star-history.com/chart?repos=DavidHiFi/seamless-music-player&amp;type=date" />
   </picture>
 </a>
 

@@ -60,20 +60,16 @@ fn delete_named(name: PCWSTR) {
 /// Move an existing "start with Windows" entry onto the new name. Safe to call
 /// on every start: it does nothing once the old name is gone.
 pub fn migrate() {
-    if !exists(OLD_NAME) {
+    if std::env::var_os("SMP_INSTANCE").is_some() || std::env::var_os("SMP_DATA_DIR").is_some() {
         return;
     }
-    if !exists(NAME) {
-        if let Some(bytes) = read_value(OLD_NAME) {
-            if let Some(key) = open_run() {
-                unsafe {
-                    let _ = RegSetValueExW(key, NAME, 0, REG_SZ, Some(&bytes));
-                    let _ = RegCloseKey(key);
-                }
-            }
-        }
-    }
-    if exists(NAME) {
+    let legacy_path = read_value(NAME).is_some_and(|v| {
+        let wide: Vec<_> = v.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        String::from_utf16_lossy(&wide).to_lowercase().contains("seamless music player.exe")
+    });
+    if legacy_path || (exists(OLD_NAME) && !exists(NAME)) {
+        let _ = set(true);
+    } else if exists(OLD_NAME) {
         delete_named(OLD_NAME);
     }
 }

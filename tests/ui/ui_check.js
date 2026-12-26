@@ -1,4 +1,4 @@
-/* Headless UI check for Seamless Music Player.
+/* Headless UI check for Vinyl.
    Run with:  node tests/ui/run.cjs            (offline; fails on any FAIL or page error)
    or, from the project folder:
               playwright-cli open

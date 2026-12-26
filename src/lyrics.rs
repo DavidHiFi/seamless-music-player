@@ -92,7 +92,7 @@ fn ask_lrclib(title: &str, artist: &str, album: &str, duration: f64) -> Ask {
         .timeout_connect(Duration::from_secs(4))
         .timeout(Duration::from_secs(6))
         .user_agent(concat!(
-            "SeamlessMusicPlayer/",
+            "Vinyl/",
             env!("CARGO_PKG_VERSION"),
             " (https://github.com/DavidHiFi/seamless-music-player)"
         ))

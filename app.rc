@@ -1,1 +1,28 @@
 1 ICON "assets\\smp.ico"
+1 24 "smp.manifest"
+#define STR_(x) #x
+#define STR(x) STR_(x)
+1 VERSIONINFO
+FILEVERSION VINYL_VERSION
+PRODUCTVERSION VINYL_VERSION
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "DavidHiFi\0"
+      VALUE "FileDescription", "Vinyl\0"
+      VALUE "ProductName", "Vinyl\0"
+      VALUE "OriginalFilename", "Vinyl.exe\0"
+      VALUE "InternalName", "Vinyl\0"
+      VALUE "FileVersion", STR(VINYL_TEXT)
+      VALUE "ProductVersion", STR(VINYL_TEXT)
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

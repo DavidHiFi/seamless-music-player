@@ -3,7 +3,7 @@
 # hands it a file through a second launch, and checks the open log. Then it
 # checks a cold start the same way. The test copy is closed at the end.
 param(
-    [string]$Exe = "$env:LOCALAPPDATA\Programs\Seamless Music Player\Seamless Music Player.exe",
+    [string]$Exe = "$env:LOCALAPPDATA\Programs\Vinyl\Vinyl.exe",
     [string]$Dir = "$env:TEMP\smp-open-test",
     [string]$File = "$env:TEMP\smp-formats\test.wav"
 )

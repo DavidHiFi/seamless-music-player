@@ -92,7 +92,7 @@ impl Scrobbler {
             let _ = std::thread::Builder::new().name("scrobble".into()).spawn(move || {
                 let agent = ureq::AgentBuilder::new()
                     .timeout(Duration::from_secs(15))
-                    .user_agent(concat!("SeamlessMusicPlayer/", env!("CARGO_PKG_VERSION")))
+                    .user_agent(concat!("Vinyl/", env!("CARGO_PKG_VERSION")))
                     .build();
                 while let Ok(job) = rx.recv() {
                     let creds = Creds::read(&settings);

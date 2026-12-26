@@ -42,5 +42,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.v.outputs.tag }}"
-          $zip = "dist/SeamlessMusicPlayer-${{ steps.v.outputs.ver }}-win64.zip"
-          gh release create $tag $zip dist/SHA256SUMS --prerelease --title "Nightly $tag" --notes "Nightly build of $env:GITHUB_SHA from main. It is not a finished release."
+          $zip = "dist/Vinyl-${{ steps.v.outputs.ver }}-win64.zip"
+          gh release create $tag $zip dist/SHA256SUMS --prerelease --title "Vinyl Nightly $tag" --notes "Nightly build of $env:GITHUB_SHA from main. It is not a finished release."

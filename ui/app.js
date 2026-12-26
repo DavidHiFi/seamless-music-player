@@ -2879,7 +2879,7 @@ async function screenSettings(root, token) {
   }, { label: "yt-dlp path", cls: "wide" })));
   on.appendChild(srow("Downloads folder", "Where downloads land", (() => {
     const w = el("span", "sctl");
-    const t = el("span", "folder-path", esc(o.downloadsFolder || "Music\\Seamless Music Player\\Downloads"));
+    const t = el("span", "folder-path", esc(o.downloadsFolder || "Music\\Vinyl\\Downloads"));
     t.title = o.downloadsFolder || "";
     const pick = el("button", "btn small", "Change");
     onceClick(pick, async () => {

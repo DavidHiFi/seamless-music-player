@@ -3,7 +3,7 @@
 # proved format. Formats ffmpeg cannot write are taken from the music library
 # when it has one.
 param(
-    [string]$Exe = "$env:LOCALAPPDATA\Programs\Seamless Music Player\Seamless Music Player.exe",
+    [string]$Exe = "$env:LOCALAPPDATA\Programs\Vinyl\Vinyl.exe",
     [string]$Dir = "$env:TEMP\smp-formats",
     [string]$Music = "$env:USERPROFILE\Music",
     [switch]$GenerateOnly

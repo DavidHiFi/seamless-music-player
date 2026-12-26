@@ -1,4 +1,4 @@
-# Seamless Music Player — build spec (2026-11-24)
+# Vinyl — build spec (2026-11-24)
 
 The owner's own music player, a Rust rewrite of Dopamine Enhanced
 (`H:\System Configuration\dopamine-fork`, branch `enhanced`, Angular + Electron). Goal: same
@@ -14,8 +14,8 @@ data folder, no Dopamine branding anywhere.
 | UI transport | Custom protocol `smp://app/...` (no TCP port). Artwork at `smp://art/<artworkId>`. |
 | IPC | UI -> Rust: `window.ipc.postMessage(JSON.stringify({id, cmd, args}))`. Rust -> UI reply: `window.__smp.reply(id, ok, data)`. Rust -> UI push: `window.__smp.event(name, payload)`. |
 | Audio | Decoding and output in Rust: `symphonia` (mp3, flac, aac/m4a, alac, vorbis, opus via symphonia where possible, wav, aiff) -> `rubato` resample -> `cpal` WASAPI shared mode on the chosen device. Gapless and crossfade, ReplayGain, 10-band EQ, volume. The webview never plays audio. |
-| Library | `rusqlite` (bundled) in `%APPDATA%\Seamless Music Player\library.db`. Tags with `lofty`. Folder watch with `notify` (debounced). |
-| Settings | `%APPDATA%\Seamless Music Player\settings.json` (serde, defaults for every key). |
+| Library | `rusqlite` (bundled) in `%APPDATA%\Vinyl\library.db`. Tags with `lofty`. Folder watch with `notify` (debounced). |
+| Settings | `%APPDATA%\Vinyl\settings.json` (serde, defaults for every key). |
 | Media keys | Windows SMTC (`windows` crate, `Media_Playback`) so the keyboard keys and the Windows flyout work. |
 | Tray | `tray-icon`, native Win32 menu (Seamless Flyouts styles it). |
 | Discord | `discord-rich-presence` crate: title, artist, album, artwork URL when known, progress. |
@@ -28,7 +28,7 @@ data folder, no Dopamine branding anywhere.
 ## Layout (who owns what)
 
 ```
-seamless-music-player/
+vinyl/
   Cargo.toml, build.rs, app.rc         backend helper
   src/                                 backend helper
     main.rs        window, tray, protocol, IPC dispatch
@@ -130,7 +130,7 @@ From `%APPDATA%\Dopamine Enhanced\Dopamine.db` (read a copy, never write the ori
 DateLastPlayed, DateAdded; album and artist artwork from the Dopamine cache folder; the
 queue and position; settings that still mean something (volume, device, crossfade, gapless,
 EQ, font, blur, scrobbling and their sessions, columns). Playlists: `Music\Dopamine\Playlists`
-(m3u, including `Liked.m3u`) are copied to `Music\Seamless Music Player\Playlists`.
+(m3u, including `Liked.m3u`) are copied to `Music\Vinyl\Playlists`.
 `Music\Dopamine\Ratings\ratings-backup.json` is merged too. The import writes a report of
 counts in and counts out; numbers must match (704 tracks, 22 loved, 478 plays as of today).
 
