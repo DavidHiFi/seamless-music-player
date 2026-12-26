@@ -33,6 +33,11 @@ jobs:
         env:
           SMP_BUILD_TAG: ${{ steps.v.outputs.tag }}
         run: cargo build --release
+      - name: Check the player with a temporary library
+        shell: pwsh
+        run: |
+          $test = Start-Process -FilePath .\target\release\smp.exe -ArgumentList '--selftest','--no-import' -WindowStyle Hidden -Wait -PassThru
+          if ($test.ExitCode -ne 0) { throw "Player checks failed ($($test.ExitCode))" }
       - name: Package
         shell: pwsh
         run: ./scripts/package.ps1 -Version "${{ steps.v.outputs.ver }}"

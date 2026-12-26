@@ -256,14 +256,15 @@ pub fn run(import: bool) -> i32 {
     match crate::library::Library::open(&db, events) {
         Ok(lib) => {
             stage("open-ok");
-            let added = lib.add_folder("C:\\Music");
+            let folder = dir.to_string_lossy();
+            let added = lib.add_folder(&folder);
             stage("addfolder");
             c.check("library addFolder", added.is_ok(), format!("{added:?}"));
             let folders = lib.folders();
             stage("folders");
             c.check(
                 "library folders count",
-                folders[0]["path"] == json!("C:\\Music"),
+                folders[0]["path"].as_str() == Some(folder.as_ref()),
                 format!("{folders}"),
             );
             let ov = lib.overview();
